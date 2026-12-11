@@ -67,9 +67,9 @@ Built with Rust, [`winit`](https://crates.io/crates/winit),
 ## Requirements
 
 - Rust 1.88 or newer (edition 2024 and let-chains).
-- Windows 10/11 for the transparent fullscreen experience. Linux and macOS
-  builds use the same rendering path, but the desktop-composition behavior has
-  only been exercised on Windows.
+- Windows 10/11. picasa-rs is Windows-only: the transparent backdrop,
+  native startup preview, single-instance hand-off, and Recycle Bin delete
+  all rely on Win32 and DWM composition.
 - A GPU and driver supported by `wgpu` (DX12 on Windows).
 
 ### Windows toolchain
@@ -264,8 +264,6 @@ Helper files live in `packaging/`:
   icon.
 - `packaging/windows/picasa-rs.vectorcraft` — native VectorCraft document for
   the icon, kept alongside the SVG for future edits.
-- `packaging/linux/picasa-rs.desktop` — desktop entry.
-- `packaging/macos/Info.plist` — bundle metadata.
 
 The build embeds the icon into the executable: GNU builds use `windres` from
 MinGW-w64, and MSVC builds use the Windows SDK `rc.exe`.
@@ -326,9 +324,8 @@ src/
 
 ## Known limitations
 
-- Transparency is Windows-only in practice; other platforms fall back to the
-  compositor's available alpha modes. The native startup preview is Windows-only
-  too; elsewhere the window appears when the GPU is ready.
+- Windows-only, by design (see Requirements). The few non-Windows code paths
+  that remain are unmaintained fallbacks, not a supported configuration.
 - Very large images are limited by the GPU's maximum texture size (typically
   8192 or 16384 px). Larger images are downscaled before upload.
 - Animated files are decoded into full-canvas frames and capped at 600 frames

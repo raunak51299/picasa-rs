@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Windows release
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # create the GitHub Release and upload assets
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package distribution
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          if ($env:GITHUB_REF_TYPE -ne 'tag' -or [string]::IsNullOrWhiteSpace($version)) {
+            $version = 'dev'
+          }
+          $stage = "picasa-rs-$version-windows-x64"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target/release/picasa-rs.exe $stage/
+          Copy-Item README.md $stage/
+          New-Item -ItemType Directory -Force "$stage/installer" | Out-Null
+          Copy-Item packaging/windows/install.ps1 "$stage/installer/"
+          Copy-Item packaging/windows/uninstall.ps1 "$stage/installer/"
+          Compress-Archive -Path $stage -DestinationPath "$stage.zip"
+          $hash = (Get-FileHash "$stage.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $stage.zip" | Out-File -Encoding ascii "$stage.zip.sha256"
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            picasa-rs-*-windows-x64.zip
+            picasa-rs-*-windows-x64.zip.sha256
+          generate_release_notes: true
+
+      - name: Upload workflow artifact
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: picasa-rs-dev-windows-x64
+          path: |
+            picasa-rs-dev-windows-x64.zip
+            picasa-rs-dev-windows-x64.zip.sha256
