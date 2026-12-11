@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::loader::decoder;
 
@@ -14,19 +14,30 @@ pub struct Navigation {
     current: usize,
 }
 
-/// Resolve a user-supplied file or directory to the image that should open.
-/// Directories open their first supported image in natural order.
-pub fn resolve_drop(path: &Path) -> Result<PathBuf> {
-    let path =
-        std::path::absolute(path).with_context(|| format!("invalid path: {}", path.display()))?;
-    if !path.is_dir() {
-        return Ok(path);
-    }
+/// Position of `target` in `paths` (exact, then case-insensitive filename
+/// match within the same directory, which Windows paths may need).
+fn select_index(paths: &[PathBuf], target: &Path) -> Option<usize> {
+    paths.iter().position(|path| path == target).or_else(|| {
+        let target_name = target.file_name()?.to_string_lossy().to_lowercase();
+        paths.iter().position(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase() == target_name)
+                .unwrap_or(false)
+        })
+    })
+}
 
-    list_images(&path)?
-        .into_iter()
-        .next()
-        .with_context(|| format!("directory {} contains no supported images", path.display()))
+fn from_paths(paths: Vec<PathBuf>, current: usize) -> Navigation {
+    let index_by_path = paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| (path.clone(), index))
+        .collect();
+    Navigation {
+        paths,
+        index_by_path,
+        current,
+    }
 }
 
 /// List the supported images in `directory`, sorted naturally by filename.
@@ -59,40 +70,28 @@ impl Navigation {
             .with_context(|| format!("{} has no parent directory", target.display()))?;
 
         let paths = list_images(directory)?;
+        Self::from_listing(paths, &target)
+    }
 
-        let current = paths.iter().position(|path| path == &target).or_else(|| {
-            // Paths can differ in casing on Windows; fall back to a
-            // case-insensitive filename match within the same directory.
-            let target_name = target.file_name()?.to_string_lossy().to_lowercase();
-            paths.iter().position(|path| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().to_lowercase() == target_name)
-                    .unwrap_or(false)
-            })
-        });
+    /// Build a navigation from an existing listing (scanned on a worker
+    /// thread), selecting `target`. Fails when the target is not listed.
+    pub fn from_listing(paths: Vec<PathBuf>, target: &Path) -> Result<Self> {
+        let current = select_index(&paths, target).with_context(|| {
+            format!(
+                "{} is not a supported image (or the directory changed while scanning)",
+                target.display()
+            )
+        })?;
+        Ok(from_paths(paths, current))
+    }
 
-        let current = match current {
-            Some(current) => current,
-            None => {
-                // The target exists but was filtered out (unsupported extension).
-                bail!(
-                    "{} is not a supported image (or the directory changed while scanning)",
-                    target.display()
-                );
-            }
-        };
-
-        let index_by_path = paths
-            .iter()
-            .enumerate()
-            .map(|(index, path)| (path.clone(), index))
-            .collect();
-
-        Ok(Self {
-            paths,
-            index_by_path,
-            current,
-        })
+    /// Listing rebuilt by a rescan: keep `target` selected when it still
+    /// exists, otherwise keep the same slot, clamped to the new listing.
+    pub fn refreshed_listing(paths: Vec<PathBuf>, target: &Path, fallback_index: usize) -> Self {
+        let current = select_index(&paths, target)
+            .unwrap_or(fallback_index)
+            .min(paths.len().saturating_sub(1));
+        from_paths(paths, current)
     }
 
     pub fn len(&self) -> usize {
@@ -243,7 +242,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::{Navigation, list_images, natural_cmp, resolve_drop};
+    use super::{Navigation, list_images, natural_cmp};
     use std::cmp::Ordering;
     use std::collections::HashMap;
     use std::fs;
@@ -291,19 +290,23 @@ mod tests {
     }
 
     #[test]
-    fn dropped_directories_resolve_to_their_first_image() {
+    fn listings_select_the_target_and_rescans_keep_the_slot() {
         let directory = temp_dir("drop");
         for name in ["photo10.jpg", "photo2.jpg", "notes.txt"] {
             fs::write(directory.join(name), b"not an image").unwrap();
         }
+        let paths = list_images(&directory).unwrap();
 
-        assert_eq!(
-            resolve_drop(&directory).unwrap(),
-            directory.join("photo2.jpg")
-        );
+        // Opening a folder selects its first image in the listing.
+        let nav = Navigation::from_listing(paths.clone(), paths.first().unwrap()).unwrap();
+        assert_eq!(nav.current_path(), paths.first().map(PathBuf::as_path));
+        assert!(Navigation::from_listing(paths.clone(), &directory.join("gone.jpg")).is_err());
 
-        let file = directory.join("photo10.jpg");
-        assert_eq!(resolve_drop(&file).unwrap(), file);
+        // Rescan with the current file gone keeps the same slot, clamped.
+        let nav = Navigation::refreshed_listing(paths.clone(), &directory.join("gone.jpg"), 1);
+        assert_eq!(nav.current(), 1);
+        let nav = Navigation::refreshed_listing(paths, &directory.join("gone.jpg"), 99);
+        assert_eq!(nav.current(), 1);
 
         fs::remove_dir_all(directory).unwrap();
     }

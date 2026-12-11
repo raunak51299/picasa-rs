@@ -128,7 +128,8 @@ impl Camera {
     }
 
     pub fn has_image(&self) -> bool {
-        self.image_size.x > 1.0 && self.image_size.y > 1.0
+        // `clear_image` sets exactly (0, 0); a 1-px-wide photo is still a photo.
+        self.image_size.x > 0.0 && self.image_size.y > 0.0
     }
 
     /// Scale at which the rotated image fits comfortably inside the viewport.
@@ -158,7 +159,7 @@ impl Camera {
 
     /// Apply an exponential zoom step anchored at a screen-space cursor point.
     pub fn zoom_at(&mut self, cursor: Vec2, factor: f32) {
-        if !self.has_image() {
+        if !self.has_image() || !factor.is_finite() || factor <= 0.0 {
             return;
         }
         let new_scale = (self.target_scale * factor).clamp(self.min_scale, self.max_scale);
@@ -167,7 +168,11 @@ impl Camera {
 
     /// Set the target scale, keeping the image point under `cursor` fixed.
     pub fn set_target_scale_at(&mut self, new_scale: f32, cursor: Vec2) {
-        if !self.has_image() {
+        if !self.has_image()
+            || !new_scale.is_finite()
+            || !cursor.x.is_finite()
+            || !cursor.y.is_finite()
+        {
             return;
         }
         let new_scale = new_scale.clamp(self.min_scale, self.max_scale);

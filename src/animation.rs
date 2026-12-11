@@ -70,7 +70,6 @@ mod tests {
     fn animation(frames: usize, delay_ms: u64) -> Animation {
         Animation {
             path: PathBuf::from("animation.gif"),
-            index: 0,
             width: 2,
             height: 2,
             frames: (0..frames)

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use egui_wgpu::ScreenDescriptor;
 use winit::application::ApplicationHandler;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -47,6 +47,15 @@ const HUD_WAKE_DISTANCE: f64 = 12.0;
 const PHOTO_FADE_SECONDS: f32 = 0.18;
 const HELP_DURATION: Duration = Duration::from_secs(7);
 const TOAST_DURATION: Duration = Duration::from_secs(6);
+/// Duration of the help banner's fade-out at the end of its display time;
+/// matches the 0.6 divisor used in `ui.rs`.
+const HELP_FADE: Duration = Duration::from_millis(600);
+/// Delay before retrying a declined surface acquisition while the native
+/// preview is still up. Immediate retries would busy-loop while occluded.
+const PREVIEW_RETRY_DELAY: Duration = Duration::from_millis(80);
+/// How long the current photo may stay unloaded before the loading spinner
+/// is replaced by an error card.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct Toast {
     text: String,
@@ -71,6 +80,45 @@ pub(crate) enum JobResult {
         name: String,
         result: Result<()>,
     },
+    /// A shell/share action finished. Toast texts are built on the UI
+    /// thread before spawning, so the worker only carries the outcome.
+    ShellDone {
+        ok_text: String,
+        err_text: String,
+        result: Result<()>,
+    },
+    Deleted {
+        path: PathBuf,
+        name: String,
+        result: Result<()>,
+    },
+    InfoLoaded {
+        path: PathBuf,
+        // Boxed to keep the enum small; PhotoInfo carries every EXIF field.
+        info: Box<PhotoInfo>,
+    },
+    /// A folder listing scanned on a worker thread. `generation` identifies
+    /// the newest scan request; older completions are discarded.
+    FolderScanned {
+        generation: u64,
+        directory: PathBuf,
+        target: Option<PathBuf>,
+        fallback_index: usize,
+        listing: Result<Vec<PathBuf>>,
+        mode: ScanMode,
+    },
+    PreferencesSaved,
+    /// A job panicked on its worker thread.
+    Failed(String),
+}
+
+/// What a finished folder scan should do with its listing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanMode {
+    /// Replace the listing around a newly opened file/folder.
+    Open,
+    /// Refresh the current listing in place (F5).
+    Rescan,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +158,17 @@ pub struct App {
     /// window disappears, otherwise the desktop can flash for one frame.
     preview_until: Option<Instant>,
     preview_drop_pending: bool,
+    /// When to retry presenting after the surface declined a frame while
+    /// the preview drop is pending. Deadline-driven (see `about_to_wait`)
+    /// so an occluded surface cannot busy-loop the render path.
+    preview_retry_at: Option<Instant>,
+    /// Delay egui asked for at the last pass (`Duration::MAX` when it wants
+    /// no repaint, zero for an immediate one). Drives `about_to_wait`
+    /// scheduling instead of polling whenever any repaint is outstanding.
+    egui_repaint_delay: Duration,
+    /// Deadline by which the current photo must finish loading, else the
+    /// watchdog surfaces an error instead of spinning forever.
+    load_deadline: Option<Instant>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     loader: Option<Loader>,
@@ -152,7 +211,12 @@ pub struct App {
     photo_fade: f32,
     photo_fade_start: Instant,
     show_help_until: Instant,
+    /// Whether the last presented frame showed the help banner / a toast.
+    /// `about_to_wait` uses these to request the one frame that removes an
+    /// expired overlay; the deadline wake-up alone paints nothing.
+    help_visible: bool,
     toast: Option<Toast>,
+    toast_visible: bool,
     pending_delete: Option<PathBuf>,
     show_info: bool,
     photo_info: Option<PhotoInfo>,
@@ -172,6 +236,9 @@ pub struct App {
     jobs_tx: std::sync::mpsc::Sender<JobResult>,
     jobs_rx: std::sync::mpsc::Receiver<JobResult>,
     jobs_running: usize,
+    /// Incremented per folder scan request; completions carrying an older
+    /// generation are stale and discarded.
+    scan_generation: u64,
 }
 
 /// Letter shortcuts follow the character the user's layout produces (so R is
@@ -321,6 +388,9 @@ impl App {
             preview: None,
             preview_until: None,
             preview_drop_pending: false,
+            preview_retry_at: None,
+            egui_repaint_delay: Duration::MAX,
+            load_deadline: None,
             egui_ctx,
             egui_state: None,
             loader: Some(loader),
@@ -350,7 +420,9 @@ impl App {
             photo_fade: 1.0,
             photo_fade_start: now,
             show_help_until: now + HELP_DURATION,
+            help_visible: false,
             toast: None,
+            toast_visible: false,
             pending_delete: None,
             show_info: false,
             photo_info: None,
@@ -368,6 +440,7 @@ impl App {
             jobs_tx,
             jobs_rx,
             jobs_running: 0,
+            scan_generation: 0,
         })
     }
 
@@ -536,6 +609,20 @@ impl App {
         }
     }
 
+    /// Read the current photo's EXIF on a worker thread; the info panel
+    /// fills in when `JobResult::InfoLoaded` comes back (and is discarded
+    /// if the user has navigated away by then).
+    fn request_photo_info(&mut self) {
+        self.photo_info = None;
+        let Some(path) = self.nav.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        self.spawn_job(move || JobResult::InfoLoaded {
+            info: Box::new(info::read(&path)),
+            path,
+        });
+    }
+
     fn on_current_changed(&mut self) {
         if let Some(loader) = &self.loader {
             loader.set_current(self.nav.current());
@@ -553,7 +640,7 @@ impl App {
             return;
         };
         if self.show_info {
-            self.photo_info = Some(info::read(&path));
+            self.request_photo_info();
         }
 
         if let Some(photo) = self.photos.get(&path) {
@@ -604,45 +691,35 @@ impl App {
     }
 
     /// Replace the current folder listing with one built around a dropped
-    /// file, or the first supported image in a dropped folder.
+    /// file, or the first supported image in a dropped folder. Only cheap
+    /// path resolution happens here; the directory listing runs on a worker
+    /// thread (`finish_folder_scan` applies it) so a slow network folder
+    /// cannot freeze input for the scan's duration.
     fn open_path(&mut self, path: &Path) -> Result<()> {
-        let target = crate::viewer::navigation::resolve_drop(path)?;
-        if !crate::loader::decoder::is_supported(&target) {
-            bail!("not a supported image");
-        }
-        let nav = Navigation::new(&target)?;
-
-        // Opening another photo from the same folder keeps decoded textures and
-        // thumbnails; only the listing is refreshed and failures are retried.
-        let same_folder = self
-            .nav
-            .current_path()
-            .and_then(Path::parent)
-            .is_some_and(|folder| Some(folder) == target.parent());
-
-        self.nav = nav;
-        self.reset_thumb_viewport();
-        if same_folder {
-            self.failed_full.clear();
-            self.failed_thumb.clear();
+        let absolute = std::path::absolute(path)
+            .with_context(|| format!("invalid path: {}", path.display()))?;
+        let (directory, target) = if absolute.is_dir() {
+            (absolute.clone(), None)
         } else {
-            self.photos.clear();
-            self.thumbs.clear();
-            self.failed_full.clear();
-            self.failed_thumb.clear();
-        }
-        self.failed_animation.clear();
-        self.no_animation.clear();
-        self.animation = None;
-        self.deferred_loader_events.clear();
-        self.pending_delete = None;
-        self.show_info = false;
-        self.photo_info = None;
-        self.show_share = false;
-        self.slideshow = None;
-        self.drag_hover = false;
-
-        self.on_current_changed();
+            let directory = absolute
+                .parent()
+                .with_context(|| format!("{} has no parent directory", absolute.display()))?
+                .to_path_buf();
+            (directory, Some(absolute))
+        };
+        self.scan_generation += 1;
+        let generation = self.scan_generation;
+        self.spawn_job(move || {
+            let listing = crate::viewer::navigation::list_images(&directory);
+            JobResult::FolderScanned {
+                generation,
+                directory,
+                target,
+                fallback_index: 0,
+                listing,
+                mode: ScanMode::Open,
+            }
+        });
         Ok(())
     }
 }
@@ -681,19 +758,29 @@ impl App {
     }
 
     /// Refresh the folder listing so files added or removed outside the viewer
-    /// appear, keeping the current photo selected.
+    /// appear, keeping the current photo selected when it still exists. The
+    /// scan runs on a worker thread; `finish_folder_scan` applies it.
     fn rescan_folder(&mut self) {
         let Some(path) = self.nav.current_path().map(Path::to_path_buf) else {
             return;
         };
-        match crate::viewer::navigation::Navigation::new(&path) {
-            Ok(nav) => {
-                self.nav = nav;
-                self.reset_thumb_viewport();
-                self.show_toast("Folder refreshed");
+        let Some(directory) = path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let fallback_index = self.nav.current();
+        self.scan_generation += 1;
+        let generation = self.scan_generation;
+        self.spawn_job(move || {
+            let listing = crate::viewer::navigation::list_images(&directory);
+            JobResult::FolderScanned {
+                generation,
+                directory,
+                target: Some(path),
+                fallback_index,
+                listing,
+                mode: ScanMode::Rescan,
             }
-            Err(error) => self.show_toast(format!("Could not refresh the folder: {error:#}")),
-        }
+        });
     }
 
     /// True (with a toast) while a background copy runs.
@@ -706,26 +793,168 @@ impl App {
     }
 
     /// Run slow file work off the UI thread; the result comes back through
-    /// `UserEvent::JobDone`.
+    /// `UserEvent::JobDone`. A panicking job still reports back (as
+    /// `Failed`) so `jobs_running` cannot leak and wedge later operations.
     fn spawn_job(&mut self, job: impl FnOnce() -> JobResult + Send + 'static) {
         self.jobs_running += 1;
         let sender = self.jobs_tx.clone();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let _ = sender.send(job());
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                Ok(result) => result,
+                Err(payload) => JobResult::Failed(jobs_panic_message(payload)),
+            };
+            let _ = sender.send(result);
             let _ = proxy.send_event(UserEvent::JobDone);
         });
     }
 
     fn drain_jobs(&mut self) {
+        let mut drained = false;
         while let Ok(result) = self.jobs_rx.try_recv() {
+            drained = true;
             self.jobs_running = self.jobs_running.saturating_sub(1);
             match result {
                 JobResult::Copied { path, name, result } => self.finish_copy(path, name, result),
+                JobResult::ShellDone {
+                    ok_text,
+                    err_text,
+                    result,
+                } => self.finish_shell(ok_text, err_text, result),
+                JobResult::Deleted { path, name, result } => self.finish_delete(path, name, result),
+                JobResult::InfoLoaded { path, info } => {
+                    if self.nav.current_path() == Some(path.as_path()) {
+                        self.photo_info = Some(*info);
+                    }
+                }
+                JobResult::FolderScanned {
+                    generation,
+                    directory,
+                    target,
+                    fallback_index,
+                    listing,
+                    mode,
+                } => self.finish_folder_scan(
+                    generation,
+                    directory,
+                    target,
+                    fallback_index,
+                    listing,
+                    mode,
+                ),
+                JobResult::PreferencesSaved => {}
+                JobResult::Failed(message) => {
+                    log::warn!("background job failed: {message}");
+                    self.show_toast(format!("Background operation failed: {message}"));
+                }
             }
         }
-        if let Some(window) = &self.window {
+        if drained && let Some(window) = &self.window {
             window.request_redraw();
+        }
+    }
+
+    fn finish_shell(&mut self, ok_text: String, err_text: String, result: Result<()>) {
+        match result {
+            Ok(()) => self.show_toast(ok_text),
+            Err(error) => self.show_toast(format!("{err_text}: {error:#}")),
+        }
+    }
+
+    /// Apply a finished folder scan unless a newer scan request superseded
+    /// it while the worker was listing.
+    fn finish_folder_scan(
+        &mut self,
+        generation: u64,
+        directory: PathBuf,
+        target: Option<PathBuf>,
+        fallback_index: usize,
+        listing: Result<Vec<PathBuf>>,
+        mode: ScanMode,
+    ) {
+        if generation != self.scan_generation {
+            return;
+        }
+        let paths = match listing {
+            Ok(paths) => paths,
+            Err(error) => {
+                self.show_toast(format!("Could not read the folder: {error:#}"));
+                return;
+            }
+        };
+        match mode {
+            ScanMode::Open => {
+                let Some(target) = target.or_else(|| paths.first().cloned()) else {
+                    self.show_toast(format!(
+                        "No supported images found in {}",
+                        directory.display()
+                    ));
+                    return;
+                };
+                if !crate::loader::decoder::is_supported(&target) {
+                    self.show_toast("That file is not a supported image");
+                    return;
+                }
+                let nav = match Navigation::from_listing(paths, &target) {
+                    Ok(nav) => nav,
+                    Err(error) => {
+                        let name = target.file_name().unwrap_or_default().to_string_lossy();
+                        self.show_toast(format!("Could not open {name}: {error:#}"));
+                        return;
+                    }
+                };
+
+                // Opening another photo from the same folder keeps decoded
+                // textures and thumbnails; only failures are retried.
+                let same_folder = self
+                    .nav
+                    .current_path()
+                    .and_then(Path::parent)
+                    .is_some_and(|folder| Some(folder) == target.parent());
+
+                self.nav = nav;
+                self.reset_thumb_viewport();
+                if same_folder {
+                    self.failed_full.clear();
+                    self.failed_thumb.clear();
+                } else {
+                    self.photos.clear();
+                    self.thumbs.clear();
+                    self.failed_full.clear();
+                    self.failed_thumb.clear();
+                }
+                self.failed_animation.clear();
+                self.no_animation.clear();
+                self.animation = None;
+                self.deferred_loader_events.clear();
+                self.pending_delete = None;
+                self.show_info = false;
+                self.photo_info = None;
+                self.show_share = false;
+                self.slideshow = None;
+                self.drag_hover = false;
+
+                self.on_current_changed();
+            }
+            ScanMode::Rescan => {
+                let Some(target) = target else {
+                    return;
+                };
+                if paths.is_empty() {
+                    self.show_toast("Folder is empty; keeping the current listing");
+                    return;
+                }
+                self.nav = Navigation::refreshed_listing(paths, &target, fallback_index);
+                self.reset_thumb_viewport();
+                // A re-saved file keeps its path but gets new pixels: drop
+                // the cached current photo/thumbnail so both reload.
+                if let Some(current) = self.nav.current_path().map(Path::to_path_buf) {
+                    self.photos.remove(&current);
+                    self.thumbs.remove(&current);
+                }
+                self.on_current_changed();
+                self.show_toast("Folder refreshed");
+            }
         }
     }
 
@@ -834,8 +1063,12 @@ impl App {
                 textures_delta: delta,
                 shapes,
                 pixels_per_point: scale,
+                viewport_output,
                 ..
             } = full_output;
+            self.egui_repaint_delay = viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map_or(Duration::MAX, |output| output.repaint_delay);
 
             for action in actions {
                 self.apply_action(action);
@@ -884,29 +1117,41 @@ impl App {
                 .expect("renderer was checked above")
                 .render(photo, &paint_jobs, textures_delta, screen)
         };
-        let render_ok = match render_result {
-            Ok(()) => true,
+        let (render_ok, presented) = match render_result {
+            Ok(presented) => (true, presented),
             Err(error) => {
                 log::error!("rendering failed: {error:#}");
                 event_loop.exit();
-                false
+                (false, false)
             }
         };
-        if render_ok && self.preview_drop_pending {
+        if presented && self.preview_drop_pending {
             self.preview_drop_pending = false;
+            self.preview_retry_at = None;
+            // The scrimmed frame is queued. Flush the compositor before the
+            // layered preview disappears; otherwise DWM can still show the
+            // previous fully transparent frame for one composition, letting
+            // the desktop flash through.
+            crate::preview::flush_compositor();
             self.preview = None;
+        } else if render_ok && !presented && self.preview_drop_pending {
+            // Surface acquisition declined the frame; keep the preview up and
+            // retry after a delay instead of dropping it over a stale
+            // transparent frame. `about_to_wait` owns the retry deadline so
+            // an occluded surface cannot spin this path.
+            self.preview_retry_at = Some(Instant::now() + PREVIEW_RETRY_DELAY);
         }
-        if render_ok && !skip_ui && !self.hud_warmed {
+        if presented && !skip_ui && !self.hud_warmed {
             // The slow first egui frame is on screen; restart the clock so the
             // fade is not consumed by it.
             self.hud_warmed = true;
             self.last_frame = Instant::now();
             window.request_redraw();
-        } else if render_ok && !self.hud_intro_done && self.hud_alpha >= 0.98 {
+        } else if presented && !self.hud_intro_done && self.hud_alpha >= 0.98 {
             self.hud_intro_done = true;
         }
 
-        if render_ok
+        if presented
             && !self.startup_photo_presented
             && alpha > 0.0
             && self.current_photo().is_some()
@@ -975,6 +1220,7 @@ impl ApplicationHandler<UserEvent> for App {
             (Some(window), Some(state)) => state.on_window_event(window, &event),
             _ => egui_winit::EventResponse::default(),
         };
+        let is_redraw = matches!(event, WindowEvent::RedrawRequested);
 
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -1020,7 +1266,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.hud_anchor = Some(position);
                 }
 
-                if self.dragging {
+                if self.dragging && self.pending_delete.is_none() {
                     if let Some(last) = self.drag_last {
                         let delta =
                             Vec2::new((position.x - last.x) as f32, (position.y - last.y) as f32);
@@ -1050,9 +1296,13 @@ impl ApplicationHandler<UserEvent> for App {
                 self.dragging = false;
                 self.drag_last = None;
                 self.resize_hovered = false;
+                self.ui_hovered = false;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !response.consumed && self.camera.has_image() {
+                if !response.consumed && self.pending_delete.is_none() && self.camera.has_image() {
                     let factor = match delta {
                         MouseScrollDelta::LineDelta(_, y) => 1.18_f32.powf(y),
                         MouseScrollDelta::PixelDelta(position) => {
@@ -1072,7 +1322,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                if !response.consumed && self.camera.has_image() {
+                if !response.consumed && self.pending_delete.is_none() && self.camera.has_image() {
                     let factor = (1.0 + delta as f32).clamp(0.1, 10.0);
                     let anchor = self
                         .cursor_point()
@@ -1088,7 +1338,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if button == MouseButton::Left {
                     match state {
                         ElementState::Pressed => {
-                            if !response.consumed {
+                            if !response.consumed && self.pending_delete.is_none() {
                                 self.handle_primary_press(event_loop);
                             }
                         }
@@ -1145,12 +1395,16 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Focused(false) => {
                 self.dragging = false;
                 self.drag_last = None;
+                self.ui_hovered = false;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
             WindowEvent::Occluded(true) => {}
             _ => {}
         }
 
-        if response.repaint
+        if wants_followup_redraw(response.repaint, is_redraw)
             && let Some(window) = &self.window
         {
             window.request_redraw();
@@ -1222,6 +1476,58 @@ impl ApplicationHandler<UserEvent> for App {
                 window.request_redraw();
             }
         }
+        // Time-gated overlays need one frame at expiry to actually
+        // disappear; the deadline wake-up alone would leave them painted
+        // until the next input event.
+        if self.help_visible && now >= self.show_help_until {
+            self.help_visible = false;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        if self.toast_visible && self.toast.as_ref().is_none_or(|toast| now >= toast.until) {
+            self.toast_visible = false;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        if let Some(retry_at) = self.preview_retry_at
+            && now >= retry_at
+        {
+            self.preview_retry_at = None;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+
+        // Watchdog for a current photo that never arrives (dropped event,
+        // wedged decode): after the timeout, surface the error card
+        // instead of spinning forever.
+        let current_path = self.nav.current_path().map(Path::to_path_buf);
+        let is_loading = self.current_photo().is_none()
+            && current_path
+                .as_ref()
+                .is_some_and(|path| !self.failed_full.contains_key(path));
+        if is_loading {
+            if self.load_deadline.is_none() {
+                self.load_deadline = Some(now + LOAD_TIMEOUT);
+            }
+        } else {
+            self.load_deadline = None;
+        }
+        if let Some(deadline) = self.load_deadline
+            && now >= deadline
+        {
+            self.load_deadline = None;
+            if let Some(path) = current_path {
+                self.failed_full
+                    .insert(path, "loading timed out".to_string());
+            }
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+
         let hud_deadline = self.last_activity + HUD_IDLE;
         let help_deadline = self.show_help_until;
 
@@ -1229,9 +1535,20 @@ impl ApplicationHandler<UserEvent> for App {
             || animation_advanced
             || (self.hud_alpha - self.hud_target()).abs() > 0.002
             || (self.current_photo().is_some() && self.photo_fade < 0.999)
-            || self.egui_ctx.has_requested_repaint();
+            || (self.help_visible
+                && self.show_help_until.saturating_duration_since(now) < HELP_FADE)
+            || self.egui_repaint_delay == Duration::ZERO;
 
-        if animating {
+        // A minimized/zero-sized window renders nothing (render() returns
+        // early), so polling at 8 ms would only burn wake-ups; deadlines
+        // below still apply once it is restored.
+        let window_hidden = self.window.as_ref().is_some_and(|window| {
+            window.is_minimized() == Some(true)
+                || window.inner_size().width == 0
+                || window.inner_size().height == 0
+        });
+
+        if animating && !window_hidden {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -1239,7 +1556,10 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
 
-        let mut next_deadline: Option<Instant> = self.preview_until;
+        let mut next_deadline: Option<Instant> = match (self.preview_until, self.preview_retry_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         if let Some(show) = &self.slideshow {
             let deadline = show.next_advance();
             next_deadline = Some(match next_deadline {
@@ -1266,6 +1586,15 @@ impl ApplicationHandler<UserEvent> for App {
                 None => help_deadline,
             });
         }
+        if self.help_visible
+            && let Some(fade_start) = help_deadline.checked_sub(HELP_FADE)
+            && fade_start > now
+        {
+            next_deadline = Some(match next_deadline {
+                Some(existing) => existing.min(fade_start),
+                None => fade_start,
+            });
+        }
         if let Some(toast) = &self.toast
             && now < toast.until
         {
@@ -1274,12 +1603,50 @@ impl ApplicationHandler<UserEvent> for App {
                 None => toast.until,
             });
         }
+        if let Some(deadline) = self.load_deadline {
+            next_deadline = Some(match next_deadline {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
+            });
+        }
+        // egui asked for a repaint after a delay (e.g. a tooltip): wake
+        // once at that delay instead of polling every 8 ms until it passes.
+        if self.egui_repaint_delay > Duration::ZERO
+            && self.egui_repaint_delay < Duration::MAX
+            && let Some(deadline) = now.checked_add(self.egui_repaint_delay)
+        {
+            next_deadline = Some(match next_deadline {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
+            });
+        }
 
         if let Some(deadline) = next_deadline {
             event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+}
+
+/// Whether an egui-winit event response should schedule a follow-up frame.
+///
+/// egui-winit reports `repaint: true` for `RedrawRequested` itself, so
+/// honoring it there would schedule a frame for every frame forever and
+/// keep the GPU busy at idle. Only other events may ask for a follow-up
+/// frame; sustained animation is driven by `about_to_wait` instead.
+fn wants_followup_redraw(repaint: bool, is_redraw_requested: bool) -> bool {
+    repaint && !is_redraw_requested
+}
+
+/// Message for a panicked background job, mirroring the loader's helper.
+fn jobs_panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "background job panicked".to_string()
     }
 }
 
@@ -1295,9 +1662,19 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, HUD_WAKE_DISTANCE, shortcut_code};
+    use super::{App, HUD_WAKE_DISTANCE, shortcut_code, wants_followup_redraw};
     use winit::dpi::PhysicalPosition;
     use winit::keyboard::{Key, KeyCode, NativeKeyCode, PhysicalKey};
+
+    #[test]
+    fn a_redraw_request_never_schedules_the_next_frame() {
+        // egui-winit answers `repaint: true` for RedrawRequested itself;
+        // honoring that would render forever and spike the GPU at idle.
+        assert!(!wants_followup_redraw(true, true));
+        assert!(wants_followup_redraw(true, false));
+        assert!(!wants_followup_redraw(false, false));
+        assert!(!wants_followup_redraw(false, true));
+    }
 
     #[test]
     fn letter_shortcuts_follow_the_layout_not_the_key_position() {

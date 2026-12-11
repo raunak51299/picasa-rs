@@ -37,6 +37,10 @@ impl App {
             .as_ref()
             .filter(|toast| now < toast.until)
             .map(|toast| toast.text.clone());
+        // Remember what this frame shows so `about_to_wait` can request the
+        // single redraw that removes each overlay when it expires.
+        self.help_visible = show_help;
+        self.toast_visible = toast.is_some();
         let deletion = self.pending_delete.as_ref().map(|path| {
             path.file_name()
                 .unwrap_or_default()

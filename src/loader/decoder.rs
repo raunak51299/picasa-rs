@@ -10,15 +10,17 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use image::AnimationDecoder;
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::FilterType;
+use image::{AnimationDecoder, ImageDecoder as _};
 use image::{DynamicImage, RgbaImage};
 
 const THUMBNAIL_MAX_EDGE: u32 = 128;
 /// Animated files are decoded into full canvas frames. These caps keep a
 /// pathological GIF from exhausting memory; normal photos are far below them.
+/// The byte cap is also applied to the header canvas dimensions before any
+/// frame allocation happens (see `canvas_exceeds_budget`).
 const MAX_ANIMATION_FRAMES: usize = 600;
 const MAX_ANIMATION_BYTES: usize = 256 * 1024 * 1024;
 
@@ -40,7 +42,6 @@ pub fn is_supported(path: &Path) -> bool {
 #[derive(Debug)]
 pub struct FullImage {
     pub path: PathBuf,
-    pub index: usize,
     pub rgba: Vec<u8>,
     /// Dimensions of the decoded texture after any GPU-limit downscale.
     pub width: u32,
@@ -77,7 +78,6 @@ impl FullImage {
 #[derive(Debug)]
 pub struct Thumbnail {
     pub path: PathBuf,
-    pub index: usize,
     pub rgba: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -94,7 +94,6 @@ pub struct AnimationFrame {
 #[derive(Debug)]
 pub struct Animation {
     pub path: PathBuf,
-    pub index: usize,
     pub width: u32,
     pub height: u32,
     pub frames: Vec<AnimationFrame>,
@@ -121,10 +120,30 @@ pub fn animation_delay(delay: Duration) -> Duration {
     }
 }
 
+/// Bytes in one raw RGBA8888 canvas frame, or `None` if the dimensions
+/// overflow.
+fn raw_frame_bytes(width: u32, height: u32) -> Option<u64> {
+    (width as u64).checked_mul(height as u64)?.checked_mul(4)
+}
+
+/// Whether one raw canvas frame would exceed the animation byte budget.
+/// Checked from the header dimensions alone, before any allocation: both
+/// decoders allocate full-canvas frames sized by the file header, and a
+/// crafted header can claim a multi-gigabyte canvas in a few bytes. An
+/// allocation failure there would abort the process, which the loader's
+/// `catch_unwind` cannot recover from.
+fn canvas_exceeds_budget(width: u32, height: u32) -> bool {
+    raw_frame_bytes(width, height).is_none_or(|bytes| bytes > MAX_ANIMATION_BYTES as u64)
+}
+
 /// Decode every frame of an animated GIF or WebP. The caller decides whether
 /// the frame count is worth playing; a single-frame result means the file is
 /// static.
-pub fn decode_animation(path: &Path, index: usize, max_texture_dim: u32) -> Result<Animation> {
+pub fn decode_animation(
+    path: &Path,
+    max_texture_dim: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Animation> {
     let format = image::ImageFormat::from_path(path)
         .with_context(|| format!("could not identify the format of {}", path.display()))?;
     let limit = max_texture_dim.max(1);
@@ -132,12 +151,30 @@ pub fn decode_animation(path: &Path, index: usize, max_texture_dim: u32) -> Resu
         image::ImageFormat::Gif => {
             let file =
                 File::open(path).with_context(|| format!("could not open {}", path.display()))?;
-            collect_animation_frames(GifDecoder::new(BufReader::new(file))?.into_frames(), limit)?
+            let mut decoder = GifDecoder::new(BufReader::new(file))?;
+            let (width, height) = decoder.dimensions();
+            if canvas_exceeds_budget(width, height) {
+                bail!("animation canvas {width}x{height} is too large to decode safely");
+            }
+            // Bound the per-frame allocation the GIF iterator makes from
+            // the header dimensions; `GifDecoder::new` defaults to no
+            // limits, trusting the file completely.
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(width);
+            limits.max_image_height = Some(height);
+            limits.max_alloc = Some(MAX_ANIMATION_BYTES as u64);
+            decoder.set_limits(limits)?;
+            collect_animation_frames(decoder.into_frames(), limit, cancelled)?
         }
         image::ImageFormat::WebP => {
             let file =
                 File::open(path).with_context(|| format!("could not open {}", path.display()))?;
-            collect_animation_frames(WebPDecoder::new(BufReader::new(file))?.into_frames(), limit)?
+            let decoder = WebPDecoder::new(BufReader::new(file))?;
+            let (width, height) = decoder.dimensions();
+            if canvas_exceeds_budget(width, height) {
+                bail!("animation canvas {width}x{height} is too large to decode safely");
+            }
+            collect_animation_frames(decoder.into_frames(), limit, cancelled)?
         }
         _ => bail!("animated playback is only supported for GIF and WebP files"),
     };
@@ -148,7 +185,6 @@ pub fn decode_animation(path: &Path, index: usize, max_texture_dim: u32) -> Resu
         .context("animation has no frames")?;
     Ok(Animation {
         path: path.to_path_buf(),
-        index,
         width,
         height,
         frames: frames.into_iter().map(|frame| frame.frame).collect(),
@@ -161,7 +197,30 @@ struct SizedFrame {
     frame: AnimationFrame,
 }
 
-fn collect_animation_frames<I>(frames: I, limit: u32) -> Result<Vec<SizedFrame>>
+fn collect_animation_frames<I>(
+    frames: I,
+    limit: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<SizedFrame>>
+where
+    I: Iterator<Item = image::ImageResult<image::Frame>>,
+{
+    collect_animation_frames_with_caps(
+        frames,
+        limit,
+        MAX_ANIMATION_BYTES,
+        MAX_ANIMATION_BYTES,
+        cancelled,
+    )
+}
+
+fn collect_animation_frames_with_caps<I>(
+    frames: I,
+    limit: u32,
+    max_total_bytes: usize,
+    max_frame_bytes: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<SizedFrame>>
 where
     I: Iterator<Item = image::ImageResult<image::Frame>>,
 {
@@ -171,9 +230,22 @@ where
     let mut target_dimensions: Option<(u32, u32)> = None;
 
     for frame in frames {
+        // Cooperative cancellation between frames: navigating away or
+        // shutting down frees the worker instead of decoding all 600
+        // frames nobody is waiting for any more.
+        if cancelled() {
+            bail!("decode cancelled");
+        }
         let frame = frame.context("could not decode an animation frame")?;
         let delay = animation_delay(frame.delay().into());
         let rgba = frame.into_buffer();
+        // Reject before the resize stage duplicates this buffer.
+        if rgba.len() > max_frame_bytes {
+            bail!(
+                "animation frame is too large to play ({} bytes)",
+                rgba.len()
+            );
+        }
         let raw = (rgba.width(), rgba.height());
 
         if let Some(expected) = raw_dimensions {
@@ -201,7 +273,7 @@ where
         total_bytes = total_bytes
             .checked_add(rgba.len())
             .context("animation is too large to decode")?;
-        if collected.len() >= MAX_ANIMATION_FRAMES || total_bytes > MAX_ANIMATION_BYTES {
+        if collected.len() >= MAX_ANIMATION_FRAMES || total_bytes > max_total_bytes {
             bail!(
                 "animation is too large to play ({} frames, {} MiB)",
                 collected.len() + 1,
@@ -252,12 +324,22 @@ fn fit_dimensions(width: u32, height: u32, limit: u32) -> (u32, u32) {
     )
 }
 
-pub fn decode_full(path: &Path, index: usize, max_texture_dim: u32) -> Result<FullImage> {
+pub fn decode_full(
+    path: &Path,
+    max_texture_dim: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<FullImage> {
     let mut rgba = decode_rgba(path)?;
+    if cancelled() {
+        bail!("decode cancelled");
+    }
     let orientation = read_orientation(path).unwrap_or(1);
 
     let limit = max_texture_dim.max(1);
     if rgba.width() > limit || rgba.height() > limit {
+        if cancelled() {
+            bail!("decode cancelled");
+        }
         let (width, height) = fit_dimensions(rgba.width(), rgba.height(), limit);
         log::info!(
             "downscaling {} from {}x{} to {}x{} for the GPU texture limit",
@@ -272,7 +354,6 @@ pub fn decode_full(path: &Path, index: usize, max_texture_dim: u32) -> Result<Fu
 
     Ok(FullImage {
         path: path.to_path_buf(),
-        index,
         width: rgba.width(),
         height: rgba.height(),
         rgba: rgba.into_raw(),
@@ -296,7 +377,6 @@ pub fn downscale_full(full: FullImage, max_texture_dim: u32) -> FullImage {
 
     FullImage {
         path: full.path,
-        index: full.index,
         width,
         height,
         rgba: resized.into_raw(),
@@ -346,24 +426,39 @@ pub fn decode_preview(path: &Path, max_width: u32, max_height: u32) -> Result<Rg
     })
 }
 
-pub fn decode_thumbnail(path: &Path, index: usize) -> Result<Thumbnail> {
+pub fn decode_thumbnail(path: &Path) -> Result<Thumbnail> {
     let rgba = decode_rgba(path)?;
     let orientation = read_orientation(path).unwrap_or(1);
-    let oriented = orient_rgba(&rgba, orientation);
 
-    let scale =
-        (THUMBNAIL_MAX_EDGE as f32 / oriented.width().max(oriented.height()) as f32).min(1.0);
-    let width = ((oriented.width() as f32 * scale).round() as u32).max(1);
-    let height = ((oriented.height() as f32 * scale).round() as u32).max(1);
-    let thumb = if scale < 1.0 {
-        image::imageops::thumbnail(&oriented, width, height)
+    // Thumbnail in the raw orientation, then rotate the small result —
+    // the same order as `decode_preview`. Orienting at full resolution
+    // first would hold a second full-size buffer per worker for nothing.
+    let (display_width, display_height) = if orientation >= 5 {
+        (rgba.height(), rgba.width())
     } else {
-        oriented
+        (rgba.width(), rgba.height())
+    };
+    let scale = (THUMBNAIL_MAX_EDGE as f32 / display_width.max(display_height) as f32).min(1.0);
+    let width = ((display_width as f32 * scale).round() as u32).max(1);
+    let height = ((display_height as f32 * scale).round() as u32).max(1);
+    let (raw_width, raw_height) = if orientation >= 5 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let resized = if scale < 1.0 {
+        image::imageops::thumbnail(&rgba, raw_width, raw_height)
+    } else {
+        rgba
+    };
+    let thumb = if orientation == 1 {
+        resized
+    } else {
+        orient_rgba(&resized, orientation)
     };
 
     Ok(Thumbnail {
         path: path.to_path_buf(),
-        index,
         width: thumb.width(),
         height: thumb.height(),
         rgba: thumb.into_raw(),
@@ -371,16 +466,28 @@ pub fn decode_thumbnail(path: &Path, index: usize) -> Result<Thumbnail> {
 }
 
 fn decode_rgba(path: &Path) -> Result<RgbaImage> {
-    let reader = image::ImageReader::open(path)
+    let mut reader = image::ImageReader::open(path)
         .with_context(|| format!("could not open {}", path.display()))?
         .with_guessed_format()
         .with_context(|| format!("could not identify the format of {}", path.display()))?;
+
+    // Explicit per-decode allocation budget rather than relying on the
+    // library default implicitly; with up to four loader workers this
+    // bounds transient decode memory to roughly 4x the budget (plus the
+    // resize/orient copies made by callers).
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    reader.limits(limits);
 
     let dynamic: DynamicImage = reader
         .decode()
         .with_context(|| format!("could not decode {}", path.display()))?;
 
-    Ok(dynamic.to_rgba8())
+    // Avoid the extra full-image clone `to_rgba8` makes for RGBA8 input.
+    Ok(match dynamic {
+        DynamicImage::ImageRgba8(buffer) => buffer,
+        other => other.to_rgba8(),
+    })
 }
 
 fn read_orientation(path: &Path) -> Option<u8> {
@@ -431,8 +538,9 @@ pub fn orient_rgba(source: &RgbaImage, orientation: u8) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::{
-        animation_delay, decode_animation, fit_dimensions, orient_rgba, resize_animation,
-        supports_animation,
+        MAX_ANIMATION_BYTES, animation_delay, canvas_exceeds_budget,
+        collect_animation_frames_with_caps, decode_animation, fit_dimensions, orient_rgba,
+        resize_animation, supports_animation,
     };
     use std::time::Duration;
 
@@ -511,8 +619,7 @@ mod tests {
         drop(encoder);
         drop(file);
 
-        let animation = decode_animation(&path, 7, 8192).unwrap();
-        assert_eq!(animation.index, 7);
+        let animation = decode_animation(&path, 8192, &|| false).unwrap();
         assert_eq!((animation.width, animation.height), (4, 3));
         assert_eq!(animation.frames.len(), 2);
         assert_eq!(animation.frames[0].delay, Duration::from_millis(100));
@@ -551,7 +658,7 @@ mod tests {
         drop(encoder);
         drop(file);
 
-        let animation = decode_animation(&path, 0, 8192).unwrap();
+        let animation = decode_animation(&path, 8192, &|| false).unwrap();
         let resized = resize_animation(animation, 2, 1);
         assert_eq!((resized.width, resized.height), (2, 1));
         for frame in &resized.frames {
@@ -612,5 +719,98 @@ mod tests {
         assert_eq!(counter_clockwise.dimensions(), (3, 2));
         assert_eq!(counter_clockwise.get_pixel(0, 1), &Rgba([0, 0, 0, 255]));
         assert_eq!(counter_clockwise.get_pixel(2, 0), &Rgba([1, 2, 0, 255]));
+    }
+
+    #[test]
+    fn oversized_animation_canvas_exceeds_the_frame_budget() {
+        // A GIF header can claim a 65535x65535 canvas in 13 bytes; the raw
+        // RGBA frame would be ~17 GiB. The budget check must reject it from
+        // the dimensions alone, without allocating anything.
+        assert!(canvas_exceeds_budget(65535, 65535));
+        assert!(!canvas_exceeds_budget(320, 240));
+        // Exactly at the budget is still allowed.
+        assert!(!canvas_exceeds_budget(16384, 4096));
+        assert!(canvas_exceeds_budget(16384, 4097));
+    }
+
+    #[test]
+    fn collect_rejects_an_oversized_raw_frame_before_resizing() {
+        let frame = image::Frame::from_parts(
+            RgbaImage::new(100, 100),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(100, 1),
+        );
+        let result = collect_animation_frames_with_caps(
+            std::iter::once(Ok(frame)),
+            8192,
+            MAX_ANIMATION_BYTES,
+            10_000,
+            &|| false,
+        );
+        match result {
+            Ok(_) => panic!("oversized frame was unexpectedly accepted"),
+            Err(error) => assert!(
+                format!("{error:#}").contains("too large"),
+                "unexpected error: {error:#}"
+            ),
+        }
+    }
+
+    #[test]
+    fn collect_stops_when_cancelled() {
+        let frame = image::Frame::from_parts(
+            RgbaImage::new(4, 4),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(100, 1),
+        );
+        let result = collect_animation_frames_with_caps(
+            std::iter::once(Ok(frame)),
+            8192,
+            MAX_ANIMATION_BYTES,
+            MAX_ANIMATION_BYTES,
+            &|| true,
+        );
+        match result {
+            Ok(_) => panic!("cancelled collection unexpectedly succeeded"),
+            Err(error) => assert!(
+                format!("{error:#}").contains("decode cancelled"),
+                "unexpected error: {error:#}"
+            ),
+        }
+    }
+
+    #[test]
+    fn decode_animation_rejects_a_huge_gif_header_without_allocating() {
+        // Encode a valid tiny GIF, then patch its logical-screen dimensions
+        // to 65535x65535. The header parses cleanly, but allocating the
+        // canvas would need ~17 GiB; decoding must bail on the dimensions.
+        use image::codecs::gif::GifEncoder;
+
+        let mut bytes = Vec::new();
+        {
+            let frame = image::Frame::from_parts(
+                RgbaImage::new(2, 2),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(100, 1),
+            );
+            GifEncoder::new(&mut bytes).encode_frame(frame).unwrap();
+        }
+        bytes[6..8].copy_from_slice(&65535u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&65535u16.to_le_bytes());
+
+        let dir = std::env::temp_dir().join(format!("picasa-rs-gif-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("huge-canvas.gif");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let error = decode_animation(&path, 8192, &|| false).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("too large"),
+            "unexpected error: {error:#}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -22,32 +22,32 @@ impl App {
     }
 
     pub(super) fn on_loader_event(&mut self, event: LoaderEvent) {
-        if !self.startup_photo_presented {
-            let is_current_full = matches!(
-                &event,
-                LoaderEvent::Full(full) if full.index == self.nav.current()
-            );
-            if !is_current_full {
-                self.deferred_loader_events.push(event);
-                return;
-            }
-        }
-
         let event_path = match &event {
             LoaderEvent::Full(full) => &full.path,
             LoaderEvent::Thumb(thumb) => &thumb.path,
             LoaderEvent::Animation(animation) => &animation.path,
             LoaderEvent::Error { path, .. } | LoaderEvent::Stale { path, .. } => path,
         };
-        if self.nav.index_of(event_path).is_none() {
-            // The file was deleted (or the folder changed) while a decode was
-            // in flight; its result must not resurrect the old entry.
+        // The listing may have been rebuilt while this job was in flight
+        // (drop/F5/delete), shifting indices. Always resolve the event's
+        // index live; the index stamped at request time can now point at a
+        // different photo. A path no longer listed must not resurrect a
+        // stale entry.
+        let Some(index) = self.nav.index_of(event_path) else {
             return;
+        };
+
+        if !self.startup_photo_presented {
+            let is_current_full =
+                matches!(&event, LoaderEvent::Full(_)) && index == self.nav.current();
+            if !is_current_full {
+                self.deferred_loader_events.push(event);
+                return;
+            }
         }
 
         match event {
             LoaderEvent::Full(full) => {
-                let index = full.index;
                 let path = full.path.clone();
 
                 if self.photos.contains_key(&path) {
@@ -105,7 +105,7 @@ impl App {
                 self.request_window();
             }
             LoaderEvent::Thumb(thumb) => {
-                if !self.is_thumb_relevant(thumb.index) {
+                if !self.is_thumb_relevant(index) {
                     return;
                 }
                 if self.thumbs.contains_key(&thumb.path) {
@@ -126,7 +126,7 @@ impl App {
                 self.evict_thumb_cache();
             }
             LoaderEvent::Animation(animation) => {
-                if animation.index != self.nav.current() {
+                if index != self.nav.current() {
                     return;
                 }
                 if animation.frames.len() < 2 {
@@ -137,27 +137,28 @@ impl App {
             }
             LoaderEvent::Error {
                 path,
-                index,
                 kind,
                 message,
+                ..
             } => {
+                let is_current = index == self.nav.current();
                 match kind {
                     crate::loader::JobKind::Full => {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-                        self.toast = Some(Toast {
-                            text: truncate(&format!("Could not open {name}: {message}"), 150),
-                            until: Instant::now() + TOAST_DURATION,
-                        });
-                        self.failed_full.insert(path, message);
-                        if index == self.nav.current() {
+                        if is_current {
+                            let name = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            self.toast = Some(Toast {
+                                text: truncate(&format!("Could not open {name}: {message}"), 150),
+                                until: Instant::now() + TOAST_DURATION,
+                            });
                             // Keep the error card on screen rather than
                             // presenting an empty backdrop.
                             self.camera.clear_image();
                         }
+                        self.failed_full.insert(path, message);
                     }
                     crate::loader::JobKind::Thumb => {
                         if self.is_thumb_relevant(index) {
@@ -165,21 +166,23 @@ impl App {
                         }
                     }
                     crate::loader::JobKind::Animation => {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-                        self.toast = Some(Toast {
-                            text: truncate(&format!("Could not play {name}: {message}"), 150),
-                            until: Instant::now() + TOAST_DURATION,
-                        });
-                        self.failed_animation.insert(path);
+                        self.failed_animation.insert(path.clone());
+                        if is_current {
+                            let name = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            self.toast = Some(Toast {
+                                text: truncate(&format!("Could not play {name}: {message}"), 150),
+                                until: Instant::now() + TOAST_DURATION,
+                            });
+                        }
                     }
                 }
                 self.request_window();
             }
-            LoaderEvent::Stale { path, index, kind } => {
+            LoaderEvent::Stale { path, kind, .. } => {
                 log::trace!("skipped stale job for {}", path.display());
                 let needed = match kind {
                     crate::loader::JobKind::Full => index == self.nav.current(),

@@ -5,7 +5,7 @@ pub mod decoder;
 
 use std::any::Any;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap};
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -43,13 +43,11 @@ pub enum LoaderEvent {
     Animation(decoder::Animation),
     Error {
         path: PathBuf,
-        index: usize,
         kind: JobKind,
         message: String,
     },
     Stale {
         path: PathBuf,
-        index: usize,
         kind: JobKind,
     },
 }
@@ -119,9 +117,57 @@ fn option_viewport(start: usize, end: usize) -> Option<Range<usize>> {
     (start < end).then_some(start..end)
 }
 
-/// Claim a job for decoding, returning false when it is already in flight.
-fn claim_job(in_flight: &Mutex<HashSet<(PathBuf, JobKind)>>, path: &Path, kind: JobKind) -> bool {
-    lock(in_flight).insert((path.to_path_buf(), kind))
+/// The live claim for one `(path, kind)` pair: which queued job currently
+/// owns decoding it, at what priority and folder index.
+#[derive(Clone, Copy)]
+struct Claim {
+    priority: u8,
+    sequence: u64,
+}
+
+type InFlight = Mutex<HashMap<(PathBuf, JobKind), Claim>>;
+
+/// Claim `(path, kind)` for decoding with the given sequence. Returns false
+/// when an equal- or higher-priority job is already claimed. A strictly
+/// higher-priority re-request upgrades the claim: the older queued job is
+/// superseded (identifiable by its older sequence at pop time) and the
+/// caller enqueues a replacement at the new priority/index.
+fn claim_or_upgrade(
+    in_flight: &InFlight,
+    path: &Path,
+    kind: JobKind,
+    priority: u8,
+    sequence: u64,
+) -> bool {
+    let mut claims = lock(in_flight);
+    let key = (path.to_path_buf(), kind);
+    if claims
+        .get(&key)
+        .is_some_and(|claim| claim.priority >= priority)
+    {
+        return false;
+    }
+    claims.insert(key, Claim { priority, sequence });
+    true
+}
+
+fn claim_sequence(in_flight: &InFlight, path: &Path, kind: JobKind) -> Option<u64> {
+    lock(in_flight)
+        .get(&(path.to_path_buf(), kind))
+        .map(|claim| claim.sequence)
+}
+
+/// Release a claim only if it still belongs to `sequence`; a superseded
+/// job finishing must not clear its replacement's claim.
+fn clear_claim(in_flight: &InFlight, path: &Path, kind: JobKind, sequence: u64) {
+    let mut claims = lock(in_flight);
+    let key = (path.to_path_buf(), kind);
+    if claims
+        .get(&key)
+        .is_some_and(|claim| claim.sequence == sequence)
+    {
+        claims.remove(&key);
+    }
 }
 
 fn panic_message(payload: Box<dyn Any + Send>) -> String {
@@ -149,12 +195,13 @@ impl JobQueue {
         }
     }
 
-    fn push(&self, job: Job) {
+    fn push(&self, job: Job) -> bool {
         if self.shutdown.load(AtomicOrdering::SeqCst) {
-            return;
+            return false;
         }
         lock(&self.heap).push(job);
         self.available.notify_one();
+        true
     }
 
     fn pop(&self) -> Option<Job> {
@@ -173,7 +220,17 @@ impl JobQueue {
         }
     }
 
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(AtomicOrdering::SeqCst)
+    }
+
     fn shutdown(&self) {
+        // Hold the heap lock while flagging and notifying: a worker checks
+        // the flag and waits on the condvar under this same lock, so the
+        // store either happens-before its wait (and it sees the flag) or
+        // wakes it explicitly. Without the lock the notification can be
+        // lost between check and wait, hanging `Loader::drop`'s join.
+        let _guard = lock(&self.heap);
         self.shutdown.store(true, AtomicOrdering::SeqCst);
         self.available.notify_all();
     }
@@ -181,10 +238,12 @@ impl JobQueue {
 
 struct Shared {
     queue: Arc<JobQueue>,
-    in_flight: Mutex<HashSet<(PathBuf, JobKind)>>,
+    in_flight: InFlight,
     current_index: AtomicUsize,
-    thumb_viewport_start: AtomicUsize,
-    thumb_viewport_end: AtomicUsize,
+    /// Filmstrip viewport packed as `(start << 32) | end` so readers never
+    /// observe a torn pair (two relaxed atomics could mix a new start with
+    /// an old end and wrongly drop a visible thumbnail as stale).
+    thumb_viewport: AtomicU64,
     sequence: AtomicU64,
     /// Updated once the real GPU limit is known. The loader starts before the
     /// renderer so the first decode can overlap adapter/device creation.
@@ -193,10 +252,8 @@ struct Shared {
 
 impl Shared {
     fn thumb_viewport(&self) -> Option<Range<usize>> {
-        option_viewport(
-            self.thumb_viewport_start.load(AtomicOrdering::Relaxed),
-            self.thumb_viewport_end.load(AtomicOrdering::Relaxed),
-        )
+        let packed = self.thumb_viewport.load(AtomicOrdering::Relaxed);
+        option_viewport((packed >> 32) as usize, packed as u32 as usize)
     }
 }
 
@@ -213,10 +270,9 @@ impl Loader {
     pub fn new(proxy: EventLoopProxy<UserEvent>, max_texture_dim: u32) -> Self {
         let shared = Arc::new(Shared {
             queue: Arc::new(JobQueue::new()),
-            in_flight: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
             current_index: AtomicUsize::new(0),
-            thumb_viewport_start: AtomicUsize::new(0),
-            thumb_viewport_end: AtomicUsize::new(0),
+            thumb_viewport: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
             max_texture_dim: AtomicU32::new(max_texture_dim.max(1)),
         });
@@ -267,12 +323,10 @@ impl Loader {
     /// discarded as stale when the current photo is elsewhere in the folder.
     pub fn set_thumb_viewport(&self, viewport: Option<Range<usize>>) {
         let (start, end) = viewport.map_or((0, 0), |range| (range.start, range.end));
+        let packed = ((start as u64) << 32) | end as u64;
         self.shared
-            .thumb_viewport_start
-            .store(start, AtomicOrdering::Relaxed);
-        self.shared
-            .thumb_viewport_end
-            .store(end, AtomicOrdering::Relaxed);
+            .thumb_viewport
+            .store(packed, AtomicOrdering::Relaxed);
     }
 
     /// Apply the renderer's real texture limit after GPU initialization.
@@ -295,18 +349,22 @@ impl Loader {
     }
 
     fn request(&self, path: &Path, index: usize, kind: JobKind, priority: u8) {
-        if !claim_job(&self.shared.in_flight, path, kind) {
+        let sequence = self.shared.sequence.fetch_add(1, AtomicOrdering::Relaxed);
+        if !claim_or_upgrade(&self.shared.in_flight, path, kind, priority, sequence) {
             return;
         }
 
-        let sequence = self.shared.sequence.fetch_add(1, AtomicOrdering::Relaxed);
-        self.shared.queue.push(Job {
+        let pushed = self.shared.queue.push(Job {
             path: path.to_path_buf(),
             index,
             kind,
             priority,
             sequence,
         });
+        if !pushed {
+            // Queue is shutting down; roll the claim back so it cannot leak.
+            clear_claim(&self.shared.in_flight, path, kind, sequence);
+        }
     }
 }
 
@@ -321,12 +379,16 @@ impl Drop for Loader {
 
 fn worker_loop(shared: Arc<Shared>, proxy: EventLoopProxy<UserEvent>, sender: Sender<LoaderEvent>) {
     while let Some(job) = shared.queue.pop() {
+        // Superseded by a higher-priority re-request while queued: the
+        // replacement job carries the newer sequence and will run instead.
+        if claim_sequence(&shared.in_flight, &job.path, job.kind) != Some(job.sequence) {
+            continue;
+        }
         let current = shared.current_index.load(AtomicOrdering::Relaxed);
         let thumb_viewport = shared.thumb_viewport();
         let event = if is_stale(job.index, current, job.kind, thumb_viewport) {
             LoaderEvent::Stale {
                 path: job.path.clone(),
-                index: job.index,
                 kind: job.kind,
             }
         } else {
@@ -334,8 +396,9 @@ fn worker_loop(shared: Arc<Shared>, proxy: EventLoopProxy<UserEvent>, sender: Se
         };
 
         // Clear in-flight before waking the UI so a handler that re-requests
-        // this file is not rejected as a duplicate.
-        lock(&shared.in_flight).remove(&(job.path.clone(), job.kind));
+        // this file is not rejected as a duplicate. Only our own claim: a
+        // priority upgrade during decoding owns the slot now.
+        clear_claim(&shared.in_flight, &job.path, job.kind, job.sequence);
         let _ = sender.send(event);
         let _ = proxy.send_event(UserEvent::LoaderReady);
     }
@@ -345,13 +408,19 @@ fn decode_job(shared: &Shared, job: &Job) -> LoaderEvent {
     let result = catch_unwind(AssertUnwindSafe(|| match job.kind {
         JobKind::Full => {
             let max_texture_dim = shared.max_texture_dim.load(AtomicOrdering::Relaxed);
-            decoder::decode_full(&job.path, job.index, max_texture_dim).map(LoaderEvent::Full)
+            decoder::decode_full(&job.path, max_texture_dim, &|| shared.queue.is_shutdown())
+                .map(LoaderEvent::Full)
         }
-        JobKind::Thumb => decoder::decode_thumbnail(&job.path, job.index).map(LoaderEvent::Thumb),
+        JobKind::Thumb => decoder::decode_thumbnail(&job.path).map(LoaderEvent::Thumb),
         JobKind::Animation => {
             let max_texture_dim = shared.max_texture_dim.load(AtomicOrdering::Relaxed);
-            decoder::decode_animation(&job.path, job.index, max_texture_dim)
-                .map(LoaderEvent::Animation)
+            // Animations are only useful for the current photo; stop
+            // decoding frames once the viewer has navigated away.
+            decoder::decode_animation(&job.path, max_texture_dim, &|| {
+                shared.queue.is_shutdown()
+                    || shared.current_index.load(AtomicOrdering::Relaxed) != job.index
+            })
+            .map(LoaderEvent::Animation)
         }
     }));
 
@@ -361,6 +430,13 @@ fn decode_job(shared: &Shared, job: &Job) -> LoaderEvent {
         Err(payload) => panic_message(payload),
     };
 
+    if message == "decode cancelled" {
+        return LoaderEvent::Stale {
+            path: job.path.clone(),
+            kind: job.kind,
+        };
+    }
+
     log::warn!(
         "failed to load {} ({:?}): {message}",
         job.path.display(),
@@ -368,7 +444,6 @@ fn decode_job(shared: &Shared, job: &Job) -> LoaderEvent {
     );
     LoaderEvent::Error {
         path: job.path.clone(),
-        index: job.index,
         kind: job.kind,
         message,
     }
@@ -376,6 +451,8 @@ fn decode_job(shared: &Shared, job: &Job) -> LoaderEvent {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn job(path: &str, kind: JobKind, priority: u8, sequence: u64) -> Job {
@@ -432,15 +509,53 @@ mod tests {
 
     #[test]
     fn in_flight_jobs_are_claimed_once() {
-        let in_flight = Mutex::new(HashSet::new());
+        let in_flight: InFlight = Mutex::new(HashMap::new());
         let path = Path::new("photo.jpg");
 
-        assert!(claim_job(&in_flight, path, JobKind::Full));
-        assert!(!claim_job(&in_flight, path, JobKind::Full));
-        assert!(claim_job(&in_flight, path, JobKind::Thumb));
+        assert!(claim_or_upgrade(&in_flight, path, JobKind::Full, 1, 1));
+        assert!(!claim_or_upgrade(&in_flight, path, JobKind::Full, 1, 2));
+        assert!(!claim_or_upgrade(&in_flight, path, JobKind::Full, 0, 3));
+        assert!(claim_or_upgrade(&in_flight, path, JobKind::Thumb, 1, 4));
 
-        lock(&in_flight).remove(&(path.to_path_buf(), JobKind::Full));
-        assert!(claim_job(&in_flight, path, JobKind::Full));
+        clear_claim(&in_flight, path, JobKind::Full, 1);
+        assert!(claim_or_upgrade(&in_flight, path, JobKind::Full, 1, 5));
+    }
+
+    #[test]
+    fn higher_priority_re_request_upgrades_the_claim() {
+        let in_flight: InFlight = Mutex::new(HashMap::new());
+        let path = Path::new("photo.jpg");
+
+        // First queued as distant prefetch, then re-requested as current.
+        assert!(claim_or_upgrade(&in_flight, path, JobKind::Full, 1, 10));
+        assert!(claim_or_upgrade(&in_flight, path, JobKind::Full, 3, 11));
+
+        let claim = lock(&in_flight)[&(path.to_path_buf(), JobKind::Full)];
+        assert_eq!(claim.sequence, 11);
+        assert_eq!(claim.priority, 3);
+
+        // The superseded job's completion must not clear the newer claim.
+        clear_claim(&in_flight, path, JobKind::Full, 10);
+        assert_eq!(claim_sequence(&in_flight, path, JobKind::Full), Some(11));
+        clear_claim(&in_flight, path, JobKind::Full, 11);
+        assert_eq!(claim_sequence(&in_flight, path, JobKind::Full), None);
+    }
+
+    #[test]
+    fn shutdown_wakes_workers_blocked_in_pop() {
+        let queue = Arc::new(JobQueue::new());
+        let (sender, receiver) = mpsc::channel();
+        let worker_queue = Arc::clone(&queue);
+        let worker = std::thread::spawn(move || {
+            let _ = worker_queue.pop();
+            let _ = sender.send(());
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        queue.shutdown();
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker blocked in pop must wake on shutdown");
+        worker.join().unwrap();
     }
 
     #[test]

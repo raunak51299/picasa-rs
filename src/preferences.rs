@@ -120,8 +120,12 @@ impl Preferences {
                     if !seconds.is_finite() {
                         bail!("line {}: slideshow_interval_secs must be finite", index + 1);
                     }
+                    // Clamp before converting: `from_secs_f64` panics on
+                    // overflow, and a hand-edited config must not crash
+                    // every launch. `clamp_interval` then applies the
+                    // supported 2-30s range.
                     preferences.slideshow_interval =
-                        clamp_interval(Duration::from_secs_f64(seconds.max(0.0)));
+                        clamp_interval(Duration::from_secs_f64(seconds.clamp(0.0, 30.0)));
                 }
                 "scrim_opacity" => {
                     let opacity: f32 = value.parse().with_context(|| {
@@ -226,6 +230,19 @@ confirm_delete = false
         assert_eq!(preferences.scrim_opacity, 0.0);
         assert_eq!(preferences.scrim_alpha(), 0);
         assert_eq!(Preferences::default().scrim_alpha(), 191);
+    }
+
+    #[test]
+    fn huge_slideshow_interval_is_clamped_not_a_panic() {
+        // `Duration::from_secs_f64` panics on overflow; a hand-edited config
+        // must never be able to crash every subsequent launch.
+        for text in [
+            "slideshow_interval_secs = 1e20\n",
+            "slideshow_interval_secs = 1e308\n",
+        ] {
+            let preferences = Preferences::parse(text).unwrap();
+            assert_eq!(preferences.slideshow_interval, Duration::from_secs(30));
+        }
     }
 
     #[test]

@@ -13,6 +13,9 @@ mod platform {
     use std::mem::size_of;
     use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::JoinHandle;
 
     use anyhow::{Result, bail};
     use image::RgbaImage;
@@ -39,6 +42,11 @@ mod platform {
         y: i32,
         width: u32,
         height: u32,
+        /// Set on drop so the background painter stops before the window
+        /// is destroyed; the thread is also joined, so it can never paint
+        /// into a destroyed (and possibly reused) HWND.
+        cancelled: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
     }
 
     impl PreviewWindow {
@@ -53,7 +61,7 @@ mod platform {
             height: u32,
             backdrop_alpha: u8,
         ) -> Result<Self> {
-            let preview = Self::new(x, y, width.max(1), height.max(1))?;
+            let mut preview = Self::new(x, y, width.max(1), height.max(1))?;
             preview.paint_backdrop(backdrop_alpha)?;
             preview.show_window();
             log::info!(
@@ -96,6 +104,8 @@ mod platform {
                 y,
                 width,
                 height,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                thread: None,
             })
         }
 
@@ -119,8 +129,9 @@ mod platform {
             update_layered(self.hwnd, self.x, self.y, self.width, self.height, &pixels)
         }
 
-        fn paint_photo_in_background(&self, path: PathBuf, backdrop_alpha: u8) {
+        fn paint_photo_in_background(&mut self, path: PathBuf, backdrop_alpha: u8) {
             let hwnd = self.hwnd as isize;
+            let cancelled = Arc::clone(&self.cancelled);
             let (x, y, width, height) = (self.x, self.y, self.width, self.height);
             let spawned = std::thread::Builder::new()
                 .name("startup-preview".into())
@@ -134,9 +145,13 @@ mod platform {
                             return;
                         }
                     };
+                    // The preview may have been dropped while decoding (GPU
+                    // won the race). `Drop` also joins this thread before
+                    // destroying the window, so the HWND stays valid here.
+                    if cancelled.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let pixels = photo_pixels(photo, width, height, backdrop_alpha);
-                    // The window may already have been destroyed if the GPU
-                    // won the race; UpdateLayeredWindow then fails harmlessly.
                     if let Err(error) = update_layered(hwnd as HWND, x, y, width, height, &pixels) {
                         log::debug!("startup preview hand-off: {error:#}");
                     } else {
@@ -146,14 +161,21 @@ mod platform {
                         );
                     }
                 });
-            if let Err(error) = spawned {
-                log::warn!("could not start the startup preview thread: {error}");
+            match spawned {
+                Ok(handle) => self.thread = Some(handle),
+                Err(error) => {
+                    log::warn!("could not start the startup preview thread: {error}");
+                }
             }
         }
     }
 
     impl Drop for PreviewWindow {
         fn drop(&mut self) {
+            self.cancelled.store(true, Ordering::Relaxed);
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
             if !self.hwnd.is_null() {
                 unsafe {
                     DestroyWindow(self.hwnd);
@@ -251,6 +273,9 @@ mod platform {
             unsafe { CreateDIBSection(memory, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
         if bitmap.is_null() || bits.is_null() {
             unsafe {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
                 DeleteDC(memory);
                 ReleaseDC(null_mut(), screen);
             }
@@ -260,8 +285,19 @@ mod platform {
             );
         }
 
+        // Keep the previously selected object: the bitmap must be deselected
+        // before `DeleteObject`, or the delete fails and leaks the bitmap.
+        let previous_object = unsafe { SelectObject(memory, bitmap) };
+        if previous_object.is_null() || previous_object as isize == -1 {
+            let error = std::io::Error::last_os_error();
+            unsafe {
+                DeleteObject(bitmap);
+                DeleteDC(memory);
+                ReleaseDC(null_mut(), screen);
+            }
+            bail!("SelectObject failed for the startup preview: {error}");
+        }
         unsafe {
-            SelectObject(memory, bitmap);
             std::ptr::copy_nonoverlapping(
                 pixels.as_ptr(),
                 bits as *mut u8,
@@ -296,17 +332,17 @@ mod platform {
             )
         };
 
+        // Capture the error before the cleanup calls overwrite the last error.
+        let update_error = (updated == 0).then(std::io::Error::last_os_error);
         unsafe {
+            SelectObject(memory, previous_object);
             DeleteObject(bitmap);
             DeleteDC(memory);
             ReleaseDC(null_mut(), screen);
         }
 
-        if updated == 0 {
-            bail!(
-                "UpdateLayeredWindow failed for the startup preview: {}",
-                std::io::Error::last_os_error()
-            );
+        if let Some(error) = update_error {
+            bail!("UpdateLayeredWindow failed for the startup preview: {error}");
         }
 
         Ok(())
@@ -314,6 +350,19 @@ mod platform {
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Block until DWM has composed the frames presented so far. Used before
+    /// destroying the layered preview so the window underneath is already
+    /// showing its own backdrop.
+    pub fn flush_compositor() {
+        use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+
+        // SAFETY: DwmFlush takes no arguments and is safe to call whenever DWM
+        // composition is active (always the case on supported Windows).
+        unsafe {
+            DwmFlush();
+        }
     }
 }
 
@@ -330,6 +379,8 @@ mod platform {
             Ok(Self)
         }
     }
+
+    pub fn flush_compositor() {}
 }
 
-pub use platform::PreviewWindow;
+pub use platform::{PreviewWindow, flush_compositor};

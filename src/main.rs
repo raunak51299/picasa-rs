@@ -21,7 +21,7 @@ mod viewer;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use winit::event_loop::{ControlFlow, EventLoop};
@@ -113,7 +113,7 @@ fn run() -> Result<()> {
     }
 
     #[cfg(windows)]
-    let instance = single_instance::SingleInstance::acquire()
+    let mut instance = single_instance::SingleInstance::acquire()
         .context("could not check for a running picasa-rs instance")?;
     #[cfg(windows)]
     if instance.is_none() {
@@ -136,6 +136,22 @@ fn run() -> Result<()> {
             }
             Err(error) => {
                 log::warn!("another viewer is running but did not accept the request: {error:#}");
+                // The owner may have just exited (the mutex was observed
+                // held a moment ago). Retry acquiring briefly instead of
+                // opening a duplicate window beside a live instance; only
+                // start our own viewer once we actually hold the mutex.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    instance = single_instance::SingleInstance::acquire()
+                        .context("could not check for a running picasa-rs instance")?;
+                    if instance.is_some() {
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        bail!("another picasa-rs instance is running but is not responding");
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
     }
@@ -150,7 +166,9 @@ fn run() -> Result<()> {
 
     let proxy = event_loop.create_proxy();
     #[cfg(windows)]
-    if let Err(error) = single_instance::start_server(proxy.clone()) {
+    if instance.is_some()
+        && let Err(error) = single_instance::start_server(proxy.clone())
+    {
         log::warn!("single-instance listener unavailable: {error:#}");
     }
     let mut app = app::App::new(initial_path, proxy)?;

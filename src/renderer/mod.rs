@@ -394,13 +394,17 @@ impl Renderer {
     }
 
     /// Draw one frame. `paint_jobs` must already be tessellated by egui.
+    ///
+    /// Returns whether a frame was actually submitted to the surface. Surface
+    /// acquisition can decline a frame (occluded, timed out, or reconfigured),
+    /// and callers must not treat that as content on screen.
     pub fn render(
         &mut self,
         photo: Option<PhotoDraw<'_>>,
         paint_jobs: &[egui::ClippedPrimitive],
         mut textures_delta: egui::TexturesDelta,
         screen: ScreenDescriptor,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         // Consume the deltas up front: egui 0.37 panics if a TexturesDelta
         // with pending set/free entries is dropped, including on early returns.
         if !paint_jobs.is_empty()
@@ -423,23 +427,23 @@ impl Renderer {
         }
 
         if self.suspended {
-            return Ok(());
+            return Ok(false);
         }
 
         let surface_texture = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Lost => {
                 log::warn!("surface lost; reconfiguring");
                 self.surface.configure(&self.device, &self.config);
-                return Ok(());
+                return Ok(false);
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 anyhow::bail!("wgpu validation error while acquiring the surface texture");
@@ -562,7 +566,7 @@ impl Renderer {
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(surface_texture);
 
-        Ok(())
+        Ok(true)
     }
 }
 

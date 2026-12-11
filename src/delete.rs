@@ -4,28 +4,37 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
+/// Flags for the shell delete: recycle when possible, and let the shell
+/// ask before permanently deleting anything that cannot be recycled
+/// (network/removable drives, files too large for the bin).
+///
+/// `FOF_NOCONFIRMATION` must NOT be set: it answers "Yes to All" to every
+/// dialog, and on modern Windows it suppresses the `FOF_WANTNUKEWARNING`
+/// prompt despite the documentation saying the warning partially overrides
+/// it — un-recyclable files would be destroyed permanently without asking.
+/// Without it, ordinary recycles stay silent (the OS-level delete
+/// confirmation is off by default) while permanent deletions still prompt.
+#[cfg(windows)]
+fn delete_flags() -> u16 {
+    use windows_sys::Win32::UI::Shell::{
+        FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+    };
+    (FOF_ALLOWUNDO | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING) as u16
+}
+
 /// Send `path` to the Recycle Bin. The shell handles the move so the file can
 /// still be restored from Explorer; the operation is silent because the viewer
 /// already asked for confirmation.
 pub fn move_to_recycle_bin(path: &Path) -> Result<()> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::Shell::{
-            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-            FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
-        };
+        use windows_sys::Win32::UI::Shell::{FO_DELETE, SHFILEOPSTRUCTW, SHFileOperationW};
 
         let from = wide_path(path)?;
         let mut operation = SHFILEOPSTRUCTW {
             wFunc: FO_DELETE,
             pFrom: from.as_ptr(),
-            // FOF_WANTNUKEWARNING makes the shell ask before permanently deleting
-            // files that cannot go to the Recycle Bin (network or removable drives).
-            fFlags: (FOF_ALLOWUNDO
-                | FOF_NOCONFIRMATION
-                | FOF_SILENT
-                | FOF_NOERRORUI
-                | FOF_WANTNUKEWARNING) as u16,
+            fFlags: delete_flags(),
             ..Default::default()
         };
 
@@ -72,6 +81,22 @@ mod tests {
         let encoded = wide_path(&PathBuf::from(r"C:\Photos\holiday.jpg")).unwrap();
         assert_eq!(&encoded[encoded.len() - 2..], &[0, 0]);
         assert_eq!(encoded.iter().filter(|unit| **unit == 0).count(), 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_flags_never_auto_confirm_permanent_deletion() {
+        use windows_sys::Win32::UI::Shell::{
+            FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_WANTNUKEWARNING,
+        };
+        let flags = delete_flags();
+        // Files that cannot be recycled (network/removable/oversized) must
+        // prompt via the nuke warning instead of vanishing permanently.
+        // FOF_NOCONFIRMATION answers Yes toAll and suppresses that warning
+        // on modern Windows, so it must never be set here.
+        assert_eq!(flags & FOF_NOCONFIRMATION as u16, 0);
+        assert_ne!(flags & FOF_ALLOWUNDO as u16, 0);
+        assert_ne!(flags & FOF_WANTNUKEWARNING as u16, 0);
     }
 
     #[test]

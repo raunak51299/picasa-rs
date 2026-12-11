@@ -115,7 +115,7 @@ impl App {
                 if !repeat {
                     self.show_info = !self.show_info;
                     if self.show_info {
-                        self.photo_info = self.nav.current_path().map(crate::info::read);
+                        self.request_photo_info();
                     }
                 }
             }
@@ -207,7 +207,7 @@ impl App {
             self.slideshow = Some(Slideshow::new(self.slideshow_interval));
             self.toast = Some(Toast {
                 text: format!(
-                    "Slideshow every {} s â€” Space pauses, Esc stops",
+                    "Slideshow every {} s — Space pauses, Esc stops",
                     self.slideshow_interval.as_secs()
                 ),
                 until: Instant::now() + TOAST_DURATION,
@@ -223,7 +223,11 @@ impl App {
         }
         if self.slideshow_interval != previous {
             self.preferences.slideshow_interval = self.slideshow_interval;
-            self.preferences.save();
+            let preferences = self.preferences.clone();
+            self.spawn_job(move || {
+                preferences.save();
+                JobResult::PreferencesSaved
+            });
         }
         self.toast = Some(Toast {
             text: format!(
@@ -258,8 +262,20 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
+        self.spawn_job(move || JobResult::Deleted {
+            result: delete::move_to_recycle_bin(&path),
+            path,
+            name,
+        });
+    }
 
-        match delete::move_to_recycle_bin(&path) {
+    pub(super) fn finish_delete(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        result: anyhow::Result<()>,
+    ) {
+        match result {
             Ok(()) => {
                 self.photos.remove(&path);
                 self.thumbs.remove(&path);
@@ -343,20 +359,11 @@ impl App {
         let Some(path) = self.nav.current_path().map(Path::to_path_buf) else {
             return;
         };
-        match share::copy_path(&path) {
-            Ok(()) => {
-                self.toast = Some(Toast {
-                    text: "Path copied to the clipboard".to_string(),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-            }
-            Err(error) => {
-                self.toast = Some(Toast {
-                    text: truncate(&format!("Could not copy the path: {error:#}"), 150),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-            }
-        }
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: "Path copied to the clipboard".to_string(),
+            err_text: "Could not copy the path".to_string(),
+            result: share::copy_path(&path),
+        });
     }
 
     fn open_current(&mut self) {
@@ -368,20 +375,11 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        match share::open_default(&path) {
-            Ok(()) => {
-                self.toast = Some(Toast {
-                    text: format!("Opened {name} in its default application"),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-            }
-            Err(error) => {
-                self.toast = Some(Toast {
-                    text: truncate(&format!("Could not open {name}: {error:#}"), 150),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-            }
-        }
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: format!("Opened {name} in its default application"),
+            err_text: format!("Could not open {name}"),
+            result: share::open_default(&path),
+        });
     }
 
     fn open_gps_map(&mut self) {
@@ -392,20 +390,12 @@ impl App {
         else {
             return;
         };
-        match share::open_url(url) {
-            Ok(()) => {
-                self.toast = Some(Toast {
-                    text: "Opened the photo location in Google Maps".to_string(),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-            }
-            Err(error) => {
-                self.toast = Some(Toast {
-                    text: truncate(&format!("Could not open Google Maps: {error:#}"), 150),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-            }
-        }
+        let url = url.to_string();
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: "Opened the photo location in Google Maps".to_string(),
+            err_text: "Could not open Google Maps".to_string(),
+            result: share::open_url(&url),
+        });
     }
 
     fn print_current(&mut self) {
@@ -417,21 +407,11 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        match share::print(&path) {
-            Ok(()) => {
-                self.toast = Some(Toast {
-                    text: format!("Opened the print dialog for {name}"),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-                log::info!("sent {} to the print handler", path.display());
-            }
-            Err(error) => {
-                self.toast = Some(Toast {
-                    text: truncate(&format!("Could not print {name}: {error:#}"), 150),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-            }
-        }
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: format!("Opened the print dialog for {name}"),
+            err_text: format!("Could not print {name}"),
+            result: share::print(&path),
+        });
     }
 
     fn reveal_current(&mut self) {
@@ -443,20 +423,11 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        match share::reveal(&path) {
-            Ok(()) => {
-                self.toast = Some(Toast {
-                    text: format!("Showing {name} in Explorer"),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-            }
-            Err(error) => {
-                self.toast = Some(Toast {
-                    text: truncate(&format!("Could not show {name}: {error:#}"), 150),
-                    until: Instant::now() + TOAST_DURATION,
-                });
-            }
-        }
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: format!("Showing {name} in Explorer"),
+            err_text: format!("Could not show {name}"),
+            result: share::reveal(&path),
+        });
     }
 
     /// Zoom in around the viewport centre, matching the HUD `+` button.
@@ -490,6 +461,18 @@ impl App {
     }
 
     pub(super) fn apply_action(&mut self, action: UiAction) {
+        // While the delete confirmation is open, only its own actions (and
+        // closing the viewer) may proceed. Navigating away behind it would
+        // leave `pending_delete` pointing at a photo no longer on screen,
+        // and Enter would then delete that unseen photo.
+        if self.pending_delete.is_some()
+            && !matches!(
+                action,
+                UiAction::ConfirmDelete | UiAction::CancelDelete | UiAction::Close
+            )
+        {
+            return;
+        }
         match action {
             UiAction::Navigate(index) => self.navigate_to(index),
             UiAction::Fit => self.camera.reset_fit(),
@@ -501,7 +484,7 @@ impl App {
             UiAction::ToggleInfo => {
                 self.show_info = !self.show_info;
                 if self.show_info {
-                    self.photo_info = self.nav.current_path().map(crate::info::read);
+                    self.request_photo_info();
                 }
             }
             UiAction::ToggleShare => self.show_share = !self.show_share,
@@ -567,6 +550,9 @@ impl App {
         self.last_click = Some((now, position));
 
         if double_click {
+            // Consume the click pair so a third rapid click starts a fresh
+            // chain instead of re-toggling actual size.
+            self.last_click = None;
             if self.camera.has_image() {
                 self.camera.toggle_actual_size(point);
                 self.dragging = false;
