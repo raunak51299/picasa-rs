@@ -40,7 +40,8 @@ Supported formats: JPEG, PNG, WebP, TIFF, BMP, GIF.
 
 - Windows 10/11 (the viewer is Windows-only: transparency, startup preview,
   single-instance hand-off, and Recycle Bin all use Win32/DWM).
-- Rust 1.88+ (edition 2024) and a `wgpu`-supported GPU (DX12 on Windows).
+- Rust 1.95+ (edition 2024; locked dependencies require it) and a
+  `wgpu`-supported GPU (DX12 on Windows).
 
 ```powershell
 # MSVC (install Visual Studio C++ build tools first)
