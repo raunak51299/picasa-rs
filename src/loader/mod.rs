@@ -15,6 +15,7 @@ use std::sync::atomic::{
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use winit::event_loop::EventLoopProxy;
 
@@ -27,6 +28,12 @@ const STALE_FULL_RADIUS: usize = 5;
 /// Thumbnails are useful across a wider window because the filmstrip can show
 /// dozens of images at once.
 const STALE_THUMB_RADIUS: usize = 48;
+/// Upper bound on the summed raw decode allocations of the worker pool.
+/// Each worker reserves its next decode's header-sized estimate before
+/// allocating; a single image larger than the whole budget is rejected
+/// without decoding. Individual decoders additionally keep their own
+/// 512 MiB limit (see `decoder::decode_rgba`).
+const DECODE_MEMORY_BUDGET: u64 = 768 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum JobKind {
@@ -248,12 +255,84 @@ struct Shared {
     /// Updated once the real GPU limit is known. The loader starts before the
     /// renderer so the first decode can overlap adapter/device creation.
     max_texture_dim: AtomicU32,
+    /// Raw decode bytes currently reserved by workers (see
+    /// `DECODE_MEMORY_BUDGET`), with the condvar workers wait on while the
+    /// pool is saturated.
+    decode_reserved: Mutex<u64>,
+    decode_budget_wait: Condvar,
 }
 
 impl Shared {
     fn thumb_viewport(&self) -> Option<Range<usize>> {
         let packed = self.thumb_viewport.load(AtomicOrdering::Relaxed);
         option_viewport((packed >> 32) as usize, packed as u32 as usize)
+    }
+
+    /// Reserve `estimate` bytes of decode memory, waiting (in short polls
+    /// so shutdown is noticed promptly) until the pool has room. An estimate
+    /// larger than the whole budget is rejected outright; during shutdown
+    /// the decode proceeds untracked and its cancellation token stops it.
+    fn reserve_bytes(
+        &self,
+        estimate: u64,
+    ) -> Result<Option<DecodeReservationGuard<'_>>, ReserveError> {
+        if estimate > DECODE_MEMORY_BUDGET {
+            return Err(ReserveError::TooLarge);
+        }
+        let mut reserved = lock(&self.decode_reserved);
+        loop {
+            if self.queue.is_shutdown() {
+                return Ok(None);
+            }
+            if *reserved + estimate <= DECODE_MEMORY_BUDGET {
+                *reserved += estimate;
+                return Ok(Some(DecodeReservationGuard {
+                    shared: self,
+                    bytes: estimate,
+                }));
+            }
+            reserved = match self
+                .decode_budget_wait
+                .wait_timeout(reserved, Duration::from_millis(50))
+            {
+                Ok((guard, _)) => guard,
+                Err(poisoned) => poisoned.into_inner().0,
+            };
+        }
+    }
+
+    fn reserve_decode(
+        &self,
+        path: &Path,
+    ) -> Result<Option<DecodeReservationGuard<'_>>, ReserveError> {
+        match decoder::probe_rgba_bytes(path) {
+            Some(estimate) => self.reserve_bytes(estimate),
+            // Header unreadable: decode proceeds untracked (it will error
+            // on its own if the file is truly undecodable).
+            None => Ok(None),
+        }
+    }
+}
+
+/// Why a decode reservation was refused.
+#[derive(Debug)]
+enum ReserveError {
+    /// One frame larger than the whole budget: do not decode at all.
+    TooLarge,
+}
+
+/// A worker's hold on the global decode-memory budget. Dropping it (after
+/// the decode finishes) returns the bytes and wakes waiting workers.
+struct DecodeReservationGuard<'a> {
+    shared: &'a Shared,
+    bytes: u64,
+}
+
+impl Drop for DecodeReservationGuard<'_> {
+    fn drop(&mut self) {
+        let mut reserved = lock(&self.shared.decode_reserved);
+        *reserved = reserved.saturating_sub(self.bytes);
+        self.shared.decode_budget_wait.notify_all();
     }
 }
 
@@ -275,6 +354,8 @@ impl Loader {
             thumb_viewport: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
             max_texture_dim: AtomicU32::new(max_texture_dim.max(1)),
+            decode_reserved: Mutex::new(0),
+            decode_budget_wait: Condvar::new(),
         });
 
         let worker_count = std::thread::available_parallelism()
@@ -386,10 +467,28 @@ fn worker_loop(shared: Arc<Shared>, proxy: EventLoopProxy<UserEvent>, sender: Se
         }
         let current = shared.current_index.load(AtomicOrdering::Relaxed);
         let thumb_viewport = shared.thumb_viewport();
+        // Reserve against the global decode-memory budget before allocating
+        // (the guard releases the bytes when this iteration ends). Stale
+        // jobs skip the reservation entirely.
+        let reservation = if is_stale(job.index, current, job.kind, thumb_viewport.clone()) {
+            Ok(None)
+        } else {
+            shared.reserve_decode(&job.path)
+        };
         let event = if is_stale(job.index, current, job.kind, thumb_viewport) {
             LoaderEvent::Stale {
                 path: job.path.clone(),
                 kind: job.kind,
+            }
+        } else if reservation.is_err() {
+            log::warn!(
+                "skipping {}: frame exceeds the decode memory budget",
+                job.path.display()
+            );
+            LoaderEvent::Error {
+                path: job.path.clone(),
+                kind: job.kind,
+                message: "image is too large to decode safely".to_string(),
             }
         } else {
             decode_job(&shared, &job)
@@ -411,7 +510,8 @@ fn decode_job(shared: &Shared, job: &Job) -> LoaderEvent {
             decoder::decode_full(&job.path, max_texture_dim, &|| shared.queue.is_shutdown())
                 .map(LoaderEvent::Full)
         }
-        JobKind::Thumb => decoder::decode_thumbnail(&job.path).map(LoaderEvent::Thumb),
+        JobKind::Thumb => decoder::decode_thumbnail(&job.path, &|| shared.queue.is_shutdown())
+            .map(LoaderEvent::Thumb),
         JobKind::Animation => {
             let max_texture_dim = shared.max_texture_dim.load(AtomicOrdering::Relaxed);
             // Animations are only useful for the current photo; stop
@@ -587,6 +687,34 @@ mod tests {
         assert_eq!(option_viewport(0, 0), None);
         assert_eq!(option_viewport(4, 4), None);
         assert_eq!(option_viewport(4, 9), Some(4..9));
+    }
+
+    #[test]
+    fn decode_reservations_are_accounted_against_the_budget() {
+        let shared = Shared {
+            queue: Arc::new(JobQueue::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            current_index: AtomicUsize::new(0),
+            thumb_viewport: AtomicU64::new(0),
+            sequence: AtomicU64::new(0),
+            max_texture_dim: AtomicU32::new(8192),
+            decode_reserved: Mutex::new(0),
+            decode_budget_wait: Condvar::new(),
+        };
+
+        // A single frame larger than the whole budget is rejected without
+        // reserving anything.
+        assert!(matches!(
+            shared.reserve_bytes(DECODE_MEMORY_BUDGET + 1),
+            Err(ReserveError::TooLarge)
+        ));
+        assert_eq!(*lock(&shared.decode_reserved), 0);
+
+        let held = shared.reserve_bytes(400 * 1024 * 1024).unwrap();
+        assert!(held.is_some());
+        assert_eq!(*lock(&shared.decode_reserved), 400 * 1024 * 1024);
+        drop(held);
+        assert_eq!(*lock(&shared.decode_reserved), 0);
     }
 
     #[test]

@@ -30,7 +30,9 @@ fn main() {
 
 fn compile_gnu(root: &Path, out: &Path, rc: &Path) {
     let object = out.join("picasa-rs-resource.o");
-    let status = Command::new("windres")
+    // The icon is cosmetic: a missing windres (fresh machine, CI check
+    // job) warns and builds without it instead of failing the whole build.
+    let status = match Command::new("windres")
         .arg("--input-format=rc")
         .arg("--output-format=coff")
         .arg("-I")
@@ -39,15 +41,30 @@ fn compile_gnu(root: &Path, out: &Path, rc: &Path) {
         .arg("-o")
         .arg(&object)
         .status()
-        .expect("could not run windres; install MinGW-w64 binutils");
+    {
+        Ok(status) => status,
+        Err(error) => {
+            println!(
+                "cargo:warning=windres not available ({error}); building without the embedded icon"
+            );
+            return;
+        }
+    };
 
     assert!(status.success(), "windres failed with {status}");
     println!("cargo:rustc-link-arg={}", object.display());
 }
 
 fn compile_msvc(root: &Path, out: &Path, rc: &Path) {
-    let rc_exe =
-        find_rc().expect("could not find rc.exe; install the Windows SDK or the MSVC build tools");
+    // Same policy as the GNU branch: a missing rc.exe is a warning, not a
+    // build failure — the icon is cosmetic and the app tolerates its
+    // absence at runtime.
+    let Some(rc_exe) = find_rc() else {
+        println!(
+            "cargo:warning=rc.exe not found; building without the embedded icon (install the Windows SDK or the MSVC build tools for the icon)"
+        );
+        return;
+    };
     let resource = out.join("picasa-rs-resource.res");
     let status = Command::new(&rc_exe)
         .arg("/nologo")

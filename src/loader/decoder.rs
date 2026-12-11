@@ -426,8 +426,24 @@ pub fn decode_preview(path: &Path, max_width: u32, max_height: u32) -> Result<Rg
     })
 }
 
-pub fn decode_thumbnail(path: &Path) -> Result<Thumbnail> {
+/// Raw RGBA bytes a full decode of `path` would allocate, from the header
+/// dimensions alone (no pixel decode). `None` when the header cannot be
+/// read. Used to reserve against the loader's global decode-memory budget
+/// before allocating.
+pub fn probe_rgba_bytes(path: &Path) -> Option<u64> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = reader.into_dimensions().ok()?;
+    (width as u64).checked_mul(height as u64)?.checked_mul(4)
+}
+
+pub fn decode_thumbnail(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Thumbnail> {
     let rgba = decode_rgba(path)?;
+    if cancelled() {
+        bail!("decode cancelled");
+    }
     let orientation = read_orientation(path).unwrap_or(1);
 
     // Thumbnail in the raw orientation, then rotate the small result —
@@ -540,7 +556,7 @@ mod tests {
     use super::{
         MAX_ANIMATION_BYTES, animation_delay, canvas_exceeds_budget,
         collect_animation_frames_with_caps, decode_animation, fit_dimensions, orient_rgba,
-        resize_animation, supports_animation,
+        probe_rgba_bytes, resize_animation, supports_animation,
     };
     use std::time::Duration;
 
@@ -755,6 +771,20 @@ mod tests {
                 "unexpected error: {error:#}"
             ),
         }
+    }
+
+    #[test]
+    fn probe_reports_the_raw_frame_size_from_the_header() {
+        let directory =
+            std::env::temp_dir().join(format!("picasa-rs-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("probe.png");
+        RgbaImage::new(40, 30).save(&path).unwrap();
+
+        assert_eq!(probe_rgba_bytes(&path), Some(40 * 30 * 4));
+        assert_eq!(probe_rgba_bytes(&directory.join("missing.png")), None);
+
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
