@@ -4,10 +4,11 @@
 //! future version can add settings without breaking an older one.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use crate::app::slideshow::{DEFAULT_INTERVAL, clamp_interval};
 
@@ -85,11 +86,23 @@ impl Preferences {
             return fs::write(path, self.to_toml())
                 .with_context(|| format!("could not write preferences to {}", path.display()));
         };
-        // Write beside the target and rename so a crash never leaves a
-        // truncated config file behind.
+        // Write beside the target, sync, and rename so a crash or power
+        // loss never leaves a truncated config file behind.
         let temporary = parent.join("config.toml.tmp");
-        fs::write(&temporary, self.to_toml())
-            .with_context(|| format!("could not write preferences to {}", temporary.display()))?;
+        let write_result = (|temporary: &Path| -> Result<()> {
+            let mut file = fs::File::create(temporary).with_context(|| {
+                format!("could not write preferences to {}", temporary.display())
+            })?;
+            file.write_all(self.to_toml().as_bytes()).with_context(|| {
+                format!("could not write preferences to {}", temporary.display())
+            })?;
+            file.sync_all()
+                .with_context(|| format!("could not sync preferences file {}", temporary.display()))
+        })(&temporary);
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
         fs::rename(&temporary, path).map_err(|error| {
             let _ = fs::remove_file(&temporary);
             anyhow::Error::new(error)
@@ -104,22 +117,29 @@ impl Preferences {
             if line.is_empty() || (line.starts_with('[') && line.ends_with(']')) {
                 continue;
             }
+            // Per-line tolerance: one malformed line (hand edit, future
+            // version's syntax) must not discard every other preference.
             let Some((key, value)) = line.split_once('=') else {
-                bail!("line {}: expected `key = value`", index + 1);
+                log::warn!(
+                    "preferences line {}: expected `key = value`, skipping",
+                    index + 1
+                );
+                continue;
             };
             let key = key.trim();
             let value = value.trim();
             match key {
                 "slideshow_interval_secs" => {
-                    let seconds: f64 = value.parse().with_context(|| {
-                        format!(
-                            "line {}: slideshow_interval_secs must be a number",
-                            index + 1
-                        )
-                    })?;
-                    if !seconds.is_finite() {
-                        bail!("line {}: slideshow_interval_secs must be finite", index + 1);
-                    }
+                    let seconds: f64 = match value.parse::<f64>() {
+                        Ok(seconds) if seconds.is_finite() => seconds,
+                        _ => {
+                            log::warn!(
+                                "preferences line {}: slideshow_interval_secs must be a finite number, skipping",
+                                index + 1
+                            );
+                            continue;
+                        }
+                    };
                     // Clamp before converting: `from_secs_f64` panics on
                     // overflow, and a hand-edited config must not crash
                     // every launch. `clamp_interval` then applies the
@@ -128,21 +148,26 @@ impl Preferences {
                         clamp_interval(Duration::from_secs_f64(seconds.clamp(0.0, 30.0)));
                 }
                 "scrim_opacity" => {
-                    let opacity: f32 = value.parse().with_context(|| {
-                        format!("line {}: scrim_opacity must be a number", index + 1)
-                    })?;
-                    if !opacity.is_finite() {
-                        bail!("line {}: scrim_opacity must be finite", index + 1);
-                    }
+                    let opacity: f32 = match value.parse::<f32>() {
+                        Ok(opacity) if opacity.is_finite() => opacity,
+                        _ => {
+                            log::warn!(
+                                "preferences line {}: scrim_opacity must be a finite number, skipping",
+                                index + 1
+                            );
+                            continue;
+                        }
+                    };
                     preferences.scrim_opacity = opacity.clamp(0.0, 1.0);
                 }
-                "confirm_delete" => {
-                    preferences.confirm_delete = match value {
-                        "true" => true,
-                        "false" => false,
-                        _ => bail!("line {}: confirm_delete must be true or false", index + 1),
-                    };
-                }
+                "confirm_delete" => match value {
+                    "true" => preferences.confirm_delete = true,
+                    "false" => preferences.confirm_delete = false,
+                    _ => log::warn!(
+                        "preferences line {}: confirm_delete must be true or false, skipping",
+                        index + 1
+                    ),
+                },
                 _ => {}
             }
         }
@@ -150,12 +175,14 @@ impl Preferences {
     }
 
     pub fn to_toml(&self) -> String {
+        // Shortest round-trip formatting so fractional values survive a
+        // save/load cycle unchanged (4.5s stays 4.5s, 0.757 stays 0.757).
         format!(
             "# picasa-rs preferences\n\
              slideshow_interval_secs = {}\n\
-             scrim_opacity = {:.2}\n\
+             scrim_opacity = {}\n\
              confirm_delete = {}\n",
-            self.slideshow_interval.as_secs(),
+            self.slideshow_interval.as_secs_f64(),
             self.scrim_opacity,
             self.confirm_delete
         )
@@ -176,7 +203,7 @@ pub fn config_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::Preferences;
+    use super::{DEFAULT_SCRIM_OPACITY, Preferences};
     use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -246,11 +273,31 @@ confirm_delete = false
     }
 
     #[test]
-    fn malformed_values_are_rejected() {
-        assert!(Preferences::parse("slideshow_interval_secs = fast\n").is_err());
-        assert!(Preferences::parse("scrim_opacity = NaN\n").is_err());
-        assert!(Preferences::parse("confirm_delete = yes\n").is_err());
-        assert!(Preferences::parse("not a key value pair\n").is_err());
+    fn malformed_lines_are_skipped_not_fatal() {
+        // One bad line must not discard the valid ones around it.
+        let preferences = Preferences::parse(
+            "slideshow_interval_secs = fast\nscrim_opacity = 0.5\nconfirm_delete = yes\nnot a key value pair\n",
+        )
+        .unwrap();
+        assert_eq!(preferences.slideshow_interval, Duration::from_secs(4));
+        assert_eq!(preferences.scrim_opacity, 0.5);
+        assert!(preferences.confirm_delete);
+
+        let preferences = Preferences::parse("scrim_opacity = NaN\n").unwrap();
+        assert_eq!(preferences.scrim_opacity, DEFAULT_SCRIM_OPACITY);
+    }
+
+    #[test]
+    fn fractional_values_round_trip_without_loss() {
+        let preferences = Preferences {
+            slideshow_interval: Duration::from_millis(4500),
+            scrim_opacity: 0.757,
+            confirm_delete: true,
+        };
+        assert_eq!(
+            Preferences::parse(&preferences.to_toml()).unwrap(),
+            preferences
+        );
     }
 
     #[test]

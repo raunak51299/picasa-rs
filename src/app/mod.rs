@@ -21,7 +21,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use crate::animation::Playback;
 use crate::info::{self, PhotoInfo};
@@ -204,7 +204,9 @@ pub struct App {
     hud_anchor: Option<PhysicalPosition<f64>>,
     ui_hovered: bool,
     /// True while the pointer is over a borderless-window resize edge.
-    resize_hovered: bool,
+    /// Resize edge the OS cursor was last set for, so mouse-move storms
+    /// only touch the cursor when the edge actually changes.
+    resize_cursor: Option<ResizeDirection>,
     scroll_filmstrip: bool,
     /// Expanded range of filmstrip indices whose thumbnails are wanted.
     thumb_viewport: Option<Range<usize>>,
@@ -414,7 +416,7 @@ impl App {
             hud_intro_done: false,
             hud_anchor: None,
             ui_hovered: false,
-            resize_hovered: false,
+            resize_cursor: None,
             scroll_filmstrip: true,
             thumb_viewport: None,
             photo_fade: 1.0,
@@ -1272,6 +1274,9 @@ impl ApplicationHandler<UserEvent> for App {
                             Vec2::new((position.x - last.x) as f32, (position.y - last.y) as f32);
                         if delta.length() > 0.01 {
                             self.camera.pan_by(delta);
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
                         }
                     }
                     self.drag_last = Some(position);
@@ -1279,25 +1284,28 @@ impl ApplicationHandler<UserEvent> for App {
 
                 if let Some(window) = &self.window {
                     // egui owns the cursor icon everywhere else, but the
-                    // resize edges are outside its UI.
+                    // resize edges are outside its UI. Only touch the OS
+                    // cursor when the edge changes: egui's own repaint
+                    // response drives hover redraws, so forcing a frame
+                    // per mouse-move event just burns GPU on jitter.
                     let point = Vec2::new(position.x as f32, position.y as f32);
-                    if let Some(direction) = self.resize_direction(point) {
-                        window.set_cursor(CursorIcon::from(direction));
-                        self.resize_hovered = true;
-                    } else if self.resize_hovered {
-                        window.set_cursor(CursorIcon::Default);
-                        self.resize_hovered = false;
+                    let direction = self.resize_direction(point);
+                    if direction != self.resize_cursor {
+                        self.resize_cursor = direction;
+                        window.set_cursor(direction.map_or(CursorIcon::Default, CursorIcon::from));
                     }
-                    window.request_redraw();
                 }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
                 self.dragging = false;
                 self.drag_last = None;
-                self.resize_hovered = false;
+                let was_resize_cursor = self.resize_cursor.take().is_some();
                 self.ui_hovered = false;
                 if let Some(window) = &self.window {
+                    if was_resize_cursor {
+                        window.set_cursor(CursorIcon::Default);
+                    }
                     window.request_redraw();
                 }
             }
@@ -1567,8 +1575,11 @@ impl ApplicationHandler<UserEvent> for App {
                 None => deadline,
             });
         }
-        if let Some(playback) = &self.animation {
-            let deadline = playback.next_deadline();
+        if let Some(deadline) = self
+            .animation
+            .as_ref()
+            .and_then(|playback| playback.next_deadline())
+        {
             next_deadline = Some(match next_deadline {
                 Some(existing) => existing.min(deadline),
                 None => deadline,

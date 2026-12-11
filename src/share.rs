@@ -1,7 +1,6 @@
 //! Share actions: clipboard, Explorer, and the default application.
 
 use std::borrow::Cow;
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -11,12 +10,17 @@ use crate::loader::decoder;
 use crate::rotate;
 
 /// Decode the photo as it appears on screen: EXIF orientation applied.
+/// Streams from the file (no whole-file compressed copy held alongside the
+/// decoded pixels); orientation is read from the file separately.
 pub fn display_rgba(path: &Path) -> Result<RgbaImage> {
-    let data = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-    let decoded = image::load_from_memory(&data)
+    let decoded = image::ImageReader::open(path)
+        .with_context(|| format!("could not open {}", path.display()))?
+        .with_guessed_format()
+        .with_context(|| format!("could not identify the format of {}", path.display()))?
+        .decode()
         .with_context(|| format!("could not decode {}", path.display()))?
         .to_rgba8();
-    let orientation = rotate::read_orientation(&data).unwrap_or(1) as u8;
+    let orientation = rotate::read_orientation_file(path).unwrap_or(1) as u8;
     Ok(decoder::orient_rgba(&decoded, orientation))
 }
 
@@ -95,11 +99,11 @@ fn shell_execute(verb: &str, path: &Path, description: &str) -> Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
     let operation: Vec<u16> = verb.encode_utf16().chain(std::iter::once(0)).collect();
-    let file: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let mut file: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if file.contains(&0) {
+        bail!("the path contains an interior NUL character");
+    }
+    file.push(0);
 
     // SAFETY: both strings are NUL-terminated and outlive the call.
     let result = unsafe {
@@ -132,6 +136,8 @@ fn shell_execute(_verb: &str, path: &Path, description: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use image::{Rgba, RgbaImage};
 

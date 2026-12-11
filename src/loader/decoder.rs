@@ -97,6 +97,9 @@ pub struct Animation {
     pub width: u32,
     pub height: u32,
     pub frames: Vec<AnimationFrame>,
+    /// Total plays: `None` loops forever, `Some(n)` plays `n` times in
+    /// total (the file's own loop count) and then holds the last frame.
+    pub loop_count: Option<u32>,
 }
 
 /// Whether the extension can contain an animation. Static GIF/WebP files also
@@ -147,7 +150,7 @@ pub fn decode_animation(
     let format = image::ImageFormat::from_path(path)
         .with_context(|| format!("could not identify the format of {}", path.display()))?;
     let limit = max_texture_dim.max(1);
-    let frames = match format {
+    let (frames, loop_count) = match format {
         image::ImageFormat::Gif => {
             let file =
                 File::open(path).with_context(|| format!("could not open {}", path.display()))?;
@@ -164,7 +167,11 @@ pub fn decode_animation(
             limits.max_image_height = Some(height);
             limits.max_alloc = Some(MAX_ANIMATION_BYTES as u64);
             decoder.set_limits(limits)?;
-            collect_animation_frames(decoder.into_frames(), limit, cancelled)?
+            let loop_count = loop_count_of(decoder.loop_count());
+            (
+                collect_animation_frames(decoder.into_frames(), limit, cancelled)?,
+                loop_count,
+            )
         }
         image::ImageFormat::WebP => {
             let file =
@@ -174,7 +181,11 @@ pub fn decode_animation(
             if canvas_exceeds_budget(width, height) {
                 bail!("animation canvas {width}x{height} is too large to decode safely");
             }
-            collect_animation_frames(decoder.into_frames(), limit, cancelled)?
+            let loop_count = loop_count_of(decoder.loop_count());
+            (
+                collect_animation_frames(decoder.into_frames(), limit, cancelled)?,
+                loop_count,
+            )
         }
         _ => bail!("animated playback is only supported for GIF and WebP files"),
     };
@@ -188,7 +199,16 @@ pub fn decode_animation(
         width,
         height,
         frames: frames.into_iter().map(|frame| frame.frame).collect(),
+        loop_count,
     })
+}
+
+/// Normalize a decoder's loop count: `None` means loop forever.
+fn loop_count_of(count: image::metadata::LoopCount) -> Option<u32> {
+    match count {
+        image::metadata::LoopCount::Infinite => None,
+        image::metadata::LoopCount::Finite(times) => Some(times.get()),
+    }
 }
 
 struct SizedFrame {
@@ -294,19 +314,28 @@ where
 }
 
 /// Resize every frame to the exact dimensions of an existing GPU texture.
+/// If a frame buffer does not match the animation dimensions (a producer
+/// invariant violation), the animation is returned unresized rather than
+/// panicking on the UI thread.
 pub fn resize_animation(mut animation: Animation, width: u32, height: u32) -> Animation {
     if animation.width == width && animation.height == height {
         return animation;
     }
-    for frame in &mut animation.frames {
-        let image = RgbaImage::from_raw(
-            animation.width,
-            animation.height,
-            std::mem::take(&mut frame.rgba),
-        )
-        .expect("animation frame dimensions must match its pixel buffer");
-        frame.rgba =
-            image::imageops::resize(&image, width, height, FilterType::Lanczos3).into_raw();
+    let mut resized = Vec::with_capacity(animation.frames.len());
+    for frame in &animation.frames {
+        let Some(image) =
+            RgbaImage::from_raw(animation.width, animation.height, frame.rgba.clone())
+        else {
+            log::warn!(
+                "animation frame buffer does not match its dimensions; keeping original size"
+            );
+            return animation;
+        };
+        resized
+            .push(image::imageops::resize(&image, width, height, FilterType::Lanczos3).into_raw());
+    }
+    for (frame, rgba) in animation.frames.iter_mut().zip(resized) {
+        frame.rgba = rgba;
     }
     animation.width = width;
     animation.height = height;
@@ -333,7 +362,7 @@ pub fn decode_full(
     if cancelled() {
         bail!("decode cancelled");
     }
-    let orientation = read_orientation(path).unwrap_or(1);
+    let orientation = orientation_or_default(path);
 
     let limit = max_texture_dim.max(1);
     if rgba.width() > limit || rgba.height() > limit {
@@ -370,8 +399,14 @@ pub fn downscale_full(full: FullImage, max_texture_dim: u32) -> FullImage {
         return full;
     }
 
-    let image = RgbaImage::from_raw(full.width, full.height, full.rgba)
-        .expect("decoded image dimensions must match its pixel buffer");
+    // Guarded by the length check so the `expect` below cannot fire; a
+    // mismatched buffer keeps the original image instead of panicking.
+    if full.rgba.len() != full.width as usize * full.height as usize * 4 {
+        log::warn!("decoded image buffer does not match its dimensions; keeping it unscaled");
+        return full;
+    }
+    let image =
+        RgbaImage::from_raw(full.width, full.height, full.rgba).expect("length checked above");
     let (width, height) = fit_dimensions(image.width(), image.height(), limit);
     let resized = image::imageops::resize(&image, width, height, FilterType::Lanczos3);
 
@@ -393,7 +428,7 @@ pub fn downscale_full(full: FullImage, max_texture_dim: u32) -> FullImage {
 #[cfg(windows)]
 pub fn decode_preview(path: &Path, max_width: u32, max_height: u32) -> Result<RgbaImage> {
     let rgba = decode_rgba(path)?;
-    let orientation = read_orientation(path).unwrap_or(1);
+    let orientation = orientation_or_default(path);
     let (display_width, display_height) = if orientation >= 5 {
         (rgba.height(), rgba.width())
     } else {
@@ -444,7 +479,7 @@ pub fn decode_thumbnail(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Thu
     if cancelled() {
         bail!("decode cancelled");
     }
-    let orientation = read_orientation(path).unwrap_or(1);
+    let orientation = orientation_or_default(path);
 
     // Thumbnail in the raw orientation, then rotate the small result —
     // the same order as `decode_preview`. Orienting at full resolution
@@ -516,6 +551,21 @@ fn read_orientation(path: &Path) -> Option<u8> {
         Some(orientation as u8)
     } else {
         None
+    }
+}
+
+/// Orientation for display, defaulting to upright with a debug log when
+/// the EXIF read fails (the decode itself already succeeded).
+fn orientation_or_default(path: &Path) -> u8 {
+    match read_orientation(path) {
+        Some(orientation) => orientation,
+        None => {
+            log::debug!(
+                "could not read EXIF orientation of {}; treating as upright",
+                path.display()
+            );
+            1
+        }
     }
 }
 

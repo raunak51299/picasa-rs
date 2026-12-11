@@ -37,6 +37,7 @@ jobs:
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item target/release/picasa-rs.exe $stage/
           Copy-Item README.md $stage/
+          Copy-Item LICENSE $stage/
           New-Item -ItemType Directory -Force "$stage/installer" | Out-Null
           Copy-Item packaging/windows/install.ps1 "$stage/installer/"
           Copy-Item packaging/windows/uninstall.ps1 "$stage/installer/"

@@ -135,6 +135,10 @@ impl Renderer {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("picasa-rs-device"),
+            // Ask for everything the adapter offers instead of wgpu's
+            // WebGPU defaults (8192px), so large textures are not silently
+            // capped on adapters that support more.
+            required_limits: adapter.limits(),
             ..Default::default()
         }))
         .context("could not create a wgpu device")?;
@@ -209,6 +213,10 @@ impl Renderer {
             max_texture_side
         );
 
+        // A window launched minimized/zero-sized starts suspended (like
+        // `resize` would leave it) instead of presenting a 1x1 frame.
+        let suspended = !has_drawable_area(PhysicalSize::new(config.width, config.height));
+
         Ok(Self {
             device,
             queue,
@@ -222,7 +230,7 @@ impl Renderer {
             quad,
             mipmaps,
             egui_renderer: None,
-            suspended: false,
+            suspended,
         })
     }
 
@@ -430,9 +438,13 @@ impl Renderer {
             return Ok(false);
         }
 
+        let mut suboptimal = false;
         let surface_texture = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(texture)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Success(texture) => texture,
+            wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
+                suboptimal = true;
+                texture
+            }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 return Ok(false);
             }
@@ -565,6 +577,12 @@ impl Renderer {
         }
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(surface_texture);
+        if suboptimal {
+            // The frame was presented, but the swapchain wants a
+            // reconfigure (size/format drift); apply it now so the next
+            // frame is optimal instead of waiting for an Outdated.
+            self.surface.configure(&self.device, &self.config);
+        }
 
         Ok(true)
     }

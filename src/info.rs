@@ -133,7 +133,9 @@ pub fn read(path: &Path) -> PhotoInfo {
     let exposure = rational(Tag::ExposureTime)
         .filter(|seconds| *seconds > 0.0)
         .map(format_exposure);
-    let aperture = rational(Tag::FNumber).map(|number| format!("f/{number:.1}"));
+    let aperture = rational(Tag::FNumber)
+        .filter(|number| *number > 0.0)
+        .map(|number| format!("f/{number:.1}"));
     let iso = exif
         .get_field(Tag::PhotographicSensitivity, In::PRIMARY)
         .and_then(|field| field.value.get_uint(0));
@@ -315,34 +317,46 @@ impl GpsPosition {
 }
 
 fn gps_position(exif: &Exif) -> Option<GpsPosition> {
-    let coordinate = |tag: Tag, reference_tag: Tag| {
-        let values = match &exif.get_field(tag, In::PRIMARY)?.value {
-            Value::Rational(values) if values.len() >= 3 => values,
-            _ => return None,
+    // A coordinate is only trusted with an in-range magnitude and the
+    // hemisphere letter it was recorded with; corrupt EXIF must not
+    // produce bogus coordinates or a wrong maps link.
+    let coordinate =
+        |tag: Tag, reference_tag: Tag, max_degrees: f64, positive: &str, negative: &str| {
+            let values = match &exif.get_field(tag, In::PRIMARY)?.value {
+                Value::Rational(values) if values.len() >= 3 => values,
+                _ => return None,
+            };
+            let decimal = dms_to_decimal(values)?;
+            if decimal > max_degrees {
+                return None;
+            }
+            let reference = exif
+                .get_field(reference_tag, In::PRIMARY)
+                .and_then(|field| match &field.value {
+                    Value::Ascii(values) => values.first().map(|bytes| {
+                        String::from_utf8_lossy(bytes)
+                            .trim_end_matches('\0')
+                            .trim()
+                            .to_uppercase()
+                    }),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            if reference != positive && reference != negative {
+                return None;
+            }
+            let signed = if reference == negative {
+                -decimal
+            } else {
+                decimal
+            };
+            Some((signed, reference))
         };
-        let decimal = dms_to_decimal(values)?;
-        let reference = exif
-            .get_field(reference_tag, In::PRIMARY)
-            .and_then(|field| match &field.value {
-                Value::Ascii(values) => values.first().map(|bytes| {
-                    String::from_utf8_lossy(bytes)
-                        .trim_end_matches('\0')
-                        .trim()
-                        .to_uppercase()
-                }),
-                _ => None,
-            })
-            .unwrap_or_default();
-        let signed = if reference == "S" || reference == "W" {
-            -decimal
-        } else {
-            decimal
-        };
-        Some((signed, reference))
-    };
 
-    let (latitude, latitude_ref) = coordinate(Tag::GPSLatitude, Tag::GPSLatitudeRef)?;
-    let (longitude, longitude_ref) = coordinate(Tag::GPSLongitude, Tag::GPSLongitudeRef)?;
+    let (latitude, latitude_ref) =
+        coordinate(Tag::GPSLatitude, Tag::GPSLatitudeRef, 90.0, "N", "S")?;
+    let (longitude, longitude_ref) =
+        coordinate(Tag::GPSLongitude, Tag::GPSLongitudeRef, 180.0, "E", "W")?;
     Some(GpsPosition {
         latitude,
         longitude,
@@ -358,7 +372,13 @@ pub fn dms_to_decimal(values: &[exif::Rational]) -> Option<f64> {
     let degrees = values[0].to_f64();
     let minutes = values[1].to_f64();
     let seconds = values[2].to_f64();
-    if !degrees.is_finite() || !minutes.is_finite() || !seconds.is_finite() {
+    if !degrees.is_finite()
+        || !minutes.is_finite()
+        || !seconds.is_finite()
+        || degrees < 0.0
+        || !(0.0..60.0).contains(&minutes)
+        || !(0.0..60.0).contains(&seconds)
+    {
         return None;
     }
     Some(degrees + minutes / 60.0 + seconds / 3600.0)
@@ -419,7 +439,19 @@ pub fn format_exif_date(raw: &str) -> Option<String> {
     {
         return None;
     }
+    let month_number: u32 = month.parse().ok()?;
+    let day_number: u32 = day.parse().ok()?;
+    if !(1..=12).contains(&month_number) || !(1..=31).contains(&day_number) {
+        return None;
+    }
     let time = time.get(..5).unwrap_or(time);
+    if time.len() == 5 {
+        let hour: u32 = time.get(..2)?.parse().ok()?;
+        let minute: u32 = time.get(3..5)?.parse().ok()?;
+        if time.as_bytes().get(2) != Some(&b':') || hour > 23 || minute > 59 {
+            return None;
+        }
+    }
     Some(format!("{year}-{month}-{day} {time}"))
 }
 
@@ -446,6 +478,20 @@ mod tests {
         let decimal = dms_to_decimal(&paris).unwrap();
         assert!((decimal - 48.858_333).abs() < 0.001);
         assert!(dms_to_decimal(&paris[..2]).is_none());
+
+        // Out-of-range components are rejected, not converted.
+        let bad_minutes = [
+            Rational { num: 48, denom: 1 },
+            Rational { num: 60, denom: 1 },
+            Rational { num: 0, denom: 1 },
+        ];
+        assert!(dms_to_decimal(&bad_minutes).is_none());
+        let zero_denom = [
+            Rational { num: 1, denom: 0 },
+            Rational { num: 0, denom: 1 },
+            Rational { num: 0, denom: 1 },
+        ];
+        assert!(dms_to_decimal(&zero_denom).is_none());
     }
 
     #[test]
@@ -464,6 +510,10 @@ mod tests {
         );
         assert_eq!(format_exif_date("not a date"), None);
         assert_eq!(format_exif_date("2024:5:17 14:03:21"), None);
+        assert_eq!(format_exif_date("2024:13:17 14:03:21"), None);
+        assert_eq!(format_exif_date("2024:05:32 14:03:21"), None);
+        assert_eq!(format_exif_date("2024:05:17 25:03:21"), None);
+        assert_eq!(format_exif_date("2024:05:17 14:60:21"), None);
     }
 
     #[test]

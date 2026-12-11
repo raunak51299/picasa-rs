@@ -36,6 +36,18 @@ impl App {
     /// Upload the next frame when its delay has elapsed. Returns true when the
     /// texture changed and the window needs a redraw.
     pub(super) fn advance_animation(&mut self, now: Instant) -> bool {
+        // Playback for a photo that is no longer current (or whose texture
+        // was evicted) must not keep uploading frames or forcing redraws.
+        let stale = self.animation.as_ref().is_some_and(|playback| {
+            self.nav
+                .current_path()
+                .is_none_or(|current| current != playback.path())
+                || !self.photos.contains_key(playback.path())
+        });
+        if stale {
+            self.animation = None;
+            return false;
+        }
         let Some(playback) = self.animation.as_mut() else {
             return false;
         };

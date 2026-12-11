@@ -524,7 +524,7 @@ impl App {
         // resize loop ourselves when the press lands on an edge.
         if let Some(direction) = self.resize_direction(point) {
             self.last_click = None;
-            self.resize_hovered = false;
+            self.resize_cursor = None;
             if let Some(window) = &self.window
                 && let Err(error) = window.drag_resize_window(direction)
             {
@@ -604,22 +604,30 @@ impl App {
         let mut width = (half_size.x * 2.0).max(1.0);
         let mut height = (half_size.y * 2.0).max(1.0);
 
-        // Never make a window so small that the HUD and filmstrip have no room.
+        // Fit inside 90% of the monitor first (room for the native title
+        // bar and taskbar), then grow to the HUD minimums — but never back
+        // past the monitor cap on a small screen.
         const MIN_WIDTH: f32 = 480.0;
         const MIN_HEIGHT: f32 = 360.0;
-        let minimum_scale = (MIN_WIDTH / width).max(MIN_HEIGHT / height).max(1.0);
-        width *= minimum_scale;
-        height *= minimum_scale;
+        let (max_width, max_height) = match &monitor {
+            Some(monitor) => {
+                let size = monitor.size();
+                (
+                    (size.width as f32 * 0.90).max(1.0),
+                    (size.height as f32 * 0.90).max(1.0),
+                )
+            }
+            None => (f32::INFINITY, f32::INFINITY),
+        };
+        let fit = (max_width / width).min(max_height / height).min(1.0);
+        width *= fit;
+        height *= fit;
 
-        // Leave room for the native title bar and the taskbar.
-        if let Some(monitor) = &monitor {
-            let size = monitor.size();
-            let max_width = (size.width as f32 * 0.90).max(1.0);
-            let max_height = (size.height as f32 * 0.90).max(1.0);
-            let fit = (max_width / width).min(max_height / height).min(1.0);
-            width *= fit;
-            height *= fit;
-        }
+        let minimum_scale = (MIN_WIDTH / width).max(MIN_HEIGHT / height).max(1.0);
+        let cap_scale = (max_width / width).min(max_height / height);
+        let scale = minimum_scale.min(cap_scale.max(1.0));
+        width *= scale;
+        height *= scale;
 
         let width = width.round().max(1.0) as u32;
         let height = height.round().max(1.0) as u32;
@@ -632,7 +640,12 @@ impl App {
         super::reapply_window_icon(&window);
         window.set_resizable(true);
         window.set_min_inner_size(Some(PhysicalSize::new(MIN_WIDTH as u32, MIN_HEIGHT as u32)));
-        let _ = window.request_inner_size(PhysicalSize::new(width, height));
+        if window
+            .request_inner_size(PhysicalSize::new(width, height))
+            .is_none()
+        {
+            log::warn!("window refused the requested size {width}x{height}");
+        }
 
         if let Some(monitor) = monitor {
             let monitor_size = monitor.size();

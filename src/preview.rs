@@ -110,7 +110,8 @@ mod platform {
         }
 
         fn show_window(&self) {
-            unsafe {
+            // SAFETY: `self.hwnd` is a live window owned by this preview.
+            let positioned = unsafe {
                 SetWindowPos(
                     self.hwnd,
                     HWND_TOPMOST,
@@ -119,8 +120,21 @@ mod platform {
                     self.width as i32,
                     self.height as i32,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            };
+            if positioned == 0 {
+                log::debug!(
+                    "startup preview SetWindowPos failed: {}",
+                    std::io::Error::last_os_error()
                 );
-                ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            // SAFETY: same live window as above.
+            let shown = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+            if shown == 0 {
+                log::debug!(
+                    "startup preview ShowWindow failed: {}",
+                    std::io::Error::last_os_error()
+                );
             }
         }
 
@@ -197,8 +211,14 @@ mod platform {
         let photo_height = photo.height();
 
         let mut pixels = backdrop_pixels(width, height, backdrop_alpha);
-        let offset_x = (width - photo_width) / 2;
-        let offset_y = (height - photo_height) / 2;
+        if photo_width > width || photo_height > height {
+            // `decode_preview` fits the photo inside the screen bounds, so
+            // this is unreachable in practice; never panic compositing.
+            log::warn!("startup preview photo exceeds the preview size; showing backdrop only");
+            return pixels;
+        }
+        let offset_x = width.saturating_sub(photo_width) / 2;
+        let offset_y = height.saturating_sub(photo_height) / 2;
         let source = photo.as_raw();
         let stride = photo_width as usize * 4;
         for row in 0..photo_height as usize {
@@ -360,8 +380,9 @@ mod platform {
 
         // SAFETY: DwmFlush takes no arguments and is safe to call whenever DWM
         // composition is active (always the case on supported Windows).
-        unsafe {
-            DwmFlush();
+        let result = unsafe { DwmFlush() };
+        if result != 0 {
+            log::debug!("DwmFlush failed (HRESULT {result:#x}); preview hand-off may flash");
         }
     }
 }

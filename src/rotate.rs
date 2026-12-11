@@ -3,7 +3,9 @@
 //! Rotation is a session-only view transform; this module only reads
 //! orientation tags.
 
+#[cfg(test)]
 use std::io::Cursor;
+use std::path::Path;
 
 #[cfg(test)]
 use anyhow::bail;
@@ -15,17 +17,31 @@ use exif::{Field, Value};
 use exif::{In, Reader, Tag};
 
 /// Read the primary orientation from a JPEG or TIFF container.
+/// Test-only since `read_orientation_file` became the production path.
+#[cfg(test)]
 pub fn read_orientation(data: &[u8]) -> Result<u16> {
-    let reader = Reader::new();
-    let exif = reader
+    let exif = Reader::new()
         .read_from_container(&mut Cursor::new(data))
         .context("could not read EXIF data")?;
-    Ok(exif
-        .get_field(Tag::Orientation, In::PRIMARY)
+    Ok(orientation_value(&exif))
+}
+
+/// Read the primary orientation from a file without loading it into memory.
+pub fn read_orientation_file(path: &Path) -> Result<u16> {
+    let file =
+        std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
+    let exif = Reader::new()
+        .read_from_container(&mut std::io::BufReader::new(file))
+        .context("could not read EXIF data")?;
+    Ok(orientation_value(&exif))
+}
+
+fn orientation_value(exif: &exif::Exif) -> u16 {
+    exif.get_field(Tag::Orientation, In::PRIMARY)
         .and_then(|field| field.value.get_uint(0))
-        .map(|value| value as u16)
+        .and_then(|value| u16::try_from(value).ok())
         .filter(|value| (1..=8).contains(value))
-        .unwrap_or(1))
+        .unwrap_or(1)
 }
 
 /// Replace (or add) the EXIF APP1 segment of a JPEG, preserving all other

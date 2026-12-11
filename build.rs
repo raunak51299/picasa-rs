@@ -12,6 +12,9 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=packaging/windows/picasa-rs.rc");
     println!("cargo:rerun-if-changed=packaging/windows/picasa-rs.ico");
+    println!("cargo:rerun-if-env-changed=PATH");
+    println!("cargo:rerun-if-env-changed=ProgramFiles");
+    println!("cargo:rerun-if-env-changed=ProgramFiles(x86)");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -80,6 +83,17 @@ fn compile_msvc(root: &Path, out: &Path, rc: &Path) {
     println!("cargo:rustc-link-arg={}", resource.display());
 }
 
+fn version_key(path: &Path) -> Vec<u64> {
+    path.file_name()
+        .map(|name| name.to_string_lossy())
+        .map(|name| {
+            name.split('.')
+                .map(|part| part.parse::<u64>().unwrap_or(0))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn find_rc() -> Option<PathBuf> {
     if let Ok(output) = Command::new("where").arg("rc.exe").output()
         && output.status.success()
@@ -91,6 +105,9 @@ fn find_rc() -> Option<PathBuf> {
         }
     }
 
+    // Collect candidates from both Program Files roots and pick the newest
+    // SDK version overall (numeric version sort, x64 preferred on ties).
+    let mut candidates: Vec<(Vec<u64>, PathBuf)> = Vec::new();
     for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
         let Some(base) = env::var_os(variable) else {
             continue;
@@ -99,21 +116,20 @@ fn find_rc() -> Option<PathBuf> {
         let Ok(entries) = std::fs::read_dir(kits) else {
             continue;
         };
-        let mut versions: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_dir())
-            .collect();
-        versions.sort();
-        for version in versions.iter().rev() {
+        for entry in entries.flatten() {
+            let version = entry.path();
+            if !version.is_dir() {
+                continue;
+            }
+            let key = version_key(&version);
             for architecture in ["x64", "x86", "arm64"] {
                 let candidate = version.join(architecture).join("rc.exe");
                 if candidate.is_file() {
-                    return Some(candidate);
+                    candidates.push((key.clone(), candidate));
                 }
             }
         }
     }
-
-    None
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, path)| path)
 }

@@ -73,6 +73,7 @@ fn report_fatal_error(error: &anyhow::Error) {
 #[cfg(all(windows, not(debug_assertions)))]
 fn attach_parent_console() {
     use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
         SetStdHandle,
@@ -85,7 +86,9 @@ fn attach_parent_console() {
             return;
         }
         for kind in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            if GetStdHandle(kind).is_null() {
+            // GetStdHandle reports failure as INVALID_HANDLE_VALUE, not null.
+            let handle = GetStdHandle(kind);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
                 if let Ok(console) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
                     SetStdHandle(kind, console.into_raw_handle() as _);
                 }
@@ -103,13 +106,26 @@ fn run() -> Result<()> {
     .init();
     log::info!("startup[{:.1}ms]: main", startup_ms());
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // OsString throughout: `args()` would panic on a non-Unicode path.
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
 
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    if args.iter().any(|arg| {
+        arg.to_str()
+            .is_some_and(|arg| arg == "--help" || arg == "-h")
+    }) {
         #[cfg(all(windows, not(debug_assertions)))]
         attach_parent_console();
         print_help();
         return Ok(());
+    }
+
+    let unknown: Vec<String> = args
+        .iter()
+        .filter(|arg| arg.to_string_lossy().starts_with('-'))
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    if !unknown.is_empty() {
+        log::warn!("ignoring unknown argument(s): {}", unknown.join(" "));
     }
 
     #[cfg(windows)]
@@ -117,9 +133,12 @@ fn run() -> Result<()> {
         .context("could not check for a running picasa-rs instance")?;
     #[cfg(windows)]
     if instance.is_none() {
-        let request = match args.iter().find(|arg| !arg.starts_with('-')) {
+        let request = match args
+            .iter()
+            .find(|arg| !arg.to_string_lossy().starts_with('-'))
+        {
             Some(path) => {
-                let path = PathBuf::from(path);
+                let path = PathBuf::from(path.as_os_str());
                 let path = std::path::absolute(&path)
                     .with_context(|| format!("invalid path: {}", path.display()))?;
                 single_instance::Request::Open(path)
@@ -232,11 +251,11 @@ PREFERENCES:
     );
 }
 
-fn resolve_initial_image(args: &[String]) -> Result<PathBuf> {
+fn resolve_initial_image(args: &[std::ffi::OsString]) -> Result<PathBuf> {
     let candidate = args
         .iter()
-        .find(|arg| !arg.starts_with('-'))
-        .map(PathBuf::from);
+        .find(|arg| !arg.to_string_lossy().starts_with('-'))
+        .map(|arg| PathBuf::from(arg.as_os_str()));
 
     if let Some(candidate) = candidate {
         let path = std::path::absolute(&candidate)

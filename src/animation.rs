@@ -13,6 +13,10 @@ pub struct Playback {
     frames: Vec<AnimationFrame>,
     index: usize,
     next: Instant,
+    /// Full plays remaining; `None` loops forever. At zero the last frame
+    /// is held (finite-loop GIF/WebP semantics).
+    plays_left: Option<u32>,
+    finished: bool,
 }
 
 impl Playback {
@@ -27,6 +31,8 @@ impl Playback {
             frames: animation.frames,
             index: 0,
             next,
+            plays_left: animation.loop_count,
+            finished: false,
         })
     }
 
@@ -46,17 +52,36 @@ impl Playback {
         &self.frames[self.index]
     }
 
-    pub fn next_deadline(&self) -> Instant {
-        self.next
+    /// When the next frame is due, or `None` once a finite loop has played
+    /// out and the last frame is being held.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if self.finished { None } else { Some(self.next) }
     }
 
     pub fn is_due(&self, now: Instant) -> bool {
-        now >= self.next
+        !self.finished && now >= self.next
     }
 
-    /// Advance to the next frame, wrapping at the end, and return it.
+    /// Advance to the next frame and return it. Wraps at the end unless the
+    /// animation's loop count is exhausted, in which case the last frame
+    /// is held forever.
     pub fn advance(&mut self, now: Instant) -> &AnimationFrame {
-        self.index = (self.index + 1) % self.frames.len();
+        if self.finished {
+            return &self.frames[self.index];
+        }
+        self.index += 1;
+        if self.index >= self.frames.len() {
+            if let Some(remaining) = self.plays_left {
+                let remaining = remaining.saturating_sub(1);
+                self.plays_left = Some(remaining);
+                if remaining == 0 {
+                    self.finished = true;
+                    self.index = self.frames.len() - 1;
+                    return &self.frames[self.index];
+                }
+            }
+            self.index = 0;
+        }
         self.next = now + self.frames[self.index].delay;
         &self.frames[self.index]
     }
@@ -78,6 +103,7 @@ mod tests {
                     delay: Duration::from_millis(delay_ms),
                 })
                 .collect(),
+            loop_count: None,
         }
     }
 
@@ -88,7 +114,10 @@ mod tests {
         assert_eq!(playback.frame().rgba.len(), 16);
         assert!(!playback.is_due(start + Duration::from_millis(99)));
         assert!(playback.is_due(start + Duration::from_millis(100)));
-        assert_eq!(playback.next_deadline(), start + Duration::from_millis(100));
+        assert_eq!(
+            playback.next_deadline(),
+            Some(start + Duration::from_millis(100))
+        );
     }
 
     #[test]
@@ -97,11 +126,34 @@ mod tests {
         let mut playback = Playback::new(animation(2, 100), start).unwrap();
 
         playback.advance(start + Duration::from_millis(100));
-        assert_eq!(playback.next_deadline(), start + Duration::from_millis(200));
+        assert_eq!(
+            playback.next_deadline(),
+            Some(start + Duration::from_millis(200))
+        );
         playback.advance(start + Duration::from_millis(200));
-        assert_eq!(playback.next_deadline(), start + Duration::from_millis(300));
+        assert_eq!(
+            playback.next_deadline(),
+            Some(start + Duration::from_millis(300))
+        );
 
         // The second advance wrapped back to frame zero.
+        assert_eq!(playback.frame().delay, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn finite_loop_count_holds_the_last_frame() {
+        let start = Instant::now();
+        let mut animation = animation(2, 100);
+        animation.loop_count = Some(1);
+        let mut playback = Playback::new(animation, start).unwrap();
+
+        playback.advance(start + Duration::from_millis(100));
+        assert_eq!(playback.frame().delay, Duration::from_millis(100));
+        // First (and only) play ends: hold the last frame, never due again.
+        playback.advance(start + Duration::from_millis(200));
+        assert_eq!(playback.next_deadline(), None);
+        assert!(!playback.is_due(start + Duration::from_secs(3600)));
+        playback.advance(start + Duration::from_secs(3600));
         assert_eq!(playback.frame().delay, Duration::from_millis(100));
     }
 

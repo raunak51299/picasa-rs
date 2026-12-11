@@ -368,14 +368,21 @@ impl Loader {
             let shared = Arc::clone(&shared);
             let proxy = proxy.clone();
             let sender = sender.clone();
-            let handle = std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name(format!("picasa-loader-{worker_index}"))
                 .spawn(move || worker_loop(shared, proxy, sender))
-                .expect("failed to spawn image loader thread");
-            threads.push(handle);
+            {
+                Ok(handle) => threads.push(handle),
+                Err(error) => {
+                    log::warn!("could not start loader worker {worker_index}: {error}")
+                }
+            }
+        }
+        if threads.is_empty() {
+            panic!("failed to start any image loader thread");
         }
 
-        log::info!("started {worker_count} image loader threads");
+        log::info!("started {} image loader threads", threads.len());
 
         Self {
             shared,
