@@ -373,6 +373,7 @@ fn gps_position(exif: &Exif) -> Option<GpsPosition> {
 /// Signed decimal degrees `(lat, lon)` for the map scanner; `None` when the
 /// EXIF GPS tags are missing or fail validation (same rules as the info
 /// panel's GPS display).
+#[allow(dead_code)] // consumed by the map scanner (map/scanner.rs)
 pub(crate) fn gps_coordinates(exif: &Exif) -> Option<(f64, f64)> {
     gps_parts(exif).map(|(lat, lon, _, _)| (lat, lon))
 }
@@ -493,6 +494,7 @@ pub fn format_exif_date(raw: &str) -> Option<String> {
 /// Days since 1970-01-01 for a proleptic Gregorian date (Hinnant's
 /// algorithm). Used only for ordering/filtering consistency — EXIF
 /// timestamps carry no timezone, so the result is naive wall time as-if-UTC.
+#[allow(dead_code)] // consumed by the map scanner (map/scanner.rs)
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let year = if month <= 2 { year - 1 } else { year } as i64;
     let era = year.div_euclid(400);
@@ -504,6 +506,7 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
 }
 
 /// `2024:02:29 12:00:00` becomes Unix seconds (naive, as-if-UTC).
+#[allow(dead_code)] // consumed by the map scanner (map/scanner.rs)
 pub fn exif_datetime_to_unix(raw: &str) -> Option<i64> {
     let (year, month, day, hour, minute, second) = parse_exif_datetime(raw)?;
     let days = days_from_civil(year, month, day);
