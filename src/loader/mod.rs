@@ -100,6 +100,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Sentinel folder index for map hover thumbnails: they are requested by
+/// path, not by viewer position, so distance-based staleness must ignore
+/// them (the map may show photos from any folder, or none in the listing).
+pub(crate) const MAP_THUMB_INDEX: usize = usize::MAX;
+
 /// A job is stale when the viewer has moved further than the kind's radius.
 /// Thumbnails inside the visible filmstrip range stay useful even when the
 /// current photo is far away.
@@ -112,7 +117,8 @@ fn is_stale(
     match kind {
         JobKind::Full => index.abs_diff(current) > STALE_FULL_RADIUS,
         JobKind::Thumb => {
-            index.abs_diff(current) > STALE_THUMB_RADIUS
+            index != MAP_THUMB_INDEX
+                && index.abs_diff(current) > STALE_THUMB_RADIUS
                 && !thumb_viewport.is_some_and(|range| range.contains(&index))
         }
         // Animation is only useful for the photo currently on screen.
@@ -432,6 +438,14 @@ impl Loader {
         self.request(path, index, JobKind::Thumb, priority);
     }
 
+    /// Thumbnail for a map hover preview: requested by path with no folder
+    /// index, so it is never stale and dedups against filmstrip requests
+    /// for the same path through the shared claim map.
+    #[allow(dead_code)] // consumed by the map hover card (Task 12)
+    pub fn request_map_thumb(&self, path: &Path, priority: u8) {
+        self.request(path, MAP_THUMB_INDEX, JobKind::Thumb, priority);
+    }
+
     pub fn request_animation(&self, path: &Path, index: usize, priority: u8) {
         self.request(path, index, JobKind::Animation, priority);
     }
@@ -687,6 +701,20 @@ mod tests {
         assert!(is_stale(1, 0, JobKind::Animation, None));
         // The viewport only rescues thumbnail jobs.
         assert!(is_stale(100, 0, JobKind::Full, Some(80..120)));
+    }
+
+    #[test]
+    fn sentinel_map_thumb_is_never_stale_and_dedups() {
+        // Map hover thumbnails carry the usize::MAX sentinel index: the
+        // viewer may be anywhere (or in Map mode), so distance-based
+        // staleness must never drop them.
+        assert!(!is_stale(usize::MAX, 0, JobKind::Thumb, None));
+        assert!(!is_stale(usize::MAX, 10_000, JobKind::Thumb, Some(0..3)));
+        // Same claim/dedup path as filmstrip thumbs (see request_map_thumb).
+        let in_flight: InFlight = Mutex::new(HashMap::new());
+        let path = Path::new("hovered.jpg");
+        assert!(claim_or_upgrade(&in_flight, path, JobKind::Thumb, 1, 7));
+        assert!(!claim_or_upgrade(&in_flight, path, JobKind::Thumb, 1, 8));
     }
 
     #[test]
