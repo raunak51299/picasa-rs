@@ -316,7 +316,7 @@ impl GpsPosition {
     }
 }
 
-fn gps_position(exif: &Exif) -> Option<GpsPosition> {
+fn gps_parts(exif: &Exif) -> Option<(f64, f64, String, String)> {
     // A coordinate is only trusted with an in-range magnitude and the
     // hemisphere letter it was recorded with; corrupt EXIF must not
     // produce bogus coordinates or a wrong maps link.
@@ -357,12 +357,24 @@ fn gps_position(exif: &Exif) -> Option<GpsPosition> {
         coordinate(Tag::GPSLatitude, Tag::GPSLatitudeRef, 90.0, "N", "S")?;
     let (longitude, longitude_ref) =
         coordinate(Tag::GPSLongitude, Tag::GPSLongitudeRef, 180.0, "E", "W")?;
+    Some((latitude, longitude, latitude_ref, longitude_ref))
+}
+
+fn gps_position(exif: &Exif) -> Option<GpsPosition> {
+    let (latitude, longitude, latitude_ref, longitude_ref) = gps_parts(exif)?;
     Some(GpsPosition {
         latitude,
         longitude,
         latitude_ref,
         longitude_ref,
     })
+}
+
+/// Signed decimal degrees `(lat, lon)` for the map scanner; `None` when the
+/// EXIF GPS tags are missing or fail validation (same rules as the info
+/// panel's GPS display).
+pub(crate) fn gps_coordinates(exif: &Exif) -> Option<(f64, f64)> {
+    gps_parts(exif).map(|(lat, lon, _, _)| (lat, lon))
 }
 
 pub fn dms_to_decimal(values: &[exif::Rational]) -> Option<f64> {
@@ -421,8 +433,9 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// `2024:05:17 14:03:21` becomes `2024-05-17 14:03`.
-pub fn format_exif_date(raw: &str) -> Option<String> {
+/// Strictly parse `YYYY:MM:DD HH:MM[:SS]` into components. Seconds are 0
+/// when the `:SS` suffix is absent; a malformed suffix is rejected.
+fn parse_exif_datetime(raw: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
     let raw = raw.trim();
     let (date, time) = raw.split_once(' ')?;
     let mut date_parts = date.split(':');
@@ -439,20 +452,62 @@ pub fn format_exif_date(raw: &str) -> Option<String> {
     {
         return None;
     }
+    let year_number: i32 = year.parse().ok()?;
     let month_number: u32 = month.parse().ok()?;
     let day_number: u32 = day.parse().ok()?;
     if !(1..=12).contains(&month_number) || !(1..=31).contains(&day_number) {
         return None;
     }
-    let time = time.get(..5).unwrap_or(time);
-    if time.len() == 5 {
-        let hour: u32 = time.get(..2)?.parse().ok()?;
-        let minute: u32 = time.get(3..5)?.parse().ok()?;
-        if time.as_bytes().get(2) != Some(&b':') || hour > 23 || minute > 59 {
+    let head = time.get(..5)?;
+    let hour: u32 = head.get(..2)?.parse().ok()?;
+    let minute: u32 = head.get(3..5)?.parse().ok()?;
+    if head.as_bytes().get(2) != Some(&b':') || hour > 23 || minute > 59 {
+        return None;
+    }
+    let rest = &time[5..];
+    let second = if rest.is_empty() {
+        0
+    } else if let Some(seconds) = rest.strip_prefix(':')
+        && seconds.len() == 2
+        && seconds.chars().all(|c| c.is_ascii_digit())
+    {
+        let seconds: u32 = seconds.parse().ok()?;
+        if seconds > 59 {
             return None;
         }
-    }
-    Some(format!("{year}-{month}-{day} {time}"))
+        seconds
+    } else {
+        return None;
+    };
+    Some((year_number, month_number, day_number, hour, minute, second))
+}
+
+/// `2024:05:17 14:03:21` becomes `2024-05-17 14:03`.
+pub fn format_exif_date(raw: &str) -> Option<String> {
+    let (year, month, day, hour, minute, _second) = parse_exif_datetime(raw)?;
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}"
+    ))
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Hinnant's
+/// algorithm). Used only for ordering/filtering consistency — EXIF
+/// timestamps carry no timezone, so the result is naive wall time as-if-UTC.
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year } as i64;
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400; // [0, 399]
+    let mp = ((month + 9) % 12) as i64; // Mar=0 .. Feb=11
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// `2024:02:29 12:00:00` becomes Unix seconds (naive, as-if-UTC).
+pub fn exif_datetime_to_unix(raw: &str) -> Option<i64> {
+    let (year, month, day, hour, minute, second) = parse_exif_datetime(raw)?;
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour as i64 * 3_600 + minute as i64 * 60 + second as i64)
 }
 
 #[cfg(test)]
@@ -514,6 +569,19 @@ mod tests {
         assert_eq!(format_exif_date("2024:05:32 14:03:21"), None);
         assert_eq!(format_exif_date("2024:05:17 25:03:21"), None);
         assert_eq!(format_exif_date("2024:05:17 14:60:21"), None);
+    }
+
+    #[test]
+    fn exif_datetime_converts_to_unix_seconds() {
+        assert_eq!(exif_datetime_to_unix("1970:01:01 00:00:00"), Some(0));
+        assert_eq!(
+            exif_datetime_to_unix("2024:02:29 12:00:00"),
+            Some(1_709_208_000)
+        );
+        assert_eq!(exif_datetime_to_unix("2024:13:01 00:00:00"), None);
+        assert_eq!(exif_datetime_to_unix("2024:01:32 00:00:00"), None);
+        assert_eq!(exif_datetime_to_unix("2024:01:01 24:00:00"), None);
+        assert_eq!(exif_datetime_to_unix("2024:1:01 00:00:00"), None);
     }
 
     #[test]
