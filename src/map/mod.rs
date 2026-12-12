@@ -2,4 +2,5 @@
 //! Nothing in this module runs at photo-viewer startup.
 
 pub mod cache;
+pub mod scanner;
 pub mod spatial;

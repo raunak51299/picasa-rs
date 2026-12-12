@@ -71,6 +71,8 @@ pub enum UserEvent {
     OpenPath(PathBuf),
     /// A background copy finished.
     JobDone,
+    /// A map scan batch is waiting in the scan channel (wiring in Task 8).
+    MapScanWake,
 }
 
 /// Result of slow file work that ran on a worker thread.
@@ -1424,6 +1426,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::LoaderReady => self.drain_loader_events(),
             UserEvent::Focus => self.focus_window(),
             UserEvent::JobDone => self.drain_jobs(),
+            UserEvent::MapScanWake => {} // drained by poll_map_scan from Task 8
             UserEvent::OpenPath(path) => {
                 if let Err(error) = self.open_path(&path) {
                     let message = format!("{error:#}");
