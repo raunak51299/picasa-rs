@@ -10,6 +10,7 @@ mod app;
 mod delete;
 mod info;
 mod loader;
+mod map;
 mod preferences;
 mod preview;
 mod renderer;

@@ -208,7 +208,12 @@ File format: 8-byte magic `PCRSGPS1`, `u32` version (=1), then
 `config::standard().with_limit::<{ 128 * 1024 * 1024 }>()`**, and the file
 length is checked against the same 128 MiB cap *before* decoding — a
 corrupt file with a bogus Vec length prefix must degrade to warn + empty,
-never an OOM abort (covered by a crafted-bytes unit test). Wrong
+never an OOM abort (covered by a crafted-bytes unit test). Additionally the
+Vec length prefix is parsed and bounded before serde decoding
+(`claimed ≤ min(remaining_bytes / 4, 1_000_000)`): verified in bincode
+2.0.1 source that the serde `SeqAccess::size_hint` returns the claimed
+length unclamped and serde allocates from it before any byte limit is
+consulted, so `with_limit` alone is not sufficient. Wrong
 magic/version or decode error → warn-log and start empty (next completion
 overwrites). bincode's native `Encode`/`Decode` derives were considered to
 drop serde entirely, but the serde path stays: serde's `PathBuf` impl is
