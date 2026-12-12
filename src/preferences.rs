@@ -15,32 +15,11 @@ use crate::app::slideshow::{DEFAULT_INTERVAL, clamp_interval};
 pub const DEFAULT_SCRIM_OPACITY: f32 = 0.75;
 pub const DEFAULT_CONFIRM_DELETE: bool = true;
 
-/// Basemap style for Map mode. `#[allow(dead_code)]` until MapState lands
-/// (Task 8); the parser/writer below are exercised by tests meanwhile.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum MapBasemap {
-    #[default]
-    Osm,
-    Dark,
-}
-
-impl MapBasemap {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            MapBasemap::Osm => "osm",
-            MapBasemap::Dark => "dark",
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
     pub slideshow_interval: Duration,
     pub scrim_opacity: f32,
     pub confirm_delete: bool,
-    #[allow(dead_code)] // read by MapState from Task 8
-    pub map_basemap: MapBasemap,
     #[allow(dead_code)] // read by MapState from Task 8
     pub map_include_subfolders: bool,
 }
@@ -51,7 +30,6 @@ impl Default for Preferences {
             slideshow_interval: DEFAULT_INTERVAL,
             scrim_opacity: DEFAULT_SCRIM_OPACITY,
             confirm_delete: DEFAULT_CONFIRM_DELETE,
-            map_basemap: MapBasemap::default(),
             map_include_subfolders: false,
         }
     }
@@ -193,18 +171,6 @@ impl Preferences {
                         index + 1
                     ),
                 },
-                "map_basemap" => {
-                    // Accept quoted ("dark") and bare (dark) spellings.
-                    let unquoted = value.trim_matches('"');
-                    match unquoted {
-                        "osm" => preferences.map_basemap = MapBasemap::Osm,
-                        "dark" => preferences.map_basemap = MapBasemap::Dark,
-                        _ => log::warn!(
-                            "preferences line {}: map_basemap must be \"osm\" or \"dark\", skipping",
-                            index + 1
-                        ),
-                    }
-                }
                 "map_include_subfolders" => match value {
                     "true" => preferences.map_include_subfolders = true,
                     "false" => preferences.map_include_subfolders = false,
@@ -227,12 +193,10 @@ impl Preferences {
              slideshow_interval_secs = {}\n\
              scrim_opacity = {}\n\
              confirm_delete = {}\n\
-             map_basemap = \"{}\"\n\
              map_include_subfolders = {}\n",
             self.slideshow_interval.as_secs_f64(),
             self.scrim_opacity,
             self.confirm_delete,
-            self.map_basemap.as_str(),
             self.map_include_subfolders
         )
     }
@@ -252,7 +216,7 @@ pub fn config_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_SCRIM_OPACITY, MapBasemap, Preferences};
+    use super::{DEFAULT_SCRIM_OPACITY, Preferences};
     use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -367,21 +331,21 @@ confirm_delete = false
 
     #[test]
     fn map_preferences_round_trip_and_tolerate_bad_values() {
-        let dark = Preferences {
-            map_basemap: MapBasemap::Dark,
+        let preferences = Preferences {
             map_include_subfolders: true,
             ..Preferences::default()
         };
-        assert_eq!(Preferences::parse(&dark.to_toml()).unwrap(), dark);
-        assert_eq!(MapBasemap::Osm.as_str(), "osm");
-        assert_eq!(MapBasemap::Dark.as_str(), "dark");
+        assert_eq!(
+            Preferences::parse(&preferences.to_toml()).unwrap(),
+            preferences
+        );
 
-        // Malformed map values keep defaults without discarding other keys.
+        // Malformed map values keep defaults without discarding other
+        // keys; a legacy map_basemap line is ignored (unknown key).
         let preferences = Preferences::parse(
-            "map_basemap = \"sepia\"\nmap_include_subfolders = 3\nscrim_opacity = 0.5\n",
+            "map_basemap = \"dark\"\nmap_include_subfolders = 3\nscrim_opacity = 0.5\n",
         )
         .unwrap();
-        assert_eq!(preferences.map_basemap, MapBasemap::Osm);
         assert!(!preferences.map_include_subfolders);
         assert_eq!(preferences.scrim_opacity, 0.5);
     }

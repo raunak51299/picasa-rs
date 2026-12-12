@@ -5,6 +5,7 @@
 pub mod cache;
 pub mod scanner;
 pub mod spatial;
+pub mod ui;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,7 +19,6 @@ use crate::app::UserEvent;
 use crate::loader::decoder::Thumbnail;
 use crate::map::scanner::{ScanMsg, ScanRequest, spawn_scan};
 use crate::map::spatial::SpatialIndex;
-use crate::preferences::MapBasemap;
 
 const MAP_THUMB_LIMIT: usize = 64;
 
@@ -61,7 +61,6 @@ pub struct MapState {
     /// Active timeline filter, inclusive. `(0, 0)` means "unset" (the next
     /// completed scan fills it with the photos' full range).
     pub time_range: (i64, i64),
-    pub basemap: MapBasemap,
     pub include_subfolders: bool,
     pub hover: Option<HoverState>,
     pub box_drag: Option<BoxDrag>,
@@ -81,18 +80,27 @@ pub struct MapState {
     pub memory: walkers::MapMemory,
     /// `(lat, lon)` the walkers widget follows until the user drags.
     pub my_position: Option<(f64, f64)>,
+    /// True when the view was parked at the world fallback because a
+    /// completed scan found no geotagged photos; cleared when real
+    /// photos take over centering.
+    pub fallback_center: bool,
     pub scan: Option<ScanHandle>,
+    /// Pointer press origin while a potential click is in flight.
+    pub click_press: Option<egui::Pos2>,
     generation: u64,
     /// Bumped on every index mutation (heatmap cache key).
     pub photos_generation: u64,
 }
 
 impl MapState {
-    pub fn new(basemap: MapBasemap, include_subfolders: bool) -> Self {
+    pub fn new(include_subfolders: bool) -> Self {
+        // walkers defaults MapMemory to zoom 16; entry zoom is 13 so the
+        // heatmap crossfade (full below 13) starts visible.
+        let mut memory = walkers::MapMemory::default();
+        let _ = memory.set_zoom(13.0);
         Self {
             index: SpatialIndex::new(),
             time_range: (0, 0),
-            basemap,
             include_subfolders,
             hover: None,
             box_drag: None,
@@ -105,9 +113,11 @@ impl MapState {
             center_on_current: false,
             scan_completed: false,
             tiles: None,
-            memory: walkers::MapMemory::default(),
+            memory,
             my_position: None,
+            fallback_center: false,
             scan: None,
+            click_press: None,
             generation: 0,
             photos_generation: 0,
         }
@@ -126,6 +136,12 @@ impl MapState {
     ) {
         self.cancel_scan();
         self.generation += 1;
+        if self.center_on_current {
+            // Re-rooting at a new folder: forget the old folder's center
+            // (or its world fallback) so scan completion can re-center.
+            self.my_position = None;
+            self.fallback_center = false;
+        }
         let generation = self.generation;
         self.index.clear();
         self.photos_generation += 1;
@@ -243,6 +259,39 @@ impl MapState {
         changed
     }
 
+    /// Point the map at `(lat, lon)` and follow it until the user drags.
+    pub fn center_on(&mut self, lat: f64, lon: f64) {
+        self.my_position = Some((lat, lon));
+        self.memory.center_at(walkers::lon_lat(lon, lat));
+    }
+
+    /// Build the tile source on first render (disk cache + our UA).
+    pub fn ensure_tiles(&mut self, ctx: &egui::Context, tiles_dir: &Path) {
+        if self.tiles.is_some() {
+            return;
+        }
+        if let Err(error) = std::fs::create_dir_all(tiles_dir) {
+            log::warn!(
+                "could not create tile cache {}: {error}",
+                tiles_dir.display()
+            );
+        }
+        let options = walkers::HttpOptions {
+            cache: Some(tiles_dir.to_path_buf()),
+            user_agent: Some(walkers::HeaderValue::from_static(concat!(
+                env!("CARGO_PKG_NAME"),
+                "/",
+                env!("CARGO_PKG_VERSION")
+            ))),
+            ..Default::default()
+        };
+        self.tiles = Some(walkers::HttpTiles::with_options(
+            walkers::sources::OpenStreetMap,
+            options,
+            ctx.clone(),
+        ));
+    }
+
     /// Store a decoded hover thumbnail as an egui texture (cap with
     /// insertion-order eviction). Consumes the `thumb_wanted` marker.
     pub fn insert_map_thumb(&mut self, thumb: Thumbnail, ctx: &egui::Context) {
@@ -273,6 +322,12 @@ impl MapState {
     }
 }
 
+/// `%LOCALAPPDATA%\picasa-rs\tiles` (sibling of the GPS cache file).
+pub fn tiles_dir() -> Option<PathBuf> {
+    crate::map::cache::cache_file_path()
+        .and_then(|path| path.parent().map(|parent| parent.join("tiles")))
+}
+
 /// Intersect a filtered path set with the current folder listing, in
 /// listing order. Subfolder paths (recursive scans) are excluded: a scope
 /// only ever steps through the current folder (map root follows viewer).
@@ -299,7 +354,6 @@ mod tests {
 
     use super::{MapState, ScanHandle, scope_intersection, scope_step};
     use crate::map::spatial::{GeoPhoto, latlon_to_mercator};
-    use crate::preferences::MapBasemap;
 
     fn photo(name: &str, timestamp: i64) -> GeoPhoto {
         GeoPhoto {
@@ -313,12 +367,20 @@ mod tests {
     }
 
     #[test]
+    fn new_map_state_starts_at_zoom_13() {
+        // walkers' MapMemory default zoom is 16; the map must open at the
+        // documented entry zoom 13 (heatmap crossfade starts below it).
+        let state = MapState::new(false);
+        assert_eq!(state.memory.zoom(), 13.0);
+    }
+
+    #[test]
     fn poll_scan_applies_batches_then_done_sets_full_range() {
         use crate::map::scanner::ScanMsg;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
 
-        let mut state = MapState::new(MapBasemap::Osm, false);
+        let mut state = MapState::new(false);
         let (tx, rx) = mpsc::channel();
         state.scan = Some(ScanHandle {
             rx,
@@ -351,7 +413,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
 
-        let mut state = MapState::new(MapBasemap::Osm, false);
+        let mut state = MapState::new(false);
         let (tx, rx) = mpsc::channel();
         drop(tx);
         state.scan = Some(ScanHandle {

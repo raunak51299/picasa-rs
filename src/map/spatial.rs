@@ -34,6 +34,19 @@ pub fn latlon_to_mercator(lat: f64, lon: f64) -> [f64; 2] {
     [x, y]
 }
 
+/// Mercator radius corresponding to `radius_px` screen pixels across a
+/// viewport spanning `bounds` (x span used; y span scales identically in
+/// Web Mercator at a given zoom). Degenerate widths fall back to 1 px.
+pub fn hover_radius_mercator(
+    bounds_min: [f64; 2],
+    bounds_max: [f64; 2],
+    rect_width_px: f32,
+    radius_px: f32,
+) -> f64 {
+    let span = (bounds_max[0] - bounds_min[0]).abs();
+    span * f64::from(radius_px) / f64::from(rect_width_px.max(1.0))
+}
+
 pub fn mercator_to_latlon(p: [f64; 2]) -> (f64, f64) {
     let lon = p[0] * 360.0 - 180.0;
     let lat = (2.0 * (std::f64::consts::PI * (1.0 - 2.0 * p[1])).exp().atan()
@@ -182,7 +195,9 @@ impl Default for SpatialIndex {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{GeoPhoto, SpatialIndex, latlon_to_mercator, mercator_to_latlon};
+    use super::{
+        GeoPhoto, SpatialIndex, hover_radius_mercator, latlon_to_mercator, mercator_to_latlon,
+    };
 
     fn photo(name: &str, lat: f64, lon: f64, timestamp: i64) -> GeoPhoto {
         GeoPhoto {
@@ -286,6 +301,16 @@ mod tests {
                 PathBuf::from("london2.jpg"),
             ]
         );
+    }
+
+    #[test]
+    fn hover_radius_scales_with_viewport_span() {
+        // 0.2 mercator across 1000 px -> 12 px is 0.0024 mercator units.
+        let r = hover_radius_mercator([0.4, 0.4], [0.6, 0.6], 1000.0, 12.0);
+        assert!((r - 0.0024).abs() < 1e-12, "radius {r}");
+        // Degenerate widths never produce inf/NaN.
+        let zero = hover_radius_mercator([0.4, 0.4], [0.6, 0.6], 0.0, 12.0);
+        assert!(zero.is_finite() && zero > 0.0);
     }
 
     #[test]

@@ -17,7 +17,9 @@ const INTERVAL_READOUT_WIDTH: f32 = 30.0;
 impl App {
     pub(super) fn build_ui(&mut self, ctx: &egui::Context) -> Vec<UiAction> {
         if self.view_mode == super::ViewMode::Map {
-            return self.build_map_placeholder(ctx);
+            self.help_visible = false;
+            self.toast_visible = false;
+            return self.build_map_area(ctx);
         }
         let mut actions = Vec::new();
         let now = Instant::now();
@@ -907,43 +909,6 @@ fn readout(ui: &mut egui::Ui, width: f32, text: Option<egui::RichText>) {
             }
         },
     );
-}
-
-impl App {
-    /// Interim Map-mode panel (scan status only) until the walkers panel
-    /// lands in Task 9. Kept deliberately plain: opaque fill, status text.
-    fn build_map_placeholder(&mut self, ctx: &egui::Context) -> Vec<UiAction> {
-        self.help_visible = false;
-        self.toast_visible = false;
-        let text = match self.map_state.as_ref().map(|state| &state.status) {
-            Some(crate::map::MapStatus::Scanning { done, total }) => {
-                format!("Scanning photos… {done} / {total}")
-            }
-            Some(crate::map::MapStatus::Ready { geotagged, scanned }) => {
-                format!("Map — {geotagged} geotagged photos ({scanned} scanned)")
-            }
-            Some(crate::map::MapStatus::Failed(message)) => {
-                format!("Map scan failed: {message}")
-            }
-            _ => "Map".to_string(),
-        };
-        let viewport = ctx.viewport_rect();
-        egui::Area::new(egui::Id::unique("map-placeholder"))
-            .fixed_pos(viewport.min)
-            .order(egui::Order::Background)
-            .show(ctx, |ui| {
-                ui.set_width(viewport.width());
-                ui.set_height(viewport.height());
-                egui::Frame::NONE
-                    .fill(egui::Color32::from_rgb(18, 18, 22))
-                    .show(ui, |ui| {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(egui::RichText::new(text).size(20.0));
-                        });
-                    });
-            });
-        Vec::new()
-    }
 }
 
 fn small_button(ui: &mut egui::Ui, label: &str) -> egui::Response {

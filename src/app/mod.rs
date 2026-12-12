@@ -125,7 +125,7 @@ pub(crate) enum ScanMode {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum UiAction {
+pub(crate) enum UiAction {
     Navigate(usize),
     Fit,
     ActualSize,
@@ -254,13 +254,13 @@ pub struct App {
     /// Incremented per folder scan request; completions carrying an older
     /// generation are stale and discarded.
     scan_generation: u64,
-    view_mode: ViewMode,
+    pub(crate) view_mode: ViewMode,
     /// Built lazily on the first switch to Map mode; `None` in Photo mode
     /// until then (zero map work at startup).
-    map_state: Option<MapState>,
+    pub(crate) map_state: Option<MapState>,
     /// Scoped navigation set from the map (timeline/box filtered paths in
     /// the current folder, nav order). `None` = full folder listing.
-    map_scope: Option<Vec<PathBuf>>,
+    pub(crate) map_scope: Option<Vec<PathBuf>>,
 }
 
 /// Letter shortcuts follow the character the user's layout produces (so R is
@@ -768,6 +768,10 @@ impl App {
             .collect()
     }
 
+    pub(crate) fn nav_current_path(&self) -> Option<PathBuf> {
+        self.nav.current_path().map(Path::to_path_buf)
+    }
+
     pub(crate) fn current_map_root(&self) -> Option<PathBuf> {
         self.nav
             .current_path()
@@ -790,10 +794,7 @@ impl App {
                     // Timing is logged so cold-start regressions are visible:
                     // this must never run before the first toggle.
                     let started = Instant::now();
-                    let mut state = MapState::new(
-                        self.preferences.map_basemap,
-                        self.preferences.map_include_subfolders,
-                    );
+                    let mut state = MapState::new(self.preferences.map_include_subfolders);
                     state.center_on_current = true;
                     self.map_state = Some(state);
                     log::info!(
@@ -834,6 +835,19 @@ impl App {
             let recursive = state.include_subfolders;
             state.start_scan(root, recursive, cache_path, Some(proxy));
         }
+    }
+
+    pub(crate) fn save_preferences_async(&mut self) {
+        let preferences = self.preferences.clone();
+        self.spawn_job(move || {
+            preferences.save();
+            JobResult::PreferencesSaved
+        });
+    }
+
+    pub(crate) fn set_map_include_subfolders_pref(&mut self, include: bool) {
+        self.preferences.map_include_subfolders = include;
+        self.save_preferences_async();
     }
 
     /// Hand a map photo off to the viewer and switch back to Photo mode.
