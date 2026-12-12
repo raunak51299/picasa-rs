@@ -13,7 +13,7 @@ use crate::share;
 use crate::viewer::camera::Vec2;
 
 use super::slideshow::{Slideshow, stepped_interval};
-use super::{App, HELP_DURATION, JobResult, TOAST_DURATION, Toast, UiAction, truncate};
+use super::{App, HELP_DURATION, JobResult, TOAST_DURATION, Toast, UiAction, ViewMode, truncate};
 
 impl App {
     pub(super) fn handle_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, repeat: bool) {
@@ -22,6 +22,24 @@ impl App {
                 match code {
                     KeyCode::Enter | KeyCode::KeyY => self.confirm_delete(),
                     KeyCode::Escape | KeyCode::KeyN => self.pending_delete = None,
+                    _ => {}
+                }
+            }
+            self.record_activity();
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+            return;
+        }
+
+        // Map mode owns the keyboard: photo shortcuts are inert here (the
+        // egui map widget handles pan/zoom keys itself).
+        if self.view_mode == ViewMode::Map {
+            if !repeat {
+                match code {
+                    KeyCode::KeyM | KeyCode::Escape => self.view_mode = ViewMode::Photo,
+                    KeyCode::KeyQ => event_loop.exit(),
+                    KeyCode::F5 => self.restart_map_scan(),
                     _ => {}
                 }
             }
@@ -188,6 +206,7 @@ impl App {
                     .unwrap_or_else(|| self.viewport_center());
                 self.camera.zoom_at(anchor, 1.0 / 1.2);
             }
+            KeyCode::KeyM if !repeat => self.toggle_map(),
             _ => {}
         }
 
@@ -502,6 +521,7 @@ impl App {
             UiAction::ToggleSlideshow => self.toggle_slideshow(),
             UiAction::SlideshowSlower => self.adjust_slideshow(-2),
             UiAction::SlideshowFaster => self.adjust_slideshow(2),
+            UiAction::ToggleMap => self.toggle_map(),
             UiAction::Close => self.quit_requested = true,
         }
 
@@ -530,6 +550,12 @@ impl App {
             {
                 log::warn!("could not start a window resize: {error}");
             }
+            return;
+        }
+
+        // In Map mode the egui map widget owns presses (resize edges above
+        // still work); photo pan/double-click/fullscreen-click must not fire.
+        if self.view_mode == ViewMode::Map {
             return;
         }
 

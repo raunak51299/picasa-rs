@@ -28,6 +28,41 @@ impl App {
             LoaderEvent::Animation(animation) => &animation.path,
             LoaderEvent::Error { path, .. } | LoaderEvent::Stale { path, .. } => path,
         };
+        // Map hover thumbnails route before the nav-index gate below: they
+        // are requested by path and may belong to photos outside the
+        // current folder listing (recursive scans), which the gate would
+        // otherwise drop as stale-index events.
+        let map_thumb_path = match &event {
+            LoaderEvent::Thumb(thumb) => Some(thumb.path.clone()),
+            LoaderEvent::Error { path, kind, .. } | LoaderEvent::Stale { path, kind, .. }
+                if *kind == crate::loader::JobKind::Thumb =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        if let Some(path) = map_thumb_path
+            && self
+                .map_state
+                .as_ref()
+                .is_some_and(|state| state.thumb_wanted.contains(&path))
+        {
+            match event {
+                LoaderEvent::Thumb(thumb) => {
+                    let ctx = self.egui_ctx.clone();
+                    if let Some(state) = &mut self.map_state {
+                        state.insert_map_thumb(thumb, &ctx);
+                    }
+                }
+                LoaderEvent::Error { path, .. } | LoaderEvent::Stale { path, .. } => {
+                    if let Some(state) = &mut self.map_state {
+                        state.thumb_wanted.remove(&path);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         // The listing may have been rebuilt while this job was in flight
         // (drop/F5/delete), shifting indices. Always resolve the event's
         // index live; the index stamped at request time can now point at a

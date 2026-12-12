@@ -26,6 +26,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 use crate::animation::Playback;
 use crate::info::{self, PhotoInfo};
 use crate::loader::{Loader, LoaderEvent};
+use crate::map::MapState;
 use crate::preferences::Preferences;
 use crate::preview::PreviewWindow;
 use crate::renderer::{GpuPhoto, PhotoDraw, Renderer};
@@ -146,7 +147,17 @@ enum UiAction {
     ToggleSlideshow,
     SlideshowSlower,
     SlideshowFaster,
+    #[allow(dead_code)] // constructed by the HUD map button (Task 14)
+    ToggleMap,
     Close,
+}
+
+/// Photo viewing vs. the GPS density map (`M` toggles; map state is built
+/// lazily on the first switch so photo startup never pays for it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Photo,
+    Map,
 }
 
 pub struct App {
@@ -243,6 +254,13 @@ pub struct App {
     /// Incremented per folder scan request; completions carrying an older
     /// generation are stale and discarded.
     scan_generation: u64,
+    view_mode: ViewMode,
+    /// Built lazily on the first switch to Map mode; `None` in Photo mode
+    /// until then (zero map work at startup).
+    map_state: Option<MapState>,
+    /// Scoped navigation set from the map (timeline/box filtered paths in
+    /// the current folder, nav order). `None` = full folder listing.
+    map_scope: Option<Vec<PathBuf>>,
 }
 
 /// Letter shortcuts follow the character the user's layout produces (so R is
@@ -445,6 +463,9 @@ impl App {
             jobs_rx,
             jobs_running: 0,
             scan_generation: 0,
+            view_mode: ViewMode::Photo,
+            map_state: None,
+            map_scope: None,
         })
     }
 
@@ -683,6 +704,18 @@ impl App {
     }
 
     fn navigate_by(&mut self, delta: isize) {
+        // Scoped navigation (map filter active): step within the scope,
+        // which only ever contains current-folder paths.
+        if let Some(scope) = self.map_scope.clone()
+            && !scope.is_empty()
+            && let Some(current) = self.nav.current_path().map(Path::to_path_buf)
+            && let Some(step) = crate::map::scope_step(&scope, &current, delta)
+            && let Some(target) = scope.get(step).cloned()
+            && let Some(index) = self.nav.index_of(&target)
+        {
+            self.navigate_to(index);
+            return;
+        }
         if self.nav.step(delta) {
             self.on_current_changed();
         }
@@ -725,6 +758,141 @@ impl App {
             }
         });
         Ok(())
+    }
+
+    /// Current folder listing as owned paths (for map scope intersection).
+    #[allow(dead_code)] // consumed via apply_map_filter_scope (Tasks 11/13)
+    pub(crate) fn nav_path_list(&self) -> Vec<PathBuf> {
+        (0..self.nav.len())
+            .filter_map(|index| self.nav.path(index).map(Path::to_path_buf))
+            .collect()
+    }
+
+    pub(crate) fn current_map_root(&self) -> Option<PathBuf> {
+        self.nav
+            .current_path()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+    }
+
+    /// Photo → Map builds all map state (and starts the scan) here, on the
+    /// first toggle only; Map → Photo keeps the state for instant return.
+    fn toggle_map(&mut self) {
+        match self.view_mode {
+            ViewMode::Map => {
+                self.view_mode = ViewMode::Photo;
+            }
+            ViewMode::Photo => {
+                self.slideshow = None;
+                self.show_info = false;
+                self.show_share = false;
+                if self.map_state.is_none() {
+                    // Timing is logged so cold-start regressions are visible:
+                    // this must never run before the first toggle.
+                    let started = Instant::now();
+                    let mut state = MapState::new(
+                        self.preferences.map_basemap,
+                        self.preferences.map_include_subfolders,
+                    );
+                    state.center_on_current = true;
+                    self.map_state = Some(state);
+                    log::info!(
+                        "map initialized in {:.1}ms",
+                        started.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                self.view_mode = ViewMode::Map;
+                self.start_map_scan_if_needed();
+            }
+        }
+    }
+
+    fn start_map_scan_if_needed(&mut self) {
+        let Some(root) = self.current_map_root() else {
+            return;
+        };
+        let running = self.map_state.as_ref().is_some_and(|state| {
+            state
+                .scan
+                .as_ref()
+                .is_some_and(|handle| handle.root == root)
+        });
+        if !running {
+            self.restart_map_scan();
+        }
+    }
+
+    /// (Re)scan the current folder from scratch (new root / F5 / toggle of
+    /// the include-subfolders option). The previous scan is cancelled.
+    pub(crate) fn restart_map_scan(&mut self) {
+        let Some(root) = self.current_map_root() else {
+            return;
+        };
+        let cache_path = crate::map::cache::cache_file_path();
+        let proxy = self.proxy.clone();
+        if let Some(state) = &mut self.map_state {
+            let recursive = state.include_subfolders;
+            state.start_scan(root, recursive, cache_path, Some(proxy));
+        }
+    }
+
+    /// Hand a map photo off to the viewer and switch back to Photo mode.
+    /// In-listing photos just become current; others go through the normal
+    /// folder-open machinery (which re-roots the map on completion).
+    #[allow(dead_code)] // called from the map panel (Task 9)
+    pub(crate) fn open_map_photo(&mut self, path: PathBuf) {
+        self.view_mode = ViewMode::Photo;
+        if let Some(index) = self.nav.index_of(&path) {
+            self.navigate_to(index);
+            return;
+        }
+        self.map_scope = None;
+        if let Err(error) = self.open_path(&path) {
+            let message = format!("{error:#}");
+            log::warn!("could not open map photo {}: {message}", path.display());
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.show_toast(format!("Could not open {name}: {message}"));
+        }
+    }
+
+    /// Set the navigation scope from a map-filtered set (timeline/box).
+    /// Returns the scope size (intersection with the current listing).
+    #[allow(dead_code)] // wired into timeline/box UI in Tasks 11/13
+    pub(crate) fn apply_map_filter_scope(&mut self, filtered: &[PathBuf]) -> usize {
+        let nav = self.nav_path_list();
+        let scope = crate::map::scope_intersection(filtered, &nav);
+        if scope.is_empty() {
+            self.show_toast("None of those photos are in the current folder");
+            return 0;
+        }
+        let len = scope.len();
+        self.map_scope = Some(scope);
+        len
+    }
+
+    /// Drain scan messages (called every frame; cheap when idle). On scan
+    /// completion, arm the pending center from the current photo.
+    fn poll_map_scan(&mut self) {
+        let Some(state) = self.map_state.as_mut() else {
+            return;
+        };
+        let changed = state.poll_scan();
+        if state.scan_completed {
+            state.scan_completed = false;
+            if state.center_on_current {
+                state.center_on_current = false;
+                if let Some(current) = self.nav.current_path().map(Path::to_path_buf)
+                    && let Some(photo) = state.index.photos().iter().find(|p| p.path == current)
+                {
+                    let target = (photo.lat, photo.lon);
+                    state.pending_center = Some(target);
+                    state.my_position = Some(target);
+                }
+            }
+        }
+        if changed && let Some(window) = &self.window {
+            window.request_redraw();
+        }
     }
 }
 
@@ -960,6 +1128,17 @@ impl App {
                 self.show_toast("Folder refreshed");
             }
         }
+        // The map root follows the viewer folder: a completed folder change
+        // re-roots the map scan (and drops any scope) at the new listing.
+        if self.map_state.is_some() {
+            self.map_scope = None;
+            if matches!(mode, ScanMode::Open)
+                && let Some(state) = &mut self.map_state
+            {
+                state.center_on_current = true;
+            }
+            self.restart_map_scan();
+        }
     }
 
     fn focus_window(&self) {
@@ -1018,6 +1197,7 @@ impl App {
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.05);
         self.last_frame = now;
 
+        self.poll_map_scan();
         self.camera.update(dt);
 
         let hud_target = self.hud_target();
@@ -1106,15 +1286,19 @@ impl App {
         let current_path = self.nav.current_path();
 
         let render_result = {
-            let photo = current_path
-                .and_then(|path| self.photos.get(path))
-                .map(|photo| PhotoDraw {
-                    photo,
-                    center: [center.x, center.y],
-                    half_size: [half_size.x, half_size.y],
-                    angle,
-                    alpha,
-                });
+            let photo = if self.view_mode == ViewMode::Map {
+                None
+            } else {
+                current_path
+                    .and_then(|path| self.photos.get(path))
+                    .map(|photo| PhotoDraw {
+                        photo,
+                        center: [center.x, center.y],
+                        half_size: [half_size.x, half_size.y],
+                        angle,
+                        alpha,
+                    })
+            };
 
             self.renderer
                 .as_mut()
@@ -1270,7 +1454,10 @@ impl ApplicationHandler<UserEvent> for App {
                     self.hud_anchor = Some(position);
                 }
 
-                if self.dragging && self.pending_delete.is_none() {
+                if self.dragging
+                    && self.pending_delete.is_none()
+                    && self.view_mode == ViewMode::Photo
+                {
                     if let Some(last) = self.drag_last {
                         let delta =
                             Vec2::new((position.x - last.x) as f32, (position.y - last.y) as f32);
@@ -1312,7 +1499,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if !response.consumed && self.pending_delete.is_none() && self.camera.has_image() {
+                if !response.consumed
+                    && self.pending_delete.is_none()
+                    && self.view_mode == ViewMode::Photo
+                    && self.camera.has_image()
+                {
                     let factor = match delta {
                         MouseScrollDelta::LineDelta(_, y) => 1.18_f32.powf(y),
                         MouseScrollDelta::PixelDelta(position) => {
@@ -1332,7 +1523,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                if !response.consumed && self.pending_delete.is_none() && self.camera.has_image() {
+                if !response.consumed
+                    && self.pending_delete.is_none()
+                    && self.view_mode == ViewMode::Photo
+                    && self.camera.has_image()
+                {
                     let factor = (1.0 + delta as f32).clamp(0.1, 10.0);
                     let anchor = self
                         .cursor_point()
@@ -1426,7 +1621,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::LoaderReady => self.drain_loader_events(),
             UserEvent::Focus => self.focus_window(),
             UserEvent::JobDone => self.drain_jobs(),
-            UserEvent::MapScanWake => {} // drained by poll_map_scan from Task 8
+            UserEvent::MapScanWake => self.poll_map_scan(),
             UserEvent::OpenPath(path) => {
                 if let Err(error) = self.open_path(&path) {
                     let message = format!("{error:#}");

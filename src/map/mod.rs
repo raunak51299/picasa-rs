@@ -1,6 +1,397 @@
 //! GPS density map: lazy-initialized on first switch to Map mode.
 //! Nothing in this module runs at photo-viewer startup.
+#![allow(dead_code)] // fields consumed incrementally by Tasks 9-13; remove then
 
 pub mod cache;
 pub mod scanner;
 pub mod spatial;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+use winit::event_loop::EventLoopProxy;
+
+use crate::app::UserEvent;
+use crate::loader::decoder::Thumbnail;
+use crate::map::scanner::{ScanMsg, ScanRequest, spawn_scan};
+use crate::map::spatial::SpatialIndex;
+use crate::preferences::MapBasemap;
+
+const MAP_THUMB_LIMIT: usize = 64;
+
+/// Hovered stack of co-located photos (nearest first, path tie-break).
+#[derive(Clone, Debug)]
+pub struct HoverState {
+    pub stack: Vec<PathBuf>,
+    pub index: usize,
+}
+
+/// In-progress Shift+drag box selection (screen points are logical egui
+/// points; endpoints are converted through the frame's Projector).
+#[derive(Clone, Copy, Debug)]
+pub struct BoxDrag {
+    pub start_px: egui::Pos2,
+    pub start_mercator: [f64; 2],
+    pub current_px: egui::Pos2,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MapStatus {
+    Idle,
+    Scanning { done: usize, total: usize },
+    Ready { geotagged: usize, scanned: usize },
+    Failed(String),
+}
+
+pub struct ScanHandle {
+    pub rx: mpsc::Receiver<ScanMsg>,
+    pub cancel: Arc<AtomicBool>,
+    pub generation: u64,
+    pub root: PathBuf,
+    pub started: Instant,
+}
+
+/// All map-mode state. Constructed lazily on the first Photo→Map toggle;
+/// nothing here exists (or runs) during normal photo viewing.
+pub struct MapState {
+    pub index: SpatialIndex,
+    /// Active timeline filter, inclusive. `(0, 0)` means "unset" (the next
+    /// completed scan fills it with the photos' full range).
+    pub time_range: (i64, i64),
+    pub basemap: MapBasemap,
+    pub include_subfolders: bool,
+    pub hover: Option<HoverState>,
+    pub box_drag: Option<BoxDrag>,
+    pub box_paths: Option<Vec<PathBuf>>,
+    pub map_thumbs: HashMap<PathBuf, egui::TextureHandle>,
+    thumb_order: VecDeque<PathBuf>,
+    pub thumb_wanted: HashSet<PathBuf>,
+    pub status: MapStatus,
+    /// Center target `(lat, lon)` queued by scan completion, consumed by
+    /// the map renderer (Task 9).
+    pub pending_center: Option<(f64, f64)>,
+    /// When true, the next completed scan centers on the current photo.
+    pub center_on_current: bool,
+    /// Set when a scan completes; consumed by `App::poll_map_scan`.
+    pub scan_completed: bool,
+    pub tiles: Option<walkers::HttpTiles>,
+    pub memory: walkers::MapMemory,
+    /// `(lat, lon)` the walkers widget follows until the user drags.
+    pub my_position: Option<(f64, f64)>,
+    pub scan: Option<ScanHandle>,
+    generation: u64,
+    /// Bumped on every index mutation (heatmap cache key).
+    pub photos_generation: u64,
+}
+
+impl MapState {
+    pub fn new(basemap: MapBasemap, include_subfolders: bool) -> Self {
+        Self {
+            index: SpatialIndex::new(),
+            time_range: (0, 0),
+            basemap,
+            include_subfolders,
+            hover: None,
+            box_drag: None,
+            box_paths: None,
+            map_thumbs: HashMap::new(),
+            thumb_order: VecDeque::new(),
+            thumb_wanted: HashSet::new(),
+            status: MapStatus::Idle,
+            pending_center: None,
+            center_on_current: false,
+            scan_completed: false,
+            tiles: None,
+            memory: walkers::MapMemory::default(),
+            my_position: None,
+            scan: None,
+            generation: 0,
+            photos_generation: 0,
+        }
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scan.is_some()
+    }
+
+    pub fn start_scan(
+        &mut self,
+        root: PathBuf,
+        recursive: bool,
+        cache_path: Option<PathBuf>,
+        proxy: Option<EventLoopProxy<UserEvent>>,
+    ) {
+        self.cancel_scan();
+        self.generation += 1;
+        let generation = self.generation;
+        self.index.clear();
+        self.photos_generation += 1;
+        self.hover = None;
+        self.box_drag = None;
+        self.box_paths = None;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let rx = spawn_scan(ScanRequest {
+            root: root.clone(),
+            recursive,
+            generation,
+            cancel: Arc::clone(&cancel),
+            cache_path,
+            proxy,
+        });
+        self.scan = Some(ScanHandle {
+            rx,
+            cancel,
+            generation,
+            root,
+            started: Instant::now(),
+        });
+        self.status = MapStatus::Scanning { done: 0, total: 0 };
+    }
+
+    pub fn cancel_scan(&mut self) {
+        if let Some(handle) = &self.scan {
+            handle.cancel.store(true, Ordering::Relaxed);
+        }
+        self.scan = None;
+        if matches!(self.status, MapStatus::Scanning { .. }) {
+            self.status = MapStatus::Idle;
+        }
+    }
+
+    fn finish_scan(&mut self, geotagged: usize, scanned: usize, started: Instant) {
+        self.index.bulk_rebuild();
+        self.photos_generation += 1;
+        let full = self
+            .index
+            .photos()
+            .iter()
+            .map(|photo| photo.timestamp)
+            .fold(None, |acc: Option<(i64, i64)>, ts| {
+                Some(match acc {
+                    Some((lo, hi)) => (lo.min(ts), hi.max(ts)),
+                    None => (ts, ts),
+                })
+            })
+            .unwrap_or((0, 0));
+        self.time_range = if self.time_range == (0, 0) || full == (0, 0) {
+            full
+        } else {
+            let start = self.time_range.0.clamp(full.0, full.1);
+            let end = self.time_range.1.clamp(full.0, full.1);
+            (start.min(end), start.max(end))
+        };
+        self.status = MapStatus::Ready { geotagged, scanned };
+        self.scan_completed = true;
+        log::info!(
+            "map scan: {geotagged} geotagged / {scanned} files in {:.1}ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+
+    /// Drain pending scan messages. Returns true when anything changed
+    /// (batches appended, progress moved, scan finished/disconnected).
+    pub fn poll_scan(&mut self) -> bool {
+        let Some(handle) = self.scan.take() else {
+            return false;
+        };
+        let mut changed = false;
+        let mut finished = false;
+        let mut disconnected = false;
+        loop {
+            match handle.rx.try_recv() {
+                Ok(ScanMsg::Batch(batch)) => {
+                    for photo in batch {
+                        self.index.push(photo);
+                    }
+                    self.photos_generation += 1;
+                    changed = true;
+                }
+                Ok(ScanMsg::Progress { done, total }) => {
+                    self.status = MapStatus::Scanning { done, total };
+                    changed = true;
+                }
+                Ok(ScanMsg::Done { geotagged, scanned }) => {
+                    self.finish_scan(geotagged, scanned, handle.started);
+                    finished = true;
+                    changed = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            // self.scan stays None.
+        } else if disconnected {
+            log::warn!(
+                "map scan ended unexpectedly (root {})",
+                handle.root.display()
+            );
+            if matches!(self.status, MapStatus::Scanning { .. }) {
+                self.status = MapStatus::Failed("scan ended unexpectedly".to_string());
+            }
+        } else {
+            self.scan = Some(handle);
+        }
+        changed
+    }
+
+    /// Store a decoded hover thumbnail as an egui texture (cap with
+    /// insertion-order eviction). Consumes the `thumb_wanted` marker.
+    pub fn insert_map_thumb(&mut self, thumb: Thumbnail, ctx: &egui::Context) {
+        let path = thumb.path.clone();
+        if self.map_thumbs.contains_key(&path) {
+            self.thumb_order.retain(|p| p != &path);
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [thumb.width as usize, thumb.height as usize],
+            &thumb.rgba,
+        );
+        let handle = ctx.load_texture(
+            format!("map-thumb:{}", path.display()),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        self.map_thumbs.insert(path.clone(), handle);
+        self.thumb_order.push_back(path.clone());
+        self.thumb_wanted.remove(&path);
+        while self.map_thumbs.len() > MAP_THUMB_LIMIT {
+            let Some(oldest) = self.thumb_order.pop_front() else {
+                break;
+            };
+            if oldest != path {
+                self.map_thumbs.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// Intersect a filtered path set with the current folder listing, in
+/// listing order. Subfolder paths (recursive scans) are excluded: a scope
+/// only ever steps through the current folder (map root follows viewer).
+pub fn scope_intersection(filtered: &[PathBuf], nav: &[PathBuf]) -> Vec<PathBuf> {
+    let wanted: HashSet<&Path> = filtered.iter().map(PathBuf::as_path).collect();
+    nav.iter()
+        .filter(|path| wanted.contains(path.as_path()))
+        .cloned()
+        .collect()
+}
+
+/// Next scope index when stepping `delta` from `current` (wrapping).
+/// `None` when `current` is not in the scope.
+pub fn scope_step(scope: &[PathBuf], current: &Path, delta: isize) -> Option<usize> {
+    let position = scope.iter().position(|path| path.as_path() == current)?;
+    let len = scope.len() as isize;
+    Some((position as isize + delta).rem_euclid(len) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+
+    use super::{MapState, ScanHandle, scope_intersection, scope_step};
+    use crate::map::spatial::{GeoPhoto, latlon_to_mercator};
+    use crate::preferences::MapBasemap;
+
+    fn photo(name: &str, timestamp: i64) -> GeoPhoto {
+        GeoPhoto {
+            path: PathBuf::from(name),
+            lat: 48.858333,
+            lon: 2.294444,
+            mercator: latlon_to_mercator(48.858333, 2.294444),
+            timestamp,
+            orientation: 1,
+        }
+    }
+
+    #[test]
+    fn poll_scan_applies_batches_then_done_sets_full_range() {
+        use crate::map::scanner::ScanMsg;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let mut state = MapState::new(MapBasemap::Osm, false);
+        let (tx, rx) = mpsc::channel();
+        state.scan = Some(ScanHandle {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation: 1,
+            root: PathBuf::from("photos"),
+            started: std::time::Instant::now(),
+        });
+        tx.send(ScanMsg::Batch(vec![
+            photo("a.jpg", 100),
+            photo("b.jpg", 300),
+        ]))
+        .unwrap();
+        tx.send(ScanMsg::Progress { done: 2, total: 2 }).unwrap();
+        tx.send(ScanMsg::Done {
+            geotagged: 2,
+            scanned: 2,
+        })
+        .unwrap();
+
+        assert!(state.poll_scan());
+        assert_eq!(state.index.len(), 2);
+        assert_eq!(state.time_range, (100, 300));
+        assert!(state.scan_completed);
+        assert!(!state.is_scanning());
+    }
+
+    #[test]
+    fn poll_scan_disconnect_marks_failed_without_panic() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let mut state = MapState::new(MapBasemap::Osm, false);
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        state.scan = Some(ScanHandle {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation: 1,
+            root: PathBuf::from("photos"),
+            started: std::time::Instant::now(),
+        });
+        state.status = super::MapStatus::Scanning { done: 0, total: 0 };
+        let _ = state.poll_scan();
+        assert!(!state.is_scanning());
+        assert!(matches!(state.status, super::MapStatus::Failed(_)));
+    }
+
+    #[test]
+    fn scope_intersection_keeps_nav_order_and_excludes_subfolders() {
+        let nav = vec![
+            PathBuf::from("a.jpg"),
+            PathBuf::from("b.jpg"),
+            PathBuf::from("c.jpg"),
+        ];
+        let filtered = vec![
+            PathBuf::from("c.jpg"),
+            PathBuf::from("sub/d.jpg"),
+            PathBuf::from("b.jpg"),
+        ];
+        assert_eq!(
+            scope_intersection(&filtered, &nav),
+            vec![PathBuf::from("b.jpg"), PathBuf::from("c.jpg")]
+        );
+        assert!(scope_intersection(&[PathBuf::from("x.jpg")], &nav).is_empty());
+    }
+
+    #[test]
+    fn scope_step_wraps_within_scope() {
+        let scope = vec![PathBuf::from("a.jpg"), PathBuf::from("b.jpg")];
+        assert_eq!(scope_step(&scope, &PathBuf::from("a.jpg"), 1), Some(1));
+        assert_eq!(scope_step(&scope, &PathBuf::from("b.jpg"), 1), Some(0));
+        assert_eq!(scope_step(&scope, &PathBuf::from("b.jpg"), -1), Some(0));
+        assert_eq!(scope_step(&scope, &PathBuf::from("gone.jpg"), 1), None);
+    }
+}
