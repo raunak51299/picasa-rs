@@ -697,3 +697,65 @@ Map mode fetches tiles from OpenStreetMap/CartoDB for the area on screen
 (tile x/y/z only — no photo data leaves the machine), and shows coordinates
 only back to the user. GPS EXIF never leaves the device except via the
 explicit "Open in Google Maps" action the user clicks.
+
+## Phase 0 spike findings (2026-12-12)
+
+Verified against vendored crate sources (walkers 0.67.0, egui-wgpu 0.37.0,
+bincode 2.0.1, wgpu 30.0.1) plus a throwaway compile+run spike:
+
+- **Tile sources:** `HttpTiles::new(source, egui_ctx)` /
+  `HttpTiles::with_options(source, HttpOptions, egui_ctx)` where
+  `source: TileUrls + Sync + Send + 'static`; built-in
+  `walkers::sources::OpenStreetMap`. No Carto built-in — custom `TileUrls`
+  impl is ~15 lines (`tile_url` with `(x + y) % 4` subdomain rotation over
+  `*.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png`, `attribution` text).
+  Default tile size 256 (matches spec math assumptions where still used).
+- **`HttpOptions`:** `{ cache: Option<PathBuf>, user_agent:
+  Option<HeaderValue>, max_parallel_downloads, tls }`. Cache is an
+  http-cache CACacheManager rooted at `cache` (create the directory
+  ourselves in `ensure_tiles`). **Default UA is `walkers/<version>`** (the
+  walkers crate's own pkg env) — we must override with
+  `HeaderValue::from_static(concat!(env!("CARGO_PKG_NAME"), "/",
+  env!("CARGO_PKG_VERSION")))` → `picasa-rs/0.1.0`.
+- **`Map::show(ui, FnOnce(&mut Ui, &Response, &Projector, &MapMemory))`:**
+  allocates the full available rect with `Sense::click_and_drag`, handles
+  gestures, builds the `Projector`, paints tile canvas first, then plugins,
+  then the contents closure in a child Ui (`max_rect` = map rect). Heatmap
+  callback + dots registered in the closure paint after tiles. Confirmed.
+- **`Projector`:** `project(Position) -> Vec2`, `unproject(Vec2) ->
+  Position`, `zoom() -> f64`, `map_rect()`, `scale_pixel_per_meter`.
+  Round-trip at zoom 12 verified exactly in the spike run.
+- **`Position`** is `geo_types::Point`: build with `lon_lat(lon, lat)` /
+  `lat_lon(lat, lon)`, read back with `.x()` / `.y()` (there is no `.lon()`;
+  `.lat()` is deprecated). `MapMemory`: `zoom()`, `set_zoom(f64) ->
+  Result`, `center_at(Position)` (immediately visible via `detached()`),
+  `follow_my_position()`, `animating()`.
+- **Widget options defaults:** `zoom_with_ctrl = true`,
+  `double_click_to_zoom = false`, drag pan = primary button. Plan uses
+  `.zoom_with_ctrl(false)` for plain-wheel zoom (builder API).
+- **`CallbackTrait`** (egui-wgpu 0.37): `prepare(&self, device, queue,
+  screen_descriptor, &mut CommandEncoder, &mut CallbackResources) ->
+  Vec<CommandBuffer>` runs before the egui pass; `paint(&self,
+  PaintCallbackInfo, &mut RenderPass, &CallbackResources)` inside it.
+  Registration: `egui_wgpu::Callback::new_paint_callback(rect, cb)`.
+  `CallbackResources` is a `type_map::TypeMap`: `insert(v) -> Option<T>`
+  (previous value), `get`/`get_mut -> Option`. Our renderer calls
+  `update_buffers` (→ `prepare`) on the frame encoder before
+  `begin_render_pass`, and submits returned user buffers before the frame
+  encoder — Pass 1 recorded in `prepare()` therefore always precedes
+  `paint()` Pass 2. Runtime visual confirmation of the full heatmap is in
+  Task 10's smoke (fallback triggers there).
+- **Density format choice:** `wgpu::Device::adapter_info()` exists in
+  wgpu 30.0.1, so `prepare()` can select `R16Float` for `Backend::Dx12`
+  and `Rgba16Float` otherwise, per the design fallback rule.
+- **bincode 2:** `config::standard().with_limit::<{ N }>()` exists as a
+  const-generic builder; limit applies to decode (encode with `standard()`
+  — layout identical). Serde path kept for `PathBuf` (native derive
+  support unverified).
+- **aws-lc-rs:** walkers' default `rustls-aws-lc-rs` feature built fine on
+  the dev host (cmake + nasm present). If CI runners fail on aws-lc-sys,
+  fallback is `default-features = false` on walkers + a direct reqwest
+  dep with the ring provider (ruling recorded at that point).
+- **Runtime spike output:** `projector zoom=12 ... roundtrip=(77.594600,
+  12.971600)` exact; both tile constructors and callback registration
+  executed without panic.
