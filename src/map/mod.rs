@@ -2,3 +2,4 @@
 //! Nothing in this module runs at photo-viewer startup.
 
 pub mod cache;
+pub mod spatial;
