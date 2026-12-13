@@ -787,3 +787,16 @@ bincode 2.0.1, wgpu 30.0.1) plus a throwaway compile+run spike:
   photos. Box drags start only on the primary-press edge, so Esc
   cancelling a drag cannot restart it from the still-held button.
   The action bar sits top-center (see §4.6 amendment).
+- **Map polish pass (2026-12-13):** Back to Photo button in the top bar
+  (OSM Standard remains the only basemap); zoomed-timeline off-view bounds
+  show edge tint + chevrons instead of flush handles, and grabbing an
+  off-view edge drags that bound; hovered dot gets a cyan/amber double
+  ring; completed box selections keep a geo-projected outline until
+  Clear; unloaded tiles sit on a warm-grey `#E8E5DF` canvas; heatmap
+  `estimate_dmax` multiplier lowered 8 → 1.5 so dense stops reach
+  yellow/red while singles stay blue; hover card width follows thumbnail
+  aspect at 92%+ opacity; context menu snapshots its target photo on
+  right-press and shows a filename header; attribution pill reads
+  `© OpenStreetMap contributors` and links to the OSM copyright page;
+  tile cache cleanup (384 MiB cap, oldest-first, background thread on
+  lazy map init only).

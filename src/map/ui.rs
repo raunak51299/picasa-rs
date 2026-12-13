@@ -8,7 +8,7 @@ use walkers::{Map, Tiles as _, lon_lat};
 
 use crate::app::{App, UiAction};
 use crate::map::MapStatus;
-use crate::map::spatial::{hover_radius_mercator, latlon_to_mercator};
+use crate::map::spatial::{hover_radius_mercator, latlon_to_mercator, mercator_to_latlon};
 
 fn timeline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
@@ -183,15 +183,79 @@ impl App {
                                 egui::Stroke::new(1.0, egui::Color32::from_white_alpha(90)),
                             );
                         }
-                        // Green slider handles on the axis (gpspix-style).
-                        for hx in [start_x, end_x] {
+                        // Green slider handles on the axis (gpspix-style),
+                        // but only where the bound is inside the visible
+                        // zoomed window. Off-view bounds get an edge tint +
+                        // chevron instead of a handle flush at the edge
+                        // (which would falsely imply the filter follows
+                        // the zoom).
+                        let (start_out, end_out) =
+                            crate::map::timeline::selection_outside(range, view);
+                        let handle_color = egui::Color32::from_rgb(64, 210, 110);
+                        if start_out {
                             painter.rect_filled(
                                 egui::Rect::from_min_size(
-                                    egui::pos2(hx - 3.0, axis_y - 6.0),
+                                    egui::pos2(rect.min.x, rect.top()),
+                                    egui::vec2(10.0, rect.height()),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(64, 210, 110, 30),
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.min.x + 8.0, axis_y - 6.0),
+                                    egui::pos2(rect.min.x + 3.0, axis_y),
+                                ],
+                                egui::Stroke::new(2.0, handle_color),
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.min.x + 3.0, axis_y),
+                                    egui::pos2(rect.min.x + 8.0, axis_y + 6.0),
+                                ],
+                                egui::Stroke::new(2.0, handle_color),
+                            );
+                        } else {
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(start_x - 3.0, axis_y - 6.0),
                                     egui::vec2(6.0, 12.0),
                                 ),
                                 2.0,
-                                egui::Color32::from_rgb(64, 210, 110),
+                                handle_color,
+                            );
+                        }
+                        if end_out {
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(rect.right() - 10.0, rect.top()),
+                                    egui::vec2(10.0, rect.height()),
+                                ),
+                                0.0,
+                                egui::Color32::from_rgba_unmultiplied(64, 210, 110, 30),
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.right() - 8.0, axis_y - 6.0),
+                                    egui::pos2(rect.right() - 3.0, axis_y),
+                                ],
+                                egui::Stroke::new(2.0, handle_color),
+                            );
+                            painter.line_segment(
+                                [
+                                    egui::pos2(rect.right() - 3.0, axis_y),
+                                    egui::pos2(rect.right() - 8.0, axis_y + 6.0),
+                                ],
+                                egui::Stroke::new(2.0, handle_color),
+                            );
+                        } else {
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(end_x - 3.0, axis_y - 6.0),
+                                    egui::vec2(6.0, 12.0),
+                                ),
+                                2.0,
+                                handle_color,
                             );
                         }
 
@@ -200,20 +264,25 @@ impl App {
                         {
                             let near_start = (pos.x - start_x).abs() <= 8.0;
                             let near_end = (pos.x - end_x).abs() <= 8.0;
-                            state.timeline_drag = Some(
-                                if near_start
-                                    && (!near_end
-                                        || (pos.x - start_x).abs() <= (pos.x - end_x).abs())
-                                {
-                                    crate::map::timeline::TimelineDrag::Start
-                                } else if near_end {
-                                    crate::map::timeline::TimelineDrag::End
-                                } else {
-                                    crate::map::timeline::TimelineDrag::Pan {
-                                        grab_ts: ts_at(pos),
-                                    }
-                                },
-                            );
+                            // Grabbing an off-view edge (chevron side) starts
+                            // setting that bound directly.
+                            let near_left_edge = start_out && pos.x - rect.min.x <= 8.0;
+                            let near_right_edge = end_out && rect.right() - pos.x <= 8.0;
+                            state.timeline_drag = Some(if near_left_edge {
+                                crate::map::timeline::TimelineDrag::Start
+                            } else if near_right_edge {
+                                crate::map::timeline::TimelineDrag::End
+                            } else if near_start
+                                && (!near_end || (pos.x - start_x).abs() <= (pos.x - end_x).abs())
+                            {
+                                crate::map::timeline::TimelineDrag::Start
+                            } else if near_end {
+                                crate::map::timeline::TimelineDrag::End
+                            } else {
+                                crate::map::timeline::TimelineDrag::Pan {
+                                    grab_ts: ts_at(pos),
+                                }
+                            });
                         }
                         if response.dragged()
                             && let Some(pos) = response.interact_pointer_pos()
@@ -253,7 +322,7 @@ impl App {
                             ui.label(
                                 egui::RichText::new(crate::info::format_unix_date(view.0))
                                     .size(11.0)
-                                    .color(egui::Color32::from_gray(170)),
+                                    .color(egui::Color32::from_gray(190)),
                             );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -261,19 +330,19 @@ impl App {
                                     ui.label(
                                         egui::RichText::new(crate::info::format_unix_date(view.1))
                                             .size(11.0)
-                                            .color(egui::Color32::from_gray(170)),
+                                            .color(egui::Color32::from_gray(190)),
                                     );
                                 },
                             );
                         });
                         ui.label(
                             egui::RichText::new(format!(
-                                "{}..{} · {scope_count} shown",
+                                "{} – {} · {scope_count} shown",
                                 crate::info::format_unix_date(range.0),
                                 crate::info::format_unix_date(range.1),
                             ))
                             .size(11.0)
-                            .color(egui::Color32::from_gray(170)),
+                            .color(egui::Color32::from_gray(205)),
                         );
                         ui.horizontal(|ui| {
                             if timeline_button(ui, "Reset").clicked() {
@@ -362,11 +431,13 @@ impl App {
             state.include_subfolders,
             status_text(&state.status, state.index.len()),
         );
+        // Attribution text is ours (compliance wording), shown whenever
+        // a tile source exists; the pill itself is clickable (below).
         let attribution = state
             .tiles
             .as_ref()
             .filter(|tiles| !tiles.attribution().text.is_empty())
-            .map(|tiles| tiles.attribution().text.to_string());
+            .map(|_| "© OpenStreetMap contributors".to_string());
         let show_empty = matches!(state.status, MapStatus::Ready { .. }) && state.index.is_empty();
         let mut include_choice: Option<bool> = None;
         ui.horizontal(|ui| {
@@ -375,6 +446,11 @@ impl App {
                 include_choice = Some(include);
             }
             ui.label(status);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if timeline_button(ui, "Back to Photo (Esc)").clicked() {
+                    self.view_mode = crate::app::ViewMode::Photo;
+                }
+            });
         });
         if let Some(include) = include_choice
             && include != include_now
@@ -422,6 +498,13 @@ impl App {
         } else {
             map_widget
         };
+        // Warm-grey canvas behind not-yet-loaded tiles (matches the
+        // OSM Standard land tone) instead of the dark frame flashing
+        // through while tiles stream in. Painted before the widget so
+        // tiles draw over it.
+        let canvas_rect = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(canvas_rect, 0.0, egui::Color32::from_rgb(232, 229, 223));
         map_widget.show(ui, |ui, response, projector, _memory| {
             let rect = projector.map_rect();
             let nw = projector.unproject(rect.left_top().to_vec2());
@@ -548,6 +631,7 @@ impl App {
                     current_px: origin,
                 });
                 state.box_paths = None;
+                state.box_bounds = None;
                 state.hover = None;
             }
             let mut finalize: Option<([f64; 2], [f64; 2])> = None;
@@ -573,6 +657,7 @@ impl App {
             }
             if let Some((bmin, bmax)) = finalize {
                 state.box_paths = Some(state.index.query_box(bmin, bmax, state.time_range));
+                state.box_bounds = Some((bmin, bmax));
                 state.box_drag = None;
                 state.click_press = None;
                 boxed = true;
@@ -590,6 +675,31 @@ impl App {
                 && rect.contains(release)
             {
                 clicked = Some(hover.stack[hover.index].clone());
+            }
+
+            // Persistent outline of the completed box selection (geo
+            // bounds re-projected each frame, so it tracks pan/zoom
+            // until Clear).
+            if let Some((bmin, bmax)) = state.box_bounds {
+                let (lat1, lon1) = mercator_to_latlon(bmin);
+                let (lat2, lon2) = mercator_to_latlon(bmax);
+                let p1 = projector.project(lon_lat(lon1, lat1)).to_pos2();
+                let p2 = projector.project(lon_lat(lon2, lat2)).to_pos2();
+                let bounds_rect = egui::Rect::from_two_pos(p1, p2).intersect(rect);
+                if bounds_rect.is_positive() {
+                    let painter = ui.painter();
+                    painter.rect_filled(
+                        bounds_rect,
+                        0.0,
+                        egui::Color32::from_rgba_unmultiplied(88, 166, 255, 36),
+                    );
+                    painter.rect_stroke(
+                        bounds_rect,
+                        0.0,
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(88, 166, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
             }
 
             // Photo dots at projector-exact positions.
@@ -625,10 +735,17 @@ impl App {
             {
                 let center = projector.project(lon_lat(photo.lon, photo.lat)).to_pos2();
                 if rect.contains(center) {
+                    // Bright double ring so the hovered pin is unmistakable
+                    // against busy basemap tiles (matches the preview card).
                     painter.circle_stroke(
                         center,
-                        11.0,
-                        egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 214, 64)),
+                        13.5,
+                        egui::Stroke::new(2.5, egui::Color32::from_rgb(0, 210, 255)),
+                    );
+                    painter.circle_stroke(
+                        center,
+                        10.5,
+                        egui::Stroke::new(1.8, egui::Color32::from_rgb(255, 190, 0)),
                     );
                 }
             }
@@ -649,26 +766,54 @@ impl App {
                 );
             }
 
-            // Right-click menu on the displayed photo (egui owns popup
-            // placement/dismissal). No stack -> no menu.
-            let displayed = state.hover.as_ref().and_then(|hover| {
-                hover
-                    .stack
-                    .get(hover.index)
-                    .cloned()
-                    .map(|path| (path, hover.index, hover.stack.len()))
-            });
-            if let Some((path, _, _)) = displayed {
+            // Right-click menu bound to a snapshot of the displayed
+            // photo taken on the right-press, so cursor drift onto a
+            // neighboring dot while reaching for a menu item cannot
+            // retarget the actions (egui owns popup placement/dismissal).
+            if ui.input(|input| input.pointer.secondary_pressed()) {
+                state.context_menu_target = state
+                    .hover
+                    .as_ref()
+                    .and_then(|hover| hover.stack.get(hover.index).cloned());
+            }
+            let displayed = state
+                .hover
+                .as_ref()
+                .and_then(|hover| hover.stack.get(hover.index).cloned());
+            let menu_target = if state.context_menu_open {
+                state.context_menu_target.clone().or(displayed)
+            } else {
+                state
+                    .context_menu_target
+                    .clone()
+                    .filter(|_| displayed.is_some())
+                    .or(displayed)
+            };
+            if let Some(target_path) = menu_target {
                 response.context_menu(|ui| {
+                    let header = target_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    ui.label(
+                        egui::RichText::new(header)
+                            .size(11.0)
+                            .color(egui::Color32::from_gray(150)),
+                    );
+                    ui.separator();
                     if ui.button("Open in Google Maps").clicked() {
-                        menu_action = Some((MenuAction::GoogleMaps, path.clone()));
+                        menu_action = Some((MenuAction::GoogleMaps, target_path.clone()));
                     }
                     if ui.button("Copy coordinates").clicked() {
-                        menu_action = Some((MenuAction::CopyCoords, path.clone()));
+                        menu_action = Some((MenuAction::CopyCoords, target_path.clone()));
                     }
                 });
             }
             state.context_menu_open = response.context_menu_opened();
+            if !state.context_menu_open {
+                state.context_menu_target = None;
+            }
         });
 
         if show_empty {
@@ -688,6 +833,7 @@ impl App {
                 });
         }
 
+        let mut attribution_clicked = false;
         if let Some(attribution) = attribution {
             egui::Area::new(egui::Id::unique("map-attribution"))
                 .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -8.0))
@@ -698,11 +844,20 @@ impl App {
                         .corner_radius(egui::CornerRadius::same(4))
                         .inner_margin(egui::Margin::symmetric(6, 3))
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(attribution)
-                                    .size(10.0)
-                                    .color(egui::Color32::from_gray(190)),
-                            );
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(attribution)
+                                            .size(10.0)
+                                            .color(egui::Color32::from_gray(190)),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .on_hover_text("OpenStreetMap copyright")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if resp.clicked() {
+                                attribution_clicked = true;
+                            }
                         });
                 });
         }
@@ -778,27 +933,40 @@ impl App {
         {
             mstate.hover_card_rect = None;
             mstate.context_menu_open = false;
+            mstate.context_menu_target = None;
         }
 
         // Hover preview card, fixed top-right (gpspix-style): hovering
         // only previews; clicking the dot (or the card) opens the photo.
         let mut card_rect: Option<egui::Rect> = None;
         if let Some(snap) = &hover_snapshot {
-            let card_w = (ui.ctx().viewport_rect().width() - 20.0).clamp(160.0, 300.0);
+            // Card width follows the thumbnail aspect at a fixed image
+            // height, so portrait photos don't sit narrow inside a wide
+            // empty box (and landscape ones fill the card).
+            let img_h = 200.0;
+            let img_w = match &snap.texture {
+                Some(texture) => {
+                    let size = texture.size_vec2();
+                    (img_h * (size.x.max(1.0) / size.y.max(1.0))).clamp(150.0, 300.0)
+                }
+                None => 264.0,
+            };
+            let viewport_w = ui.ctx().viewport_rect().width();
+            let card_w = (img_w + 16.0).clamp(160.0, (viewport_w - 20.0).max(160.0));
             egui::Area::new(egui::Id::unique("map-hover-card"))
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
                     ui.set_width(card_w);
                     let frame_response = egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(24, 24, 30, 210))
+                        .fill(egui::Color32::from_rgba_unmultiplied(24, 24, 30, 242))
                         .corner_radius(egui::CornerRadius::same(10))
                         .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)))
                         .inner_margin(egui::Margin::symmetric(8, 8))
                         .show(ui, |ui| {
                             ui.set_width(card_w - 16.0);
                             let (rect, response) = ui.allocate_exact_size(
-                                egui::vec2(card_w - 16.0, 180.0),
+                                egui::vec2(card_w - 16.0, img_h),
                                 egui::Sense::click(),
                             );
                             let painter = ui.painter();
@@ -871,7 +1039,7 @@ impl App {
                                 ui.label(
                                     egui::RichText::new("← → cycle photos")
                                         .size(10.0)
-                                        .color(egui::Color32::from_gray(140)),
+                                        .color(egui::Color32::from_gray(185)),
                                 );
                             }
                         });
@@ -954,6 +1122,7 @@ impl App {
             Some(BoxBarAction::Clear) => {
                 if let Some(mstate) = &mut self.map_state {
                     mstate.box_paths = None;
+                    mstate.box_bounds = None;
                 }
             }
             None => {}
@@ -964,6 +1133,9 @@ impl App {
                 0 => self.open_map_gps(lat, lon),
                 _ => self.copy_map_coordinates(lat, lon),
             }
+        }
+        if attribution_clicked {
+            self.open_osm_copyright();
         }
         if let Some(path) = card_clicked.or(clicked) {
             self.open_map_photo(path);

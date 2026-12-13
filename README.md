@@ -97,7 +97,8 @@ have no console window; debug builds keep one.
 
 HUD and filmstrip appear on real mouse movement and fade after 3 s idle.
 
-**In Map mode** (`M` or `Esc` returns to the photo):
+**In Map mode** (`M`, `Esc`, or the top-right **Back to Photo** button
+returns to the photo):
 
 - Drag pans, mouse wheel zooms the map.
 - Hover a dot for a preview card (top-right); `Left`/`Right` cycle a
@@ -156,7 +157,9 @@ nothing map-related runs during normal photo viewing. A background scan
 reads GPS EXIF (and timestamps) for the folder, caching results in
 `%LOCALAPPDATA%\picasa-rs\gps_cache.bin` (entries revalidated by file size
 and mtime, so reopening a folder is fast). Map tiles cache under
-`%LOCALAPPDATA%\picasa-rs\tiles\`. Only tile x/y/z requests leave the
+`%LOCALAPPDATA%\picasa-rs\tiles\` (bounded to 384 MiB: on map open a
+background pass evicts the oldest tile files past the cap). Only tile x/y/z
+requests leave the
 machine, fetched from OpenStreetMap — no photo data or coordinates are
 uploaded, and GPS leaves the device only when you explicitly choose
 **Open in Google Maps**. Offline, dots, heatmap, timeline, and box

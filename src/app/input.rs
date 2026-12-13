@@ -453,6 +453,15 @@ impl App {
         });
     }
 
+    /// Open the OpenStreetMap copyright page (attribution pill click).
+    pub(crate) fn open_osm_copyright(&mut self) {
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: "Opened the OpenStreetMap copyright page".to_string(),
+            err_text: "Could not open the OpenStreetMap copyright page".to_string(),
+            result: share::open_url("https://www.openstreetmap.org/copyright"),
+        });
+    }
+
     /// Copy a map photo's coordinates as `{lat:.6},{lon:.6}`.
     pub(crate) fn copy_map_coordinates(&mut self, lat: f64, lon: f64) {
         let text = format!("{lat:.6},{lon:.6}");

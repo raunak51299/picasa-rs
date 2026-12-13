@@ -120,6 +120,14 @@ pub fn zoom_axis(view: (i64, i64), full: (i64, i64), center_ts: i64, factor: f64
     (start, start + new_span)
 }
 
+/// Which selection bounds lie outside the visible axis window:
+/// `(start_outside_left, end_outside_right)`. Used to hide the normal
+/// axis handles on off-view sides (drawn flush at the edge they would
+/// misleadingly look like the filter follows the zoom).
+pub fn selection_outside(range: (i64, i64), view: (i64, i64)) -> (bool, bool) {
+    (range.0 < view.0, range.1 > view.1)
+}
+
 /// Shift the axis window by `delta` seconds, clamped inside `full`.
 /// A window spanning all of `full` cannot pan.
 pub fn pan_axis(view: (i64, i64), full: (i64, i64), delta: i64) -> (i64, i64) {
@@ -192,8 +200,8 @@ mod tests {
     use crate::map::spatial::{GeoPhoto, SpatialIndex, latlon_to_mercator};
 
     use super::{
-        HISTOGRAM_BINS, clamp_time_range, histogram, histogram_range, pan_axis, wheel_factor,
-        zoom_axis,
+        HISTOGRAM_BINS, clamp_time_range, histogram, histogram_range, pan_axis, selection_outside,
+        wheel_factor, zoom_axis,
     };
 
     fn photo(timestamp: i64) -> GeoPhoto {
@@ -272,6 +280,19 @@ mod tests {
         assert!(tiny.0 >= full.0 && tiny.1 <= full.1 && tiny.0 <= 600 && 600 <= tiny.1);
         assert_eq!(zoom_axis(full, full, 9999, 0.5), (600, 1200));
         assert_eq!(zoom_axis((7, 7), (7, 7), 7, 0.5), (7, 7));
+    }
+
+    #[test]
+    fn selection_outside_flags_bounds_beyond_zoomed_view() {
+        // Axis zoomed inside the filter: both bounds off-view.
+        assert_eq!(selection_outside((0, 1200), (300, 900)), (true, true));
+        // Fully inside: no indicators.
+        assert_eq!(selection_outside((400, 800), (300, 900)), (false, false));
+        // Bounds exactly at the edges are inside (handles drawn there).
+        assert_eq!(selection_outside((300, 900), (300, 900)), (false, false));
+        // One-sided overflow.
+        assert_eq!(selection_outside((800, 1500), (300, 900)), (false, true));
+        assert_eq!(selection_outside((0, 500), (300, 900)), (true, false));
     }
 
     #[test]

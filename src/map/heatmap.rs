@@ -55,9 +55,13 @@ pub fn point_radius_px(zoom: f64) -> f32 {
 }
 
 /// Adaptive log-ramp normalizer: keeps a small trip cluster visible
-/// next to a huge home cluster.
+/// next to a huge home cluster. The `sqrt(n) * 1.5` scale is tuned so a
+/// few-hundred-photo folder's dense stops reach the yellow/red end of
+/// the ramp (`t = ln(1+d)/ln(1+d_max)` ≳ 0.5) while single photos stay
+/// soft blue (t ≈ 0.2); a much larger multiplier left even dense stops
+/// stuck in cyan.
 pub fn estimate_dmax(visible: usize) -> f32 {
-    ((visible as f32).sqrt() * 8.0).clamp(8.0, 512.0)
+    ((visible as f32).sqrt() * 1.5).clamp(6.0, 512.0)
 }
 
 /// Logical rect -> physical pixels (returns min and size).
@@ -680,9 +684,18 @@ mod tests {
 
     #[test]
     fn estimate_dmax_floors_and_grows() {
-        assert_eq!(estimate_dmax(0), 8.0);
+        assert_eq!(estimate_dmax(0), 6.0);
         assert!(estimate_dmax(2000) > estimate_dmax(15));
         assert_eq!(estimate_dmax(1_000_000), 512.0);
+        // 245-photo trip folder: sqrt(245)*1.5 ≈ 23.5 — low enough that a
+        // dense stop (density ~5-10) reaches yellow/red on the log ramp
+        // while a single photo (density 1) stays soft blue.
+        let dmax = estimate_dmax(245);
+        assert!((dmax - 23.5).abs() < 0.6, "dmax(245)={dmax}");
+        let t = |d: f32| (1.0 + d).ln() / (1.0 + dmax).ln();
+        assert!(t(1.0) < 0.25, "single photo stays blue: t={}", t(1.0));
+        assert!(t(6.0) >= 0.5, "dense stop reaches yellow: t={}", t(6.0));
+        assert!(t(14.0) >= 0.75, "densest stop reaches red: t={}", t(14.0));
     }
 
     #[test]

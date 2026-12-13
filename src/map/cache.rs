@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,67 @@ const MIN_ENTRY_BYTES: u64 = 4;
 
 #[allow(dead_code)] // consumed by the scanner (map/scanner.rs)
 pub const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Cap for the on-disk tile cache (`%LOCALAPPDATA%\picasa-rs\tiles\`):
+/// a background pass evicts oldest-by-mtime files down to this size.
+pub const MAX_TILE_CACHE_BYTES: u64 = 384 * 1024 * 1024;
+
+/// Pure eviction plan for the tile cache: if the total size exceeds
+/// `cap`, return paths oldest-first (by modification time) whose
+/// removal brings the remainder to at most `cap`.
+pub fn plan_tile_eviction(entries: &[(PathBuf, u64, SystemTime)], cap: u64) -> Vec<PathBuf> {
+    let total: u64 = entries.iter().map(|entry| entry.1).sum();
+    if total <= cap {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&(PathBuf, u64, SystemTime)> = entries.iter().collect();
+    sorted.sort_by_key(|entry| entry.2);
+    let mut remaining = total;
+    let mut evict = Vec::new();
+    for entry in sorted {
+        if remaining <= cap {
+            break;
+        }
+        remaining -= entry.1;
+        evict.push(entry.0.clone());
+    }
+    evict
+}
+
+/// Spawn a one-shot background pass that bounds the tile cache at
+/// `MAX_TILE_CACHE_BYTES` (oldest mtime evicted first, with a small
+/// sleep between deletions to stay off the user's disk/CPU). Called
+/// only from lazy map initialization — never during Photo startup.
+pub fn spawn_tile_cache_cleanup(dir: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("tile-cache-cleanup".to_string())
+        .spawn(move || {
+            fn collect(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
+                let Ok(read_dir) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                for entry in read_dir.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        collect(&path, out);
+                    } else if let Ok(metadata) = entry.metadata()
+                        && let Ok(modified) = metadata.modified()
+                    {
+                        out.push((path, metadata.len(), modified));
+                    }
+                }
+            }
+            let mut entries = Vec::new();
+            collect(&dir, &mut entries);
+            for path in plan_tile_eviction(&entries, MAX_TILE_CACHE_BYTES) {
+                let _ = std::fs::remove_file(&path);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+    if let Err(error) = spawned {
+        log::warn!("could not spawn tile cache cleanup: {error}");
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[allow(dead_code)] // consumed by the scanner (map/scanner.rs)
@@ -185,7 +247,47 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
-    use super::{CacheEntry, GeoData, MAX_CACHE_BYTES, load_cache, save_cache};
+    use super::{CacheEntry, GeoData, MAX_CACHE_BYTES, load_cache, plan_tile_eviction, save_cache};
+
+    #[test]
+    fn tile_eviction_plan_evicts_oldest_until_under_cap() {
+        use std::time::{Duration, SystemTime};
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let entry = |name: &str, size: u64, age_secs: u64| {
+            (
+                PathBuf::from(name),
+                size,
+                base + Duration::from_secs(age_secs),
+            )
+        };
+        // Under cap: nothing evicted.
+        let small = vec![entry("a", 100, 30), entry("b", 100, 20)];
+        assert!(plan_tile_eviction(&small, 256).is_empty());
+        // 3×100 over cap 150: evict oldest (age 10) only → 200 left? No:
+        // evict age10 (remaining 200>150) then age20 (remaining 100≤150).
+        let many = vec![
+            entry("old", 100, 10),
+            entry("mid", 100, 20),
+            entry("new", 100, 30),
+        ];
+        assert_eq!(
+            plan_tile_eviction(&many, 150),
+            vec![PathBuf::from("old"), PathBuf::from("mid")]
+        );
+        // Input order preserved in output? Plan is oldest-first regardless
+        // of listing order.
+        let shuffled = vec![
+            entry("new", 100, 30),
+            entry("old", 100, 10),
+            entry("mid", 100, 20),
+        ];
+        assert_eq!(
+            plan_tile_eviction(&shuffled, 150),
+            vec![PathBuf::from("old"), PathBuf::from("mid")]
+        );
+        // Cap 0: everything goes.
+        assert_eq!(plan_tile_eviction(&small, 0).len(), 2);
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         let directory =

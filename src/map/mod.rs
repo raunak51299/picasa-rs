@@ -70,6 +70,9 @@ pub struct MapState {
     pub hover: Option<HoverState>,
     pub box_drag: Option<BoxDrag>,
     pub box_paths: Option<Vec<PathBuf>>,
+    /// Mercator bounds of the completed box selection, kept drawn on
+    /// the map until Clear (or a new drag/scan).
+    pub box_bounds: Option<([f64; 2], [f64; 2])>,
     pub map_thumbs: HashMap<PathBuf, egui::TextureHandle>,
     thumb_order: VecDeque<PathBuf>,
     pub thumb_wanted: HashSet<PathBuf>,
@@ -81,6 +84,9 @@ pub struct MapState {
     /// moving from a dot to the top-right card/menu cannot clear it.
     pub hover_card_rect: Option<egui::Rect>,
     pub context_menu_open: bool,
+    /// Photo the open context menu is bound to (snapshotted on
+    /// right-press so cursor drift cannot retarget the actions).
+    pub context_menu_target: Option<PathBuf>,
     /// Rendered frames since the last hover-stack hit (or card/menu
     /// keepalive). The stack is cleared only after this exceeds the
     /// grace count, so moving from a dot to the top-right card does
@@ -131,12 +137,14 @@ impl MapState {
             hover: None,
             box_drag: None,
             box_paths: None,
+            box_bounds: None,
             map_thumbs: HashMap::new(),
             thumb_order: VecDeque::new(),
             thumb_wanted: HashSet::new(),
             hover_thumb_path: None,
             hover_card_rect: None,
             context_menu_open: false,
+            context_menu_target: None,
             hover_miss_frames: 0,
             status: MapStatus::Idle,
             pending_center: None,
@@ -184,6 +192,8 @@ impl MapState {
         self.hover_thumb_path = None;
         self.box_drag = None;
         self.box_paths = None;
+        self.box_bounds = None;
+        self.context_menu_target = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let rx = spawn_scan(ScanRequest {
             root: root.clone(),
@@ -307,6 +317,9 @@ impl MapState {
                 tiles_dir.display()
             );
         }
+        // One-shot bounded-cache pass (background thread; this runs
+        // only on first Map render, never during Photo startup).
+        crate::map::cache::spawn_tile_cache_cleanup(tiles_dir.to_path_buf());
         let options = walkers::HttpOptions {
             cache: Some(tiles_dir.to_path_buf()),
             user_agent: Some(walkers::HeaderValue::from_static(concat!(
