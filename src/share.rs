@@ -13,15 +13,16 @@ use crate::rotate;
 /// Streams from the file (no whole-file compressed copy held alongside the
 /// decoded pixels); orientation is read from the file separately.
 pub fn display_rgba(path: &Path) -> Result<RgbaImage> {
-    let decoded = image::ImageReader::open(path)
-        .with_context(|| format!("could not open {}", path.display()))?
-        .with_guessed_format()
-        .with_context(|| format!("could not identify the format of {}", path.display()))?
-        .decode()
-        .with_context(|| format!("could not decode {}", path.display()))?
-        .to_rgba8();
+    // Route through the loader's decoder: explicit allocation limits and
+    // no clone for RGBA8 input, instead of an unbounded ImageReader decode
+    // plus `to_rgba8`/`orient_rgba` full-image copies.
+    let decoded = decoder::decode_rgba(path)?;
     let orientation = rotate::read_orientation_file(path).unwrap_or(1) as u8;
-    Ok(decoder::orient_rgba(&decoded, orientation))
+    Ok(if orientation == 1 {
+        decoded
+    } else {
+        decoder::orient_rgba(&decoded, orientation)
+    })
 }
 
 /// Put the current view of the photo on the Windows clipboard.

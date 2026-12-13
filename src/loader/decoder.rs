@@ -22,7 +22,10 @@ const THUMBNAIL_MAX_EDGE: u32 = 128;
 /// The byte cap is also applied to the header canvas dimensions before any
 /// frame allocation happens (see `canvas_exceeds_budget`).
 const MAX_ANIMATION_FRAMES: usize = 600;
-const MAX_ANIMATION_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_ANIMATION_BYTES: usize = 256 * 1024 * 1024;
+/// Per-decode allocation ceiling enforced by `decode_rgba` (and used as
+/// the startup preview's skip threshold).
+pub(crate) const MAX_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "jfif", "png", "webp", "tif", "tiff", "bmp", "gif",
@@ -321,22 +324,34 @@ pub fn resize_animation(mut animation: Animation, width: u32, height: u32) -> An
     if animation.width == width && animation.height == height {
         return animation;
     }
-    let mut resized = Vec::with_capacity(animation.frames.len());
-    for frame in &animation.frames {
-        let Some(image) =
-            RgbaImage::from_raw(animation.width, animation.height, frame.rgba.clone())
-        else {
-            log::warn!(
-                "animation frame buffer does not match its dimensions; keeping original size"
-            );
-            return animation;
-        };
-        resized
-            .push(image::imageops::resize(&image, width, height, FilterType::Lanczos3).into_raw());
+    // Validate every frame length up front (cheap, no clones) so the
+    // resize below can move frames instead of cloning each buffer into a
+    // second full copy — and can still bail out with the animation intact
+    // on a producer-invariant violation.
+    let expected = (animation.width as usize)
+        .checked_mul(animation.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    let mismatch = expected.is_none_or(|expected| {
+        animation
+            .frames
+            .iter()
+            .any(|frame| frame.rgba.len() != expected)
+    });
+    if mismatch {
+        log::warn!("animation frame buffer does not match its dimensions; keeping original size");
+        return animation;
     }
-    for (frame, rgba) in animation.frames.iter_mut().zip(resized) {
-        frame.rgba = rgba;
+    let frames = std::mem::take(&mut animation.frames);
+    let mut resized = Vec::with_capacity(frames.len());
+    for frame in frames {
+        let image = RgbaImage::from_raw(animation.width, animation.height, frame.rgba)
+            .expect("frame length validated above");
+        resized.push(AnimationFrame {
+            rgba: image::imageops::resize(&image, width, height, FilterType::Lanczos3).into_raw(),
+            delay: frame.delay,
+        });
     }
+    animation.frames = resized;
     animation.width = width;
     animation.height = height;
     animation
@@ -427,6 +442,12 @@ pub fn downscale_full(full: FullImage, max_texture_dim: u32) -> FullImage {
 /// 24 MP image must not spend a second in Lanczos before it can be shown.
 #[cfg(windows)]
 pub fn decode_preview(path: &Path, max_width: u32, max_height: u32) -> Result<RgbaImage> {
+    // Skip the preview entirely for oversized frames: this decode runs
+    // outside the loader's global memory budget, concurrently with GPU
+    // startup. The scrim alone shows until the real photo arrives.
+    if preview_exceeds_budget(probe_rgba_bytes(path)) {
+        bail!("image is too large for the startup preview");
+    }
     let rgba = decode_rgba(path)?;
     let orientation = orientation_or_default(path);
     let (display_width, display_height) = if orientation >= 5 {
@@ -516,7 +537,13 @@ pub fn decode_thumbnail(path: &Path, cancelled: &dyn Fn() -> bool) -> Result<Thu
     })
 }
 
-fn decode_rgba(path: &Path) -> Result<RgbaImage> {
+/// Whether a header probe says this frame exceeds the per-decode
+/// allocation ceiling, so previewing it should be skipped outright.
+pub(crate) fn preview_exceeds_budget(estimated_bytes: Option<u64>) -> bool {
+    estimated_bytes.is_some_and(|bytes| bytes > MAX_DECODE_ALLOC_BYTES)
+}
+
+pub(crate) fn decode_rgba(path: &Path) -> Result<RgbaImage> {
     let mut reader = image::ImageReader::open(path)
         .with_context(|| format!("could not open {}", path.display()))?
         .with_guessed_format()
@@ -527,7 +554,7 @@ fn decode_rgba(path: &Path) -> Result<RgbaImage> {
     // bounds transient decode memory to roughly 4x the budget (plus the
     // resize/orient copies made by callers).
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(512 * 1024 * 1024);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
     reader.limits(limits);
 
     let dynamic: DynamicImage = reader
@@ -604,10 +631,11 @@ pub fn orient_rgba(source: &RgbaImage, orientation: u8) -> RgbaImage {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_ANIMATION_BYTES, animation_delay, canvas_exceeds_budget,
+        Animation, AnimationFrame, MAX_ANIMATION_BYTES, animation_delay, canvas_exceeds_budget,
         collect_animation_frames_with_caps, decode_animation, fit_dimensions, orient_rgba,
-        probe_rgba_bytes, resize_animation, supports_animation,
+        preview_exceeds_budget, probe_rgba_bytes, resize_animation, supports_animation,
     };
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use image::{Delay, Frame, Rgba, RgbaImage};
@@ -732,6 +760,33 @@ mod tests {
         }
 
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn preview_budget_rejects_only_oversized_probes() {
+        assert!(preview_exceeds_budget(Some(512 * 1024 * 1024 + 1)));
+        assert!(!preview_exceeds_budget(Some(512 * 1024 * 1024)));
+        assert!(!preview_exceeds_budget(Some(1024)));
+        // Unknown header: the decode's own allocation limit still applies.
+        assert!(!preview_exceeds_budget(None));
+    }
+
+    #[test]
+    fn resize_keeps_animation_with_mismatched_frame_buffer_unchanged() {
+        let animation = Animation {
+            path: PathBuf::from("broken.gif"),
+            width: 2,
+            height: 2,
+            frames: vec![AnimationFrame {
+                rgba: vec![7, 8, 9],
+                delay: Duration::from_millis(100),
+            }],
+            loop_count: None,
+        };
+        let resized = resize_animation(animation, 1, 1);
+        assert_eq!((resized.width, resized.height), (2, 2));
+        assert_eq!(resized.frames[0].rgba, vec![7, 8, 9]);
+        assert_eq!(resized.frames[0].delay, Duration::from_millis(100));
     }
 
     #[test]

@@ -310,7 +310,14 @@ impl Shared {
     fn reserve_decode(
         &self,
         path: &Path,
+        kind: JobKind,
     ) -> Result<Option<DecodeReservationGuard<'_>>, ReserveError> {
+        // Animation jobs collect frames up to the animation byte cap, not
+        // one frame's worth: charge the cap so concurrent decodes cannot
+        // stack past the budget during collection.
+        if kind == JobKind::Animation {
+            return self.reserve_bytes(decoder::MAX_ANIMATION_BYTES as u64);
+        }
         match decoder::probe_rgba_bytes(path) {
             Some(estimate) => self.reserve_bytes(estimate),
             // Header unreadable: decode proceeds untracked (it will error
@@ -493,7 +500,7 @@ fn worker_loop(shared: Arc<Shared>, proxy: EventLoopProxy<UserEvent>, sender: Se
         let reservation = if is_stale(job.index, current, job.kind, thumb_viewport.clone()) {
             Ok(None)
         } else {
-            shared.reserve_decode(&job.path)
+            shared.reserve_decode(&job.path, job.kind)
         };
         let event = if is_stale(job.index, current, job.kind, thumb_viewport) {
             LoaderEvent::Stale {
@@ -747,6 +754,34 @@ mod tests {
         let held = shared.reserve_bytes(400 * 1024 * 1024).unwrap();
         assert!(held.is_some());
         assert_eq!(*lock(&shared.decode_reserved), 400 * 1024 * 1024);
+        drop(held);
+        assert_eq!(*lock(&shared.decode_reserved), 0);
+    }
+
+    #[test]
+    fn animation_jobs_reserve_the_full_animation_cap() {
+        let shared = Shared {
+            queue: Arc::new(JobQueue::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            current_index: AtomicUsize::new(0),
+            thumb_viewport: AtomicU64::new(0),
+            sequence: AtomicU64::new(0),
+            max_texture_dim: AtomicU32::new(8192),
+            decode_reserved: Mutex::new(0),
+            decode_budget_wait: Condvar::new(),
+        };
+
+        // Even with an unreadable header (no probe), an animation job must
+        // charge its whole 256 MiB cap: it collects frames until the cap,
+        // not one frame's worth.
+        let held = shared
+            .reserve_decode(Path::new("missing.gif"), JobKind::Animation)
+            .unwrap();
+        assert!(held.is_some());
+        assert_eq!(
+            *lock(&shared.decode_reserved),
+            decoder::MAX_ANIMATION_BYTES as u64
+        );
         drop(held);
         assert_eq!(*lock(&shared.decode_reserved), 0);
     }

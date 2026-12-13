@@ -111,6 +111,11 @@ pub(crate) enum JobResult {
         mode: ScanMode,
     },
     PreferencesSaved,
+    /// Animation frames resized to the still texture's dimensions on a
+    /// worker thread (Lanczos over every frame must not stall the UI).
+    AnimationResized {
+        animation: Box<crate::loader::decoder::Animation>,
+    },
     /// A job panicked on its worker thread.
     Failed(String),
 }
@@ -1061,6 +1066,9 @@ impl App {
                     mode,
                 ),
                 JobResult::PreferencesSaved => {}
+                JobResult::AnimationResized { animation } => {
+                    self.finish_animation_resize(*animation)
+                }
                 JobResult::Failed(message) => {
                     log::warn!("background job failed: {message}");
                     self.show_toast(format!("Background operation failed: {message}"));

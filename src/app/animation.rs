@@ -5,7 +5,7 @@ use std::time::Instant;
 use crate::animation::Playback;
 use crate::loader::decoder;
 
-use super::App;
+use super::{App, JobResult};
 
 impl App {
     /// Ask the loader for the current photo's frames when the still image is
@@ -66,18 +66,42 @@ impl App {
 
     /// Start (or restart) playback from the first frame. The still texture must
     /// already exist; its dimensions are used to resize any animation frames
-    /// that were decoded before the real GPU limit was known.
+    /// that were decoded before the real GPU limit was known. The resize
+    /// itself (Lanczos over every frame) runs on a background job so a
+    /// 600-frame animation cannot freeze the UI thread; playback begins
+    /// when the resized frames come back.
     pub(super) fn start_animation(&mut self, animation: decoder::Animation) {
         let path = animation.path.clone();
         let Some(photo) = self.photos.get(&path) else {
             return;
         };
         let (width, height) = (photo.texture_width, photo.texture_height);
-        let animation = if animation.width == width && animation.height == height {
-            animation
+        if animation.width == width && animation.height == height {
+            self.begin_animation(animation);
         } else {
-            decoder::resize_animation(animation, width, height)
+            self.spawn_job(move || JobResult::AnimationResized {
+                animation: Box::new(decoder::resize_animation(animation, width, height)),
+            });
+        }
+    }
+
+    /// Resized frames arrived: start playback unless the user has moved
+    /// on or the still texture is gone.
+    pub(super) fn finish_animation_resize(&mut self, animation: decoder::Animation) {
+        if self.nav.current_path() != Some(animation.path.as_path())
+            || !self.photos.contains_key(&animation.path)
+        {
+            return;
+        }
+        self.begin_animation(animation);
+    }
+
+    fn begin_animation(&mut self, animation: decoder::Animation) {
+        let path = animation.path.clone();
+        let Some(photo) = self.photos.get(&path) else {
+            return;
         };
+        let (width, height) = (photo.texture_width, photo.texture_height);
         let Some(playback) = Playback::new(animation, Instant::now()) else {
             return;
         };
