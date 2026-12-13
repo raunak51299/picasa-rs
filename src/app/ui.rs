@@ -213,6 +213,9 @@ impl App {
                                 {
                                     actions.push(UiAction::RotateView(true));
                                 }
+                                if small_button(ui, "Map").clicked() {
+                                    actions.push(UiAction::ToggleMap);
+                                }
                                 if small_button(ui, "Share").clicked() {
                                     actions.push(UiAction::ToggleShare);
                                 }
@@ -821,7 +824,7 @@ impl App {
                             ui.set_opacity(fade);
                             ui.label(
                                 egui::RichText::new(
-                                    "Scroll: zoom   |   Left/Right: browse   |   Space: slideshow   |   I: info   |   C: share   |   Del: recycle   |   Esc: close panel / stop / exit   |   Drop a file or folder to open",
+                                    "Scroll: zoom   |   Left/Right: browse   |   Space: slideshow   |   M: map   |   I: info   |   C: share   |   Del: recycle   |   Esc: close panel / stop / exit   |   Drop a file or folder to open",
                                 )
                                 .size(12.0)
                                 .color(egui::Color32::from_gray(215)),
