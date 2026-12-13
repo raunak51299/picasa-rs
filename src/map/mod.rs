@@ -3,6 +3,7 @@
 #![allow(dead_code)] // fields consumed incrementally by Tasks 9-13; remove then
 
 pub mod cache;
+pub mod heatmap;
 pub mod scanner;
 pub mod spatial;
 pub mod ui;
@@ -90,6 +91,8 @@ pub struct MapState {
     generation: u64,
     /// Bumped on every index mutation (heatmap cache key).
     pub photos_generation: u64,
+    heatmap_key: Option<crate::map::heatmap::HeatmapCacheKey>,
+    heatmap_points: Arc<Vec<crate::map::heatmap::PointInstance>>,
 }
 
 impl MapState {
@@ -120,6 +123,8 @@ impl MapState {
             click_press: None,
             generation: 0,
             photos_generation: 0,
+            heatmap_key: None,
+            heatmap_points: Arc::new(Vec::new()),
         }
     }
 

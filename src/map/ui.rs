@@ -116,6 +116,7 @@ impl App {
         }
 
         let current_path = self.nav_current_path();
+        let target_format = self.renderer.as_ref().map(|r| r.surface_format());
         let Some(state) = &mut self.map_state else {
             return;
         };
@@ -143,6 +144,43 @@ impl App {
             let min = [nw_m[0].min(se_m[0]), nw_m[1].min(se_m[1])];
             let max = [nw_m[0].max(se_m[0]), nw_m[1].max(se_m[1])];
             let visible = state.index.query_viewport(min, max, state.time_range);
+
+            // Density heatmap between tiles and dots; skipped entirely
+            // once zoomed in past the crossfade (opacity 0 at z>=16).
+            let opacity = crate::map::heatmap::zoom_opacity(projector.zoom());
+            if opacity > 0.0
+                && let Some(target_format) = target_format
+            {
+                let points = crate::map::heatmap::points_for_viewport(
+                    &state.index,
+                    min,
+                    max,
+                    state.time_range,
+                    state.photos_generation,
+                    &mut state.heatmap_key,
+                    &mut state.heatmap_points,
+                );
+                if !points.is_empty() {
+                    let paint = crate::map::heatmap::HeatmapPaint {
+                        uniforms: crate::map::heatmap::HeatmapUniforms {
+                            view_min: [min[0] as f32, min[1] as f32],
+                            view_max: [max[0] as f32, max[1] as f32],
+                            viewport_size: [0.0, 0.0], // filled in prepare
+                            point_radius_px: crate::map::heatmap::point_radius_px(projector.zoom()),
+                            max_density: crate::map::heatmap::estimate_dmax(visible.len()),
+                            opacity,
+                            rect_min: [rect.min.x, rect.min.y],
+                            rect_size: [rect.width(), rect.height()],
+                            _pad: [0.0; 7],
+                        },
+                        points,
+                        logical_rect: rect,
+                        target_format,
+                    };
+                    ui.painter()
+                        .add(egui_wgpu::Callback::new_paint_callback(rect, paint));
+                }
+            }
 
             // Hover stack (nearest within ~12 px), index preserved while
             // the stack identity is unchanged.

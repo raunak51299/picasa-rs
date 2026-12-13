@@ -250,6 +250,12 @@ impl Renderer {
         self.backdrop_alpha = f64::from(alpha.clamp(0.0, 1.0));
     }
 
+    /// Surface format egui draws into (for egui-wgpu paint callbacks
+    /// that build their own pipelines for the same render pass).
+    pub fn surface_format(&self) -> wgpu::TextureFormat {
+        self.format
+    }
+
     fn ensure_egui(&mut self) {
         if self.egui_renderer.is_some() {
             return;

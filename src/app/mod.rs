@@ -163,7 +163,7 @@ pub enum ViewMode {
 pub struct App {
     nav: Navigation,
     window: Option<Arc<Window>>,
-    renderer: Option<Renderer>,
+    pub(crate) renderer: Option<Renderer>,
     /// Native dim + photo preview shown until the GPU presents its first frame.
     preview: Option<PreviewWindow>,
     /// When to drop the preview after the first GPU present. It lingers for a
