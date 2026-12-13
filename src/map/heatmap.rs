@@ -62,9 +62,12 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Screen-space splat radius in logical px, monotonic, clamped [12, 56].
+/// Screen-space splat radius in logical px, monotonic, clamped
+/// [20, 56]. The 20px floor (feathered kernel notwithstanding) keeps
+/// neighboring corridor points overlapping smoothly in Heat mode and
+/// low-zoom Auto instead of reading as separate discs.
 pub fn point_radius_px(zoom: f64) -> f32 {
-    (10.0 * 2f32.powf((zoom as f32 - 10.0) / 3.0)).clamp(12.0, 56.0)
+    (10.0 * 2f32.powf((zoom as f32 - 10.0) / 3.0)).clamp(20.0, 56.0)
 }
 
 /// Adaptive log-ramp normalizer: keeps a small trip cluster visible
@@ -219,7 +222,12 @@ const ACCUM_FRAG_R16: &str = r"
 @fragment fn fs_main(in: VertexOut) -> @location(0) f32 {
     let r2 = dot(in.local, in.local);
     if (r2 > 1.0) { discard; }
-    return exp(-r2 * 3.5) * in.weight;
+    // C1 kernel: (1-r^2)^2 reaches exact zero with zero slope at the
+    // rim (vs the old exp(-3.5) ~= 0.03 truncation step that left a
+    // hard disc edge); 2.5 compensates the narrowing vs the old 3.5.
+    let falloff = 1.0 - r2;
+    let w = exp(-r2 * 2.5) * falloff * falloff;
+    return w * in.weight;
 }
 ";
 
@@ -227,7 +235,9 @@ const ACCUM_FRAG_RGBA: &str = r"
 @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let r2 = dot(in.local, in.local);
     if (r2 > 1.0) { discard; }
-    return vec4(exp(-r2 * 3.5) * in.weight, 0.0, 0.0, 0.0);
+    let falloff = 1.0 - r2;
+    let w = exp(-r2 * 2.5) * falloff * falloff;
+    return vec4(w * in.weight, 0.0, 0.0, 0.0);
 }
 ";
 
@@ -246,19 +256,31 @@ fn ramp(t: f32) -> vec4<f32> {
     let c2 = vec4(0.15, 1.00, 0.35, 0.70);
     let c3 = vec4(1.00, 0.90, 0.10, 0.85);
     let c4 = vec4(1.00, 0.15, 0.05, 1.00);
-    if (t < 0.25) { return mix(c0, c1, t / 0.25); }
-    if (t < 0.50) { return mix(c1, c2, (t - 0.25) / 0.25); }
-    if (t < 0.75) { return mix(c2, c3, (t - 0.50) / 0.25); }
-    return mix(c3, c4, (t - 0.75) / 0.25);
+    var c: vec4<f32>;
+    if (t < 0.25) { c = mix(c0, c1, t / 0.25); }
+    else if (t < 0.50) { c = mix(c1, c2, (t - 0.25) / 0.25); }
+    else if (t < 0.75) { c = mix(c2, c3, (t - 0.50) / 0.25); }
+    else { c = mix(c3, c4, (t - 0.75) / 0.25); }
+    // Alpha envelope (overrides the stop alphas): 0 at t=0 so the
+    // density tail feathers instead of clipping at a hard edge,
+    // quickly to ~0.35 by t=0.08 so isolated single-photo stops stay
+    // visible at high max_density, then through the existing stops.
+    if (t < 0.08) { c.a = 0.35 * smoothstep(0.0, 0.08, t); }
+    else if (t < 0.25) { c.a = mix(0.35, 0.50, (t - 0.08) / 0.17); }
+    else if (t < 0.50) { c.a = mix(0.50, 0.70, (t - 0.25) / 0.25); }
+    else if (t < 0.75) { c.a = mix(0.70, 0.85, (t - 0.50) / 0.25); }
+    else { c.a = mix(0.85, 1.00, (t - 0.75) / 0.25); }
+    return c;
 }
 @fragment fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = (frag.xy - vec2(u.rect_min_x, u.rect_min_y)) / vec2(u.rect_size_x, u.rect_size_y);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) { discard; }
     let d = textureSample(density, samp, uv).r;
-    if (d < 0.01) { discard; }
+    if (d < 0.001) { discard; }
     let t = clamp(log(1.0 + d) / log(1.0 + u.max_density), 0.0, 1.0);
     var c = ramp(t);
     c.a *= u.opacity;
+    if (c.a < 0.004) { discard; }
     return c;
 }
 ";
@@ -654,8 +676,8 @@ impl egui_wgpu::CallbackTrait for HeatmapPaint {
 #[cfg(test)]
 mod tests {
     use super::{
-        HeatmapUniforms, PointInstance, estimate_dmax, heatmap_opacity, markers_opacity,
-        physical_rect, point_radius_px,
+        ACCUM_FRAG_R16, ACCUM_FRAG_RGBA, COMPOSITE_WGSL, HeatmapUniforms, PointInstance,
+        estimate_dmax, heatmap_opacity, markers_opacity, physical_rect, point_radius_px,
     };
     use crate::map::MapLayerMode;
 
@@ -705,15 +727,30 @@ mod tests {
 
     #[test]
     fn point_radius_is_monotonic_and_clamped() {
-        assert_eq!(point_radius_px(10.0), 12.0);
+        assert_eq!(point_radius_px(10.0), 20.0);
         assert_eq!(point_radius_px(20.0), 56.0);
         let mut previous = 0.0f32;
         for step in 0..=40 {
             let radius = point_radius_px(step as f64 * 0.5);
-            assert!((12.0..=56.0).contains(&radius), "step {step}: {radius}");
+            assert!((20.0..=56.0).contains(&radius), "step {step}: {radius}");
             assert!(radius >= previous, "step {step}: {radius} < {previous}");
             previous = radius;
         }
+    }
+
+    #[test]
+    fn shaders_use_feathered_kernel_and_alpha_fade() {
+        // Kernel reaches exact zero (C1: zero value and slope) at the
+        // rim instead of truncating at exp(-3.5) ~= 0.03 — the hard
+        // disc edge that made cluster fringes look scalloped.
+        assert!(ACCUM_FRAG_R16.contains("exp(-r2 * 2.5) * falloff * falloff"));
+        assert!(ACCUM_FRAG_RGBA.contains("exp(-r2 * 2.5) * falloff * falloff"));
+        // Composite: low density discard (tail not clipped early),
+        // alpha envelope 0 at t=0 reaching ~0.35 by t=0.08 (isolated
+        // stops stay visible at high d_max), final-alpha discard.
+        assert!(COMPOSITE_WGSL.contains("d < 0.001"));
+        assert!(COMPOSITE_WGSL.contains("0.35 * smoothstep(0.0, 0.08, t)"));
+        assert!(COMPOSITE_WGSL.contains("c.a < 0.004"));
     }
 
     #[test]
