@@ -479,9 +479,15 @@ impl Loader {
 impl Drop for Loader {
     fn drop(&mut self) {
         self.shared.queue.shutdown();
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
-        }
+        // Detach the workers instead of joining them: a worker may be
+        // blocked inside a synchronous decode/file read that cannot be
+        // timed out, and joining would hang process exit after the
+        // window has closed (e.g. quit while a huge image on a stalled
+        // network share is decoding). Workers observe shutdown at the
+        // next queue pop and between decode stages; process exit reaps
+        // any stragglers. PreviewWindow keeps its join — its thread
+        // paints an HWND it must not outlive.
+        self.threads.clear();
     }
 }
 
