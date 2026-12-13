@@ -10,6 +10,15 @@ use crate::app::{App, UiAction};
 use crate::map::MapStatus;
 use crate::map::spatial::{hover_radius_mercator, latlon_to_mercator};
 
+fn timeline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(12.0))
+            .fill(egui::Color32::from_white_alpha(14))
+            .corner_radius(egui::CornerRadius::same(9))
+            .min_size(egui::vec2(0.0, 24.0)),
+    )
+}
+
 fn status_text(status: &MapStatus, geotagged: usize) -> String {
     match status {
         MapStatus::Idle => "Ready".to_string(),
@@ -36,12 +45,159 @@ impl App {
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(18, 18, 22))
                     .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            self.render_map(ui);
-                        });
+                        egui::Panel::bottom("map-timeline")
+                            .frame(
+                                egui::Frame::NONE
+                                    .fill(egui::Color32::from_rgb(26, 26, 32))
+                                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                            )
+                            .show(ui, |ui| {
+                                self.render_timeline(ui);
+                            });
+                        self.render_map(ui);
                     });
             });
         Vec::new()
+    }
+
+    /// Bottom timeline dock: histogram bars, draggable range handles,
+    /// Reset, gpspix-style successive time zoom, and View filtered.
+    fn render_timeline(&mut self, ui: &mut egui::Ui) {
+        let nav_paths = self.nav_path_list();
+        let mut view_filtered: Option<Vec<PathBuf>> = None;
+        {
+            let Some(state) = &mut self.map_state else {
+                return;
+            };
+            let (bins, full) = state.timeline_data();
+            if full.1 <= full.0 {
+                if state.index.is_empty() {
+                    ui.label("Timeline unavailable");
+                } else {
+                    ui.label(crate::info::format_unix_date(full.0));
+                }
+                return;
+            }
+            let range = if state.time_range == (0, 0) {
+                full
+            } else {
+                state.time_range
+            };
+            let span = full.1 - full.0;
+            let filtered: Vec<PathBuf> = state
+                .index
+                .query_viewport([0.0, 0.0], [1.0, 1.0], range)
+                .iter()
+                .map(|&i| state.index.photos()[i as usize].path.clone())
+                .collect();
+            let scope_count = crate::map::scope_intersection(&filtered, &nav_paths).len();
+
+            ui.horizontal(|ui| {
+                ui.label(crate::info::format_unix_date(range.0));
+                let bars_width = (ui.available_width() - 330.0).max(120.0);
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(bars_width, 40.0), egui::Sense::drag());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(30, 30, 36));
+                let max_count = bins.iter().copied().max().unwrap_or(1).max(1) as f32;
+                let bin_w = rect.width() / bins.len() as f32;
+                for (i, &count) in bins.iter().enumerate() {
+                    if count == 0 {
+                        continue;
+                    }
+                    let bin_start_ts = full.0 + (i as i64 * span) / bins.len() as i64;
+                    let inside = bin_start_ts >= range.0 && bin_start_ts <= range.1;
+                    let color = if inside {
+                        egui::Color32::from_rgb(110, 165, 225)
+                    } else {
+                        egui::Color32::from_rgb(95, 100, 110)
+                    };
+                    let h = (rect.height() - 4.0) * count as f32 / max_count;
+                    let bar = egui::Rect::from_min_size(
+                        egui::pos2(rect.min.x + i as f32 * bin_w, rect.bottom() - 2.0 - h),
+                        egui::vec2((bin_w - 1.0).max(1.0), h),
+                    );
+                    painter.rect_filled(bar, 1.0, color);
+                }
+                let frac =
+                    |ts: i64| -> f32 { ((ts - full.0) as f32 / span as f32).clamp(0.0, 1.0) };
+                let start_x = rect.min.x + frac(range.0) * rect.width();
+                let end_x = rect.min.x + frac(range.1) * rect.width();
+                // Dim bars outside the selected range.
+                let dim = egui::Color32::from_black_alpha(140);
+                if start_x > rect.min.x {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            rect.left_top(),
+                            egui::pos2(start_x, rect.bottom()),
+                        ),
+                        0.0,
+                        dim,
+                    );
+                }
+                if end_x < rect.right() {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(end_x, rect.top()),
+                            rect.right_bottom(),
+                        ),
+                        0.0,
+                        dim,
+                    );
+                }
+                for hx in [start_x, end_x] {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(hx - 3.0, rect.top()),
+                            egui::vec2(6.0, rect.height()),
+                        ),
+                        2.0,
+                        egui::Color32::from_rgb(88, 166, 255),
+                    );
+                }
+
+                if response.drag_started()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    state.timeline_handle = Some((pos.x - start_x).abs() > (pos.x - end_x).abs());
+                }
+                if response.dragged()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    let frac_x = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                    let ts = full.0 + (frac_x * span as f32) as i64;
+                    let candidate = if state.timeline_handle == Some(true) {
+                        (range.0, ts)
+                    } else if state.timeline_handle == Some(false) {
+                        (ts, range.1)
+                    } else {
+                        range
+                    };
+                    state.time_range = crate::map::timeline::clamp_time_range(candidate, full);
+                    state.hover = None;
+                }
+                if response.drag_stopped() {
+                    state.timeline_handle = None;
+                }
+
+                ui.label(crate::info::format_unix_date(range.1));
+                if timeline_button(ui, "Reset").clicked() {
+                    state.time_range = full;
+                    state.hover = None;
+                }
+                if timeline_button(ui, "Zoom").clicked() {
+                    state.time_range =
+                        crate::map::timeline::zoom_time_range(state.time_range, full);
+                    state.hover = None;
+                }
+                if timeline_button(ui, &format!("View filtered ({scope_count})")).clicked() {
+                    view_filtered = Some(filtered.clone());
+                }
+            });
+        }
+        if let Some(filtered) = view_filtered {
+            self.apply_map_filter_scope(&filtered);
+        }
     }
 
     fn render_map(&mut self, ui: &mut egui::Ui) {
@@ -288,7 +444,7 @@ impl App {
 
         if let Some(attribution) = attribution {
             egui::Area::new(egui::Id::unique("map-attribution"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -8.0))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -72.0))
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::NONE

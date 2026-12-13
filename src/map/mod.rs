@@ -6,6 +6,7 @@ pub mod cache;
 pub mod heatmap;
 pub mod scanner;
 pub mod spatial;
+pub mod timeline;
 pub mod ui;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -93,6 +94,10 @@ pub struct MapState {
     pub photos_generation: u64,
     heatmap_key: Option<crate::map::heatmap::HeatmapCacheKey>,
     heatmap_points: Arc<Vec<crate::map::heatmap::PointInstance>>,
+    /// `(generation, bins, full range)`; rebuilt when photos change.
+    pub timeline_cache: Option<crate::map::timeline::TimelineCache>,
+    /// Timeline handle being dragged (`true` = end handle).
+    pub timeline_handle: Option<bool>,
 }
 
 impl MapState {
@@ -125,6 +130,8 @@ impl MapState {
             photos_generation: 0,
             heatmap_key: None,
             heatmap_points: Arc::new(Vec::new()),
+            timeline_cache: None,
+            timeline_handle: None,
         }
     }
 

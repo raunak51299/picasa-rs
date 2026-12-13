@@ -513,6 +513,27 @@ pub fn exif_datetime_to_unix(raw: &str) -> Option<i64> {
     Some(days * 86_400 + hour as i64 * 3_600 + minute as i64 * 60 + second as i64)
 }
 
+/// Inverse of `days_from_civil` (Hinnant): days since 1970-01-01 ->
+/// `(year, month, day)` in the proleptic Gregorian calendar.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+/// Unix seconds (naive, as-if-UTC) -> `YYYY-MM-DD`.
+pub fn format_unix_date(timestamp: i64) -> String {
+    let (year, month, day) = civil_from_days(timestamp.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,6 +606,15 @@ mod tests {
         assert_eq!(exif_datetime_to_unix("2024:01:32 00:00:00"), None);
         assert_eq!(exif_datetime_to_unix("2024:01:01 24:00:00"), None);
         assert_eq!(exif_datetime_to_unix("2024:1:01 00:00:00"), None);
+    }
+
+    #[test]
+    fn unix_seconds_format_as_date() {
+        assert_eq!(format_unix_date(0), "1970-01-01");
+        assert_eq!(format_unix_date(-86_400), "1969-12-31");
+        assert_eq!(format_unix_date(1_709_164_800), "2024-02-29");
+        assert_eq!(format_unix_date(1_709_208_000), "2024-02-29");
+        assert_eq!(format_unix_date(951_782_400), "2000-02-29");
     }
 
     #[test]
