@@ -367,9 +367,19 @@ fn shortcut_code(logical: &Key, physical: PhysicalKey) -> Option<KeyCode> {
 }
 
 impl App {
-    pub fn new(initial_path: PathBuf, proxy: EventLoopProxy<UserEvent>) -> Result<Self> {
+    pub fn new(
+        initial_path: PathBuf,
+        initial_listing: Option<Vec<PathBuf>>,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Result<Self> {
         let scan_start = Instant::now();
-        let nav = Navigation::new(&initial_path).with_context(|| {
+        // Reuse the listing main already scanned to pick the first image
+        // (directory/no-arg launches); file launches scan here, once.
+        let nav = match initial_listing {
+            Some(paths) => Navigation::from_listing(paths, &initial_path),
+            None => Navigation::new(&initial_path),
+        }
+        .with_context(|| {
             format!(
                 "could not build a folder listing for {}",
                 initial_path.display()

@@ -176,7 +176,7 @@ fn run() -> Result<()> {
         }
     }
 
-    let initial_path = resolve_initial_image(&args)?;
+    let initial = resolve_initial_image(&args)?;
 
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
@@ -191,7 +191,7 @@ fn run() -> Result<()> {
     {
         log::warn!("single-instance listener unavailable: {error:#}");
     }
-    let mut app = app::App::new(initial_path, proxy)?;
+    let mut app = app::App::new(initial.path, initial.listing, proxy)?;
     log::info!("startup[{:.1}ms]: app state ready", startup_ms());
 
     event_loop
@@ -252,7 +252,30 @@ PREFERENCES:
     );
 }
 
-fn resolve_initial_image(args: &[std::ffi::OsString]) -> Result<PathBuf> {
+/// The first photo to show, plus the folder listing it was picked from
+/// when the launch argument was a directory (or absent). Carrying the
+/// listing through means startup scans the folder exactly once instead
+/// of listing it here and again inside `App::new`.
+struct InitialImage {
+    path: PathBuf,
+    listing: Option<Vec<PathBuf>>,
+}
+
+fn initial_from_directory(directory: &Path) -> Result<InitialImage> {
+    let listing = viewer::navigation::list_images(directory)?;
+    let first = listing.first().cloned().with_context(|| {
+        format!(
+            "directory {} contains no supported images",
+            directory.display()
+        )
+    })?;
+    Ok(InitialImage {
+        path: first,
+        listing: Some(listing),
+    })
+}
+
+fn resolve_initial_image(args: &[std::ffi::OsString]) -> Result<InitialImage> {
     let candidate = args
         .iter()
         .find(|arg| !arg.to_string_lossy().starts_with('-'))
@@ -263,31 +286,66 @@ fn resolve_initial_image(args: &[std::ffi::OsString]) -> Result<PathBuf> {
             .with_context(|| format!("invalid path: {}", candidate.display()))?;
 
         if path.is_dir() {
-            return first_image_in(&path).with_context(|| {
+            return initial_from_directory(&path).with_context(|| {
                 format!("no supported images found in directory {}", path.display())
             });
         }
 
         if path.is_file() {
-            return Ok(path);
+            return Ok(InitialImage {
+                path,
+                listing: None,
+            });
         }
 
         bail!("file not found: {}", path.display());
     }
 
     let cwd = std::env::current_dir().context("could not read the current directory")?;
-    first_image_in(&cwd)
+    initial_from_directory(&cwd)
         .context("no image supplied and no supported images found in the current directory")
 }
 
-fn first_image_in(directory: &Path) -> Result<PathBuf> {
-    viewer::navigation::list_images(directory)?
-        .into_iter()
-        .next()
-        .with_context(|| {
-            format!(
-                "directory {} contains no supported images",
-                directory.display()
-            )
-        })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("picasa-rs-main-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn directory_launch_carries_the_listing_it_picked_from() {
+        let dir = temp_dir("dir-launch");
+        std::fs::write(dir.join("b.jpg"), b"x").unwrap();
+        std::fs::write(dir.join("a.jpg"), b"x").unwrap();
+        std::fs::write(dir.join("ignored.txt"), b"x").unwrap();
+
+        let initial = resolve_initial_image(&[OsString::from(&dir)]).unwrap();
+        assert_eq!(initial.path, dir.join("a.jpg"));
+        let listing = initial
+            .listing
+            .expect("directory launch must carry its one listing");
+        assert_eq!(listing.len(), 2);
+        assert_eq!(listing[0], dir.join("a.jpg"));
+        assert_eq!(listing[1], dir.join("b.jpg"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn file_launch_carries_no_listing() {
+        let dir = temp_dir("file-launch");
+        let file = dir.join("only.jpg");
+        std::fs::write(&file, b"x").unwrap();
+
+        let initial = resolve_initial_image(&[OsString::from(&file)]).unwrap();
+        assert_eq!(initial.path, file);
+        assert!(initial.listing.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
