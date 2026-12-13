@@ -7,6 +7,35 @@ use crate::loader::decoder;
 
 use super::{App, PHOTO_CACHE_RADIUS, TOAST_DURATION, Toast, truncate};
 
+/// A loader error must not poison state when a decode of the same kind for
+/// the same path has already succeeded: priority upgrades can run two
+/// decodes concurrently, and the superseded one may finish (with an error)
+/// after the winner. Success handlers clear the failure marks, so without
+/// this guard the late error would resurrect them.
+fn error_already_resolved(
+    kind: crate::loader::JobKind,
+    full_cached: bool,
+    thumb_cached: bool,
+    animation_playing: bool,
+) -> bool {
+    match kind {
+        crate::loader::JobKind::Full => full_cached,
+        crate::loader::JobKind::Thumb => thumb_cached,
+        crate::loader::JobKind::Animation => animation_playing,
+    }
+}
+
+/// The startup deferral gate opens on the first presented photo. A failed
+/// first photo must open it too, or every later event stays deferred
+/// (thumbnails/prefetches never land) until a loadable photo is shown.
+fn ends_startup_on_error(
+    kind: crate::loader::JobKind,
+    is_current: bool,
+    startup_presented: bool,
+) -> bool {
+    kind == crate::loader::JobKind::Full && is_current && !startup_presented
+}
+
 impl App {
     pub(super) fn drain_loader_events(&mut self) {
         if self.renderer.is_none() || self.window.is_none() {
