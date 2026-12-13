@@ -67,7 +67,7 @@
   - Status row: `"<sel0>..<sel1> · <scope_count> shown"`.
   - Buttons row: `Reset` (view = selection = full), `View filtered (<scope_count>)` (unchanged behavior).
   - Drag start: pointer within 8 px of a handle x → `Start`/`End` (nearer wins); else `Pan { grab_ts }`.
-  - Drag: `Start`/`End` → `clamp_time_range(candidate, full)`; `Pan` → `pan_axis(view, full, current_ts - grab_ts)` (window content follows the pointer: dragging right moves the window to earlier times). Any selection/handle change clears `state.hover` (existing behavior).
+  - Drag: `Start`/`End` → `clamp_time_range(candidate, full)`; `Pan` → `pan_axis(view, full, grab_ts - current_ts)` (window content follows the pointer: dragging right moves the window to earlier times). Sign corrected after GUI smoke B2 showed the opposite drift; verified by re-smoke.
   - Wheel: if `ui.rect_contains_pointer(ui.min_rect())` (whole panel) and `smooth_scroll_delta.y != 0`: `take` the delta, `timeline_view = zoom_axis(view, full, ts_at_pointer, wheel_factor(delta.y))`, clear hover. Pointer position from the histogram response `hover_pos()` if inside, else panel rect center x mapped through view — simplest: only zoom when pointer is over the histogram rect (labels/buttons strip is 3 px of dead zone, acceptable; decide in smoke if it annoys).
 
 - [ ] **Step 1: Write failing test** `poll_scan_clamps_timeline_view_into_full_range` in `mod.rs` tests (seed `state.timeline_view = (0, 10_000)`, `state.time_range = (0, 10_000)`, drive Batch+Done with ts 100/300 like the existing `poll_scan_applies_batches_then_done_sets_full_range`, assert both ranges == `(100, 300)`).

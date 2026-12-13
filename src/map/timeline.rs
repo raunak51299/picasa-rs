@@ -1,5 +1,10 @@
-//! Timeline histogram + range clamp for the map dock. Pure logic;
-//! the dock widget itself lives in `map/ui.rs`.
+//! Timeline histogram + range/axis logic for the map panel. Pure
+//! logic; the panel widget itself lives in `map/ui.rs`.
+//!
+//! Two ranges exist: the *axis window* (`timeline_view`, what span of
+//! history the histogram displays, zoomed by the mouse wheel) and the
+//! *selection* (`time_range`, what filters the map, dragged via the
+//! axis handles).
 
 use std::sync::Arc;
 
@@ -7,15 +12,24 @@ use crate::map::spatial::SpatialIndex;
 
 pub const HISTOGRAM_BINS: usize = 120;
 
-/// `(photo generation, bins, full range)` cache entry on MapState.
-pub type TimelineCache = (u64, Arc<Vec<u32>>, (i64, i64));
+/// `(photo generation, axis window, bins, full range)` cache entry.
+pub type TimelineCache = (u64, (i64, i64), Arc<Vec<u32>>, (i64, i64));
 
-/// 120-bin histogram over the index's full timestamp range.
-/// Empty index -> zero bins and `(0, 0)`; a single timestamp -> all in
-/// bin 0 with a degenerate `(ts, ts)` range.
-pub fn histogram(index: &SpatialIndex) -> (Vec<u32>, (i64, i64)) {
-    let mut bins = vec![0u32; HISTOGRAM_BINS];
-    let full = index
+/// What the user is dragging on the timeline panel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TimelineDrag {
+    /// Selection start handle.
+    Start,
+    /// Selection end handle.
+    End,
+    /// Histogram background: pans the axis window (grabbed timestamp
+    /// follows the pointer).
+    Pan { grab_ts: i64 },
+}
+
+/// Full `(min, max)` timestamp range over the index; `(0, 0)` if empty.
+pub fn full_range(index: &SpatialIndex) -> (i64, i64) {
+    index
         .photos()
         .iter()
         .map(|photo| photo.timestamp)
@@ -25,21 +39,107 @@ pub fn histogram(index: &SpatialIndex) -> (Vec<u32>, (i64, i64)) {
                 None => (ts, ts),
             })
         })
-        .unwrap_or((0, 0));
-    if index.is_empty() {
-        return (bins, full);
-    }
-    let span = full.1 - full.0;
+        .unwrap_or((0, 0))
+}
+
+/// 120-bin histogram over `[lo, hi]` only. A zero-span window puts
+/// photos exactly at `lo` in bin 0; out-of-window photos are skipped.
+pub fn histogram_range(index: &SpatialIndex, lo: i64, hi: i64) -> Vec<u32> {
+    let mut bins = vec![0u32; HISTOGRAM_BINS];
+    let span = hi - lo;
     for photo in index.photos() {
+        let ts = photo.timestamp;
         let bin = if span <= 0 {
+            if ts != lo {
+                continue;
+            }
             0
         } else {
-            (((photo.timestamp - full.0) as i128 * HISTOGRAM_BINS as i128) / span as i128)
+            if ts < lo || ts > hi {
+                continue;
+            }
+            (((ts - lo) as i128 * HISTOGRAM_BINS as i128) / span as i128)
                 .min(HISTOGRAM_BINS as i128 - 1) as usize
         };
         bins[bin] += 1;
     }
-    (bins, full)
+    bins
+}
+
+/// 120-bin histogram over the index's full timestamp range.
+/// Empty index -> zero bins and `(0, 0)`; a single timestamp -> all in
+/// bin 0 with a degenerate `(ts, ts)` range.
+pub fn histogram(index: &SpatialIndex) -> (Vec<u32>, (i64, i64)) {
+    let full = full_range(index);
+    (histogram_range(index, full.0, full.1), full)
+}
+
+/// Normalize a range into `full` (swap ends, clamp inside).
+fn clamp_into(range: (i64, i64), full: (i64, i64)) -> (i64, i64) {
+    let (mut start, mut end) = range;
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+    start = start.clamp(full.0, full.1);
+    end = end.clamp(full.0, full.1);
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+    (start, end)
+}
+
+/// Zoom the axis window by `factor` (<1 = in, >1 = out) anchored at
+/// `center_ts` (clamped into the view first), kept inside `full`.
+/// Minimum span is 1 second; maximum is the full range. A degenerate
+/// full range is returned unchanged. Non-positive/non-finite factors
+/// leave the (clamped) view unchanged.
+pub fn zoom_axis(view: (i64, i64), full: (i64, i64), center_ts: i64, factor: f64) -> (i64, i64) {
+    if full.1 <= full.0 {
+        return full;
+    }
+    let view = clamp_into(view, full);
+    if !factor.is_finite() || factor <= 0.0 {
+        return view;
+    }
+    let full_span = (full.1 - full.0) as f64;
+    let span = view.1 - view.0;
+    let center = if span > 0 {
+        center_ts.clamp(view.0, view.1)
+    } else {
+        center_ts.clamp(full.0, full.1)
+    };
+    let frac = if span > 0 {
+        (center - view.0) as f64 / span as f64
+    } else {
+        0.5
+    };
+    let base = if span > 0 { span as f64 } else { full_span };
+    let new_span = (base * factor).round().clamp(1.0, full_span) as i64;
+    let mut start = center - (frac * new_span as f64).round() as i64;
+    start = start.clamp(full.0, full.1 - new_span);
+    (start, start + new_span)
+}
+
+/// Shift the axis window by `delta` seconds, clamped inside `full`.
+/// A window spanning all of `full` cannot pan.
+pub fn pan_axis(view: (i64, i64), full: (i64, i64), delta: i64) -> (i64, i64) {
+    if full.1 <= full.0 {
+        return full;
+    }
+    let view = clamp_into(view, full);
+    let span = view.1 - view.0;
+    if span >= full.1 - full.0 {
+        return full;
+    }
+    let start = view.0.saturating_add(delta).clamp(full.0, full.1 - span);
+    (start, start + span)
+}
+
+/// Span multiplier for one wheel event. egui reports wheel-up (away
+/// from the user, zoom in) as positive `delta_y` (~100 per notch), so
+/// positive deltas shrink the span: one notch ≈ 0.61×.
+pub fn wheel_factor(delta_y: f32) -> f64 {
+    (-delta_y as f64 * 0.005).exp()
 }
 
 /// Clamp a range inside `full`, correcting swapped ends and enforcing
@@ -68,40 +168,19 @@ pub fn clamp_time_range(range: (i64, i64), full: (i64, i64)) -> (i64, i64) {
     (start, end)
 }
 
-/// gpspix-style time-scale zoom: shrink the range to its central half.
-/// Repeated clicks narrow to a few days/seconds. Unlike
-/// `clamp_time_range` this enforces no minimum gap (zooming must be
-/// able to pass below one full-range bin); a subsequent handle drag
-/// re-applies the gap. Degenerate ranges are unchanged.
-pub fn zoom_time_range(range: (i64, i64), full: (i64, i64)) -> (i64, i64) {
-    let (mut start, mut end) = range;
-    if start > end {
-        std::mem::swap(&mut start, &mut end);
-    }
-    start = start.clamp(full.0, full.1);
-    end = end.clamp(full.0, full.1);
-    if start > end {
-        std::mem::swap(&mut start, &mut end);
-    }
-    let span = end - start;
-    if span <= 1 {
-        return (start, end);
-    }
-    let quarter = (span / 4).max(1);
-    (start + quarter, end - quarter)
-}
-
 impl crate::map::MapState {
-    /// Histogram + full range, cached by photo generation.
-    pub fn timeline_data(&mut self) -> (Arc<Vec<u32>>, (i64, i64)) {
-        if let Some((generation, bins, full)) = &self.timeline_cache
+    /// Bins over the axis `view` + full range, cached by photo
+    /// generation and view.
+    pub fn timeline_data(&mut self, view: (i64, i64)) -> (Arc<Vec<u32>>, (i64, i64)) {
+        if let Some((generation, cached_view, bins, full)) = &self.timeline_cache
             && *generation == self.photos_generation
+            && *cached_view == view
         {
             return (Arc::clone(bins), *full);
         }
-        let (bins, full) = histogram(&self.index);
-        let bins = Arc::new(bins);
-        self.timeline_cache = Some((self.photos_generation, Arc::clone(&bins), full));
+        let full = full_range(&self.index);
+        let bins = Arc::new(histogram_range(&self.index, view.0, view.1));
+        self.timeline_cache = Some((self.photos_generation, view, Arc::clone(&bins), full));
         (bins, full)
     }
 }
@@ -112,7 +191,10 @@ mod tests {
 
     use crate::map::spatial::{GeoPhoto, SpatialIndex, latlon_to_mercator};
 
-    use super::{HISTOGRAM_BINS, clamp_time_range, histogram, zoom_time_range};
+    use super::{
+        HISTOGRAM_BINS, clamp_time_range, histogram, histogram_range, pan_axis, wheel_factor,
+        zoom_axis,
+    };
 
     fn photo(timestamp: i64) -> GeoPhoto {
         GeoPhoto {
@@ -181,23 +263,48 @@ mod tests {
     }
 
     #[test]
-    fn zoom_time_range_narrows_to_center_half() {
+    fn zoom_axis_anchors_on_cursor_and_clamps() {
         let full = (0, 1200);
-        assert_eq!(zoom_time_range(full, full), (300, 900));
-        // Successive zooms keep shrinking toward the center.
-        let mut range = full;
-        for _ in 0..10 {
-            let next = zoom_time_range(range, full);
-            assert!(next.1 - next.0 <= range.1 - range.0, "shrinks or holds");
-            assert!(next.0 >= full.0 && next.1 <= full.1);
-            range = next;
-        }
-        assert!(
-            range.1 - range.0 < 10,
-            "narrows to a few seconds: {range:?}"
+        assert_eq!(zoom_axis(full, full, 600, 0.5), (300, 900));
+        assert_eq!(zoom_axis((300, 900), full, 600, 100.0), full);
+        let tiny = zoom_axis(full, full, 600, 0.0001);
+        assert!(tiny.1 - tiny.0 >= 1, "min span: {tiny:?}");
+        assert!(tiny.0 >= full.0 && tiny.1 <= full.1 && tiny.0 <= 600 && 600 <= tiny.1);
+        assert_eq!(zoom_axis(full, full, 9999, 0.5), (600, 1200));
+        assert_eq!(zoom_axis((7, 7), (7, 7), 7, 0.5), (7, 7));
+    }
+
+    #[test]
+    fn pan_axis_shifts_and_clamps_inside_full() {
+        let full = (0, 1200);
+        assert_eq!(pan_axis((0, 300), full, -50), (0, 300), "clamped at left");
+        assert_eq!(
+            pan_axis((0, 300), full, 2000),
+            (900, 1200),
+            "clamped at right"
         );
-        // Degenerate ranges are stable.
-        assert_eq!(zoom_time_range((5, 5), (0, 10)), (5, 5));
-        assert_eq!(zoom_time_range((0, 0), (0, 0)), (0, 0));
+        assert_eq!(pan_axis((300, 600), full, 100), (400, 700));
+        assert_eq!(pan_axis(full, full, 500), full, "full view cannot pan");
+    }
+
+    #[test]
+    fn wheel_factor_is_exponential_and_finite() {
+        assert!((wheel_factor(0.0) - 1.0).abs() < 1e-9);
+        assert!((wheel_factor(100.0) - 0.6065).abs() < 1e-3);
+        assert!((wheel_factor(-100.0) - 1.6487).abs() < 1e-3);
+        assert!(wheel_factor(10_000.0).is_finite());
+        assert!(wheel_factor(-10_000.0).is_finite());
+    }
+
+    #[test]
+    fn histogram_range_counts_only_inside_window() {
+        let index = index_with(&[0, 60, 119, 120, 240]);
+        let bins = histogram_range(&index, 120, 240);
+        assert_eq!(bins.len(), HISTOGRAM_BINS);
+        assert_eq!(bins[0], 1, "ts=120 in first window bin");
+        assert_eq!(bins[HISTOGRAM_BINS - 1], 1, "ts=240 in last window bin");
+        assert_eq!(bins.iter().sum::<u32>(), 2);
+        let empty = histogram_range(&index, 1000, 2000);
+        assert!(empty.iter().all(|&n| n == 0));
     }
 }

@@ -45,156 +45,259 @@ impl App {
                 egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(18, 18, 22))
                     .show(ui, |ui| {
-                        egui::Panel::bottom("map-timeline")
-                            .frame(
-                                egui::Frame::NONE
-                                    .fill(egui::Color32::from_rgb(26, 26, 32))
-                                    .inner_margin(egui::Margin::symmetric(10, 6)),
-                            )
-                            .show(ui, |ui| {
-                                self.render_timeline(ui);
-                            });
+                        // Timeline panel first: it consumes wheel events
+                        // over itself before the map widget sees them.
+                        self.render_timeline_panel(ctx);
                         self.render_map(ui);
                     });
             });
         Vec::new()
     }
 
-    /// Bottom timeline dock: histogram bars, draggable range handles,
-    /// Reset, gpspix-style successive time zoom, and View filtered.
-    fn render_timeline(&mut self, ui: &mut egui::Ui) {
+    /// Floating top-left timeline panel (gpspix-style): histogram over
+    /// the axis window, wheel zooms the axis around the cursor, green
+    /// handles on the axis select the date range, dragging the
+    /// histogram background pans the axis window.
+    fn render_timeline_panel(&mut self, ctx: &egui::Context) {
         let nav_paths = self.nav_path_list();
         let mut view_filtered: Option<Vec<PathBuf>> = None;
-        {
-            let Some(state) = &mut self.map_state else {
-                return;
-            };
-            let (bins, full) = state.timeline_data();
-            if full.1 <= full.0 {
-                if state.index.is_empty() {
-                    ui.label("Timeline unavailable");
-                } else {
-                    ui.label(crate::info::format_unix_date(full.0));
+        egui::Area::new(egui::Id::unique("map-timeline"))
+            .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 38.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let Some(state) = &mut self.map_state else {
+                    return;
+                };
+                let full = crate::map::timeline::full_range(&state.index);
+                if full.1 <= full.0 {
+                    return; // empty/degenerate: no panel
                 }
-                return;
-            }
-            let range = if state.time_range == (0, 0) {
-                full
-            } else {
-                state.time_range
-            };
-            let span = full.1 - full.0;
-            let filtered: Vec<PathBuf> = state
-                .index
-                .query_viewport([0.0, 0.0], [1.0, 1.0], range)
-                .iter()
-                .map(|&i| state.index.photos()[i as usize].path.clone())
-                .collect();
-            let scope_count = crate::map::scope_intersection(&filtered, &nav_paths).len();
-
-            ui.horizontal(|ui| {
-                ui.label(crate::info::format_unix_date(range.0));
-                let bars_width = (ui.available_width() - 330.0).max(120.0);
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(bars_width, 40.0), egui::Sense::drag());
-                let painter = ui.painter();
-                painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(30, 30, 36));
-                let max_count = bins.iter().copied().max().unwrap_or(1).max(1) as f32;
-                let bin_w = rect.width() / bins.len() as f32;
-                for (i, &count) in bins.iter().enumerate() {
-                    if count == 0 {
-                        continue;
-                    }
-                    let bin_start_ts = full.0 + (i as i64 * span) / bins.len() as i64;
-                    let inside = bin_start_ts >= range.0 && bin_start_ts <= range.1;
-                    let color = if inside {
-                        egui::Color32::from_rgb(110, 165, 225)
-                    } else {
-                        egui::Color32::from_rgb(95, 100, 110)
-                    };
-                    let h = (rect.height() - 4.0) * count as f32 / max_count;
-                    let bar = egui::Rect::from_min_size(
-                        egui::pos2(rect.min.x + i as f32 * bin_w, rect.bottom() - 2.0 - h),
-                        egui::vec2((bin_w - 1.0).max(1.0), h),
-                    );
-                    painter.rect_filled(bar, 1.0, color);
-                }
-                let frac =
-                    |ts: i64| -> f32 { ((ts - full.0) as f32 / span as f32).clamp(0.0, 1.0) };
-                let start_x = rect.min.x + frac(range.0) * rect.width();
-                let end_x = rect.min.x + frac(range.1) * rect.width();
-                // Dim bars outside the selected range.
-                let dim = egui::Color32::from_black_alpha(140);
-                if start_x > rect.min.x {
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            rect.left_top(),
-                            egui::pos2(start_x, rect.bottom()),
-                        ),
-                        0.0,
-                        dim,
-                    );
-                }
-                if end_x < rect.right() {
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(end_x, rect.top()),
-                            rect.right_bottom(),
-                        ),
-                        0.0,
-                        dim,
-                    );
-                }
-                for hx in [start_x, end_x] {
-                    painter.rect_filled(
-                        egui::Rect::from_min_size(
-                            egui::pos2(hx - 3.0, rect.top()),
-                            egui::vec2(6.0, rect.height()),
-                        ),
-                        2.0,
-                        egui::Color32::from_rgb(88, 166, 255),
-                    );
-                }
-
-                if response.drag_started()
-                    && let Some(pos) = response.interact_pointer_pos()
-                {
-                    state.timeline_handle = Some((pos.x - start_x).abs() > (pos.x - end_x).abs());
-                }
-                if response.dragged()
-                    && let Some(pos) = response.interact_pointer_pos()
-                {
-                    let frac_x = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
-                    let ts = full.0 + (frac_x * span as f32) as i64;
-                    let candidate = if state.timeline_handle == Some(true) {
-                        (range.0, ts)
-                    } else if state.timeline_handle == Some(false) {
-                        (ts, range.1)
-                    } else {
-                        range
-                    };
-                    state.time_range = crate::map::timeline::clamp_time_range(candidate, full);
-                    state.hover = None;
-                }
-                if response.drag_stopped() {
-                    state.timeline_handle = None;
-                }
-
-                ui.label(crate::info::format_unix_date(range.1));
-                if timeline_button(ui, "Reset").clicked() {
+                if state.time_range == (0, 0) {
                     state.time_range = full;
-                    state.hover = None;
                 }
-                if timeline_button(ui, "Zoom").clicked() {
-                    state.time_range =
-                        crate::map::timeline::zoom_time_range(state.time_range, full);
-                    state.hover = None;
+                if state.timeline_view == (0, 0) {
+                    state.timeline_view = full;
                 }
-                if timeline_button(ui, &format!("View filtered ({scope_count})")).clicked() {
-                    view_filtered = Some(filtered.clone());
+                let view = state.timeline_view;
+                let range = state.time_range;
+                let view_span = (view.1 - view.0).max(1);
+                let (bins, _) = state.timeline_data(view);
+                let filtered: Vec<PathBuf> = state
+                    .index
+                    .query_viewport([0.0, 0.0], [1.0, 1.0], range)
+                    .iter()
+                    .map(|&i| state.index.photos()[i as usize].path.clone())
+                    .collect();
+                let scope_count = crate::map::scope_intersection(&filtered, &nav_paths).len();
+                let panel_w = (ctx.viewport_rect().width() - 20.0).clamp(160.0, 400.0);
+                ui.set_width(panel_w);
+                let mut hist_rect = egui::Rect::NOTHING;
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgba_unmultiplied(24, 24, 30, 215))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)))
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(panel_w - 20.0);
+                        let bars_w = ui.available_width();
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(bars_w, 44.0), egui::Sense::drag());
+                        hist_rect = rect;
+                        let painter = ui.painter();
+                        painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(30, 30, 36));
+                        let frac = |ts: i64| -> f32 {
+                            ((ts - view.0) as f32 / view_span as f32).clamp(0.0, 1.0)
+                        };
+                        let ts_at = |pos: egui::Pos2| -> i64 {
+                            let f = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+                            view.0 + (f * view_span as f32) as i64
+                        };
+                        let max_count = bins.iter().copied().max().unwrap_or(1).max(1) as f32;
+                        let bin_w = rect.width() / bins.len() as f32;
+                        let axis_y = rect.bottom() - 8.0;
+                        for (i, &count) in bins.iter().enumerate() {
+                            if count == 0 {
+                                continue;
+                            }
+                            let bin_start_ts = view.0 + (i as i64 * view_span) / bins.len() as i64;
+                            let inside = bin_start_ts >= range.0 && bin_start_ts <= range.1;
+                            let color = if inside {
+                                egui::Color32::from_rgb(110, 165, 225)
+                            } else {
+                                egui::Color32::from_rgb(95, 100, 110)
+                            };
+                            let h = (axis_y - rect.top() - 2.0) * count as f32 / max_count;
+                            let bar = egui::Rect::from_min_size(
+                                egui::pos2(rect.min.x + i as f32 * bin_w, axis_y - h),
+                                egui::vec2((bin_w - 1.0).max(1.0), h),
+                            );
+                            painter.rect_filled(bar, 1.0, color);
+                        }
+                        // Dim parts of the axis outside the selection.
+                        let start_x = rect.min.x + frac(range.0) * rect.width();
+                        let end_x = rect.min.x + frac(range.1) * rect.width();
+                        let dim = egui::Color32::from_black_alpha(140);
+                        if start_x > rect.min.x {
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    rect.left_top(),
+                                    egui::pos2(start_x, rect.bottom()),
+                                ),
+                                0.0,
+                                dim,
+                            );
+                        }
+                        if end_x < rect.right() {
+                            painter.rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(end_x, rect.top()),
+                                    rect.right_bottom(),
+                                ),
+                                0.0,
+                                dim,
+                            );
+                        }
+                        // Axis line + tick marks.
+                        painter.line_segment(
+                            [
+                                egui::pos2(rect.min.x, axis_y),
+                                egui::pos2(rect.right(), axis_y),
+                            ],
+                            egui::Stroke::new(1.0, egui::Color32::from_white_alpha(90)),
+                        );
+                        for tick in 0..=6 {
+                            let tx = rect.min.x + rect.width() * tick as f32 / 6.0;
+                            painter.line_segment(
+                                [egui::pos2(tx, axis_y), egui::pos2(tx, axis_y + 4.0)],
+                                egui::Stroke::new(1.0, egui::Color32::from_white_alpha(90)),
+                            );
+                        }
+                        // Green slider handles on the axis (gpspix-style).
+                        for hx in [start_x, end_x] {
+                            painter.rect_filled(
+                                egui::Rect::from_min_size(
+                                    egui::pos2(hx - 3.0, axis_y - 6.0),
+                                    egui::vec2(6.0, 12.0),
+                                ),
+                                2.0,
+                                egui::Color32::from_rgb(64, 210, 110),
+                            );
+                        }
+
+                        if response.drag_started()
+                            && let Some(pos) = response.interact_pointer_pos()
+                        {
+                            let near_start = (pos.x - start_x).abs() <= 8.0;
+                            let near_end = (pos.x - end_x).abs() <= 8.0;
+                            state.timeline_drag = Some(
+                                if near_start
+                                    && (!near_end
+                                        || (pos.x - start_x).abs() <= (pos.x - end_x).abs())
+                                {
+                                    crate::map::timeline::TimelineDrag::Start
+                                } else if near_end {
+                                    crate::map::timeline::TimelineDrag::End
+                                } else {
+                                    crate::map::timeline::TimelineDrag::Pan {
+                                        grab_ts: ts_at(pos),
+                                    }
+                                },
+                            );
+                        }
+                        if response.dragged()
+                            && let Some(pos) = response.interact_pointer_pos()
+                        {
+                            match state.timeline_drag {
+                                Some(crate::map::timeline::TimelineDrag::Start) => {
+                                    state.time_range = crate::map::timeline::clamp_time_range(
+                                        (ts_at(pos), range.1),
+                                        full,
+                                    );
+                                    state.hover = None;
+                                }
+                                Some(crate::map::timeline::TimelineDrag::End) => {
+                                    state.time_range = crate::map::timeline::clamp_time_range(
+                                        (range.0, ts_at(pos)),
+                                        full,
+                                    );
+                                    state.hover = None;
+                                }
+                                Some(crate::map::timeline::TimelineDrag::Pan { grab_ts }) => {
+                                    state.timeline_view = crate::map::timeline::pan_axis(
+                                        view,
+                                        full,
+                                        grab_ts - ts_at(pos),
+                                    );
+                                    state.hover = None;
+                                }
+                                None => {}
+                            }
+                        }
+                        if response.drag_stopped() {
+                            state.timeline_drag = None;
+                        }
+
+                        // Axis-window end dates.
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(crate::info::format_unix_date(view.0))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_gray(170)),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(crate::info::format_unix_date(view.1))
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(170)),
+                                    );
+                                },
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}..{} · {scope_count} shown",
+                                crate::info::format_unix_date(range.0),
+                                crate::info::format_unix_date(range.1),
+                            ))
+                            .size(11.0)
+                            .color(egui::Color32::from_gray(170)),
+                        );
+                        ui.horizontal(|ui| {
+                            if timeline_button(ui, "Reset").clicked() {
+                                state.timeline_view = full;
+                                state.time_range = full;
+                                state.hover = None;
+                            }
+                            if timeline_button(ui, &format!("View filtered ({scope_count})"))
+                                .clicked()
+                            {
+                                view_filtered = Some(filtered.clone());
+                            }
+                        });
+                    });
+                // Wheel over the whole panel zooms the axis (consumed
+                // here, before the map widget renders and sees it).
+                if ui.rect_contains_pointer(ui.min_rect()) {
+                    let delta =
+                        ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
+                    if delta.y != 0.0
+                        && let Some(pos) = ui.input(|input| input.pointer.latest_pos())
+                        && hist_rect != egui::Rect::NOTHING
+                    {
+                        let f = ((pos.x - hist_rect.min.x) / hist_rect.width()).clamp(0.0, 1.0);
+                        let center_ts = view.0 + (f * view_span as f32) as i64;
+                        state.timeline_view = crate::map::timeline::zoom_axis(
+                            view,
+                            full,
+                            center_ts,
+                            crate::map::timeline::wheel_factor(delta.y),
+                        );
+                        state.hover = None;
+                    }
                 }
             });
-        }
         if let Some(filtered) = view_filtered {
             self.apply_map_filter_scope(&filtered);
         }
@@ -444,7 +547,7 @@ impl App {
 
         if let Some(attribution) = attribution {
             egui::Area::new(egui::Id::unique("map-attribution"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -72.0))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-8.0, -8.0))
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::NONE

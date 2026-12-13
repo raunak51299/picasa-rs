@@ -63,6 +63,9 @@ pub struct MapState {
     /// Active timeline filter, inclusive. `(0, 0)` means "unset" (the next
     /// completed scan fills it with the photos' full range).
     pub time_range: (i64, i64),
+    /// Axis window shown by the timeline histogram, inclusive.
+    /// `(0, 0)` means "unset" (full range, like `time_range`).
+    pub timeline_view: (i64, i64),
     pub include_subfolders: bool,
     pub hover: Option<HoverState>,
     pub box_drag: Option<BoxDrag>,
@@ -96,8 +99,8 @@ pub struct MapState {
     heatmap_points: Arc<Vec<crate::map::heatmap::PointInstance>>,
     /// `(generation, bins, full range)`; rebuilt when photos change.
     pub timeline_cache: Option<crate::map::timeline::TimelineCache>,
-    /// Timeline handle being dragged (`true` = end handle).
-    pub timeline_handle: Option<bool>,
+    /// Active timeline drag (selection handle or axis pan).
+    pub timeline_drag: Option<crate::map::timeline::TimelineDrag>,
 }
 
 impl MapState {
@@ -109,6 +112,7 @@ impl MapState {
         Self {
             index: SpatialIndex::new(),
             time_range: (0, 0),
+            timeline_view: (0, 0),
             include_subfolders,
             hover: None,
             box_drag: None,
@@ -131,7 +135,7 @@ impl MapState {
             heatmap_key: None,
             heatmap_points: Arc::new(Vec::new()),
             timeline_cache: None,
-            timeline_handle: None,
+            timeline_drag: None,
         }
     }
 
@@ -204,13 +208,8 @@ impl MapState {
                 })
             })
             .unwrap_or((0, 0));
-        self.time_range = if self.time_range == (0, 0) || full == (0, 0) {
-            full
-        } else {
-            let start = self.time_range.0.clamp(full.0, full.1);
-            let end = self.time_range.1.clamp(full.0, full.1);
-            (start.min(end), start.max(end))
-        };
+        self.time_range = clamp_range_to_full(self.time_range, full);
+        self.timeline_view = clamp_range_to_full(self.timeline_view, full);
         self.status = MapStatus::Ready { geotagged, scanned };
         self.scan_completed = true;
         log::info!(
@@ -340,6 +339,17 @@ pub fn tiles_dir() -> Option<PathBuf> {
         .and_then(|path| path.parent().map(|parent| parent.join("tiles")))
 }
 
+/// Clamp a timeline range into a scan's full range. `(0, 0)` means
+/// unset and becomes `full`; a degenerate `full` wins outright.
+fn clamp_range_to_full(range: (i64, i64), full: (i64, i64)) -> (i64, i64) {
+    if range == (0, 0) || full == (0, 0) {
+        return full;
+    }
+    let start = range.0.clamp(full.0, full.1);
+    let end = range.1.clamp(full.0, full.1);
+    (start.min(end), start.max(end))
+}
+
 /// Intersect a filtered path set with the current folder listing, in
 /// listing order. Subfolder paths (recursive scans) are excluded: a scope
 /// only ever steps through the current folder (map root follows viewer).
@@ -418,6 +428,39 @@ mod tests {
         assert_eq!(state.time_range, (100, 300));
         assert!(state.scan_completed);
         assert!(!state.is_scanning());
+    }
+
+    #[test]
+    fn poll_scan_clamps_timeline_view_into_full_range() {
+        use crate::map::scanner::ScanMsg;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let mut state = MapState::new(false);
+        state.time_range = (0, 10_000);
+        state.timeline_view = (0, 10_000);
+        let (tx, rx) = mpsc::channel();
+        state.scan = Some(ScanHandle {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            generation: 1,
+            root: PathBuf::from("photos"),
+            started: std::time::Instant::now(),
+        });
+        tx.send(ScanMsg::Batch(vec![
+            photo("a.jpg", 100),
+            photo("b.jpg", 300),
+        ]))
+        .unwrap();
+        tx.send(ScanMsg::Done {
+            geotagged: 2,
+            scanned: 2,
+        })
+        .unwrap();
+
+        assert!(state.poll_scan());
+        assert_eq!(state.time_range, (100, 300));
+        assert_eq!(state.timeline_view, (100, 300));
     }
 
     #[test]
