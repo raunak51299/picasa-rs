@@ -52,7 +52,18 @@ impl App {
             }
             if !repeat {
                 match code {
-                    KeyCode::KeyM | KeyCode::Escape => self.view_mode = ViewMode::Photo,
+                    KeyCode::KeyM => self.view_mode = ViewMode::Photo,
+                    // Esc cancels an active box drag first; otherwise it
+                    // leaves Map mode like M.
+                    KeyCode::Escape => {
+                        if let Some(state) = &mut self.map_state
+                            && state.box_drag.is_some()
+                        {
+                            state.box_drag = None;
+                        } else {
+                            self.view_mode = ViewMode::Photo;
+                        }
+                    }
                     KeyCode::KeyQ => event_loop.exit(),
                     KeyCode::F5 => self.restart_map_scan(),
                     _ => {}
@@ -452,6 +463,21 @@ impl App {
         });
     }
 
+    /// Copy all box-selection paths (tree-wide, newline-joined).
+    pub(crate) fn copy_map_selection(&mut self, paths: Vec<PathBuf>) {
+        let count = paths.len();
+        let text = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: format!("Copied {count} paths"),
+            err_text: "Could not copy paths".to_string(),
+            result: share::copy_text(&text),
+        });
+    }
+
     fn print_current(&mut self) {
         let Some(path) = self.nav.current_path().map(Path::to_path_buf) else {
             return;
@@ -557,6 +583,10 @@ impl App {
             UiAction::SlideshowSlower => self.adjust_slideshow(-2),
             UiAction::SlideshowFaster => self.adjust_slideshow(2),
             UiAction::ToggleMap => self.toggle_map(),
+            UiAction::ClearMapFilter => {
+                self.map_scope = None;
+                self.show_toast("Map filter cleared");
+            }
             UiAction::Close => self.quit_requested = true,
         }
 

@@ -213,6 +213,20 @@ impl App {
                                 {
                                     actions.push(UiAction::RotateView(true));
                                 }
+                                if let Some(scope) = &self.map_scope {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Map filter: {} photos",
+                                            scope.len()
+                                        ))
+                                        .size(12.0)
+                                        .color(egui::Color32::from_rgb(88, 166, 255)),
+                                    );
+                                    if small_button(ui, "Clear").clicked() {
+                                        actions.push(UiAction::ClearMapFilter);
+                                    }
+                                    ui.separator();
+                                }
                                 if small_button(ui, "Map").clicked() {
                                     actions.push(UiAction::ToggleMap);
                                 }

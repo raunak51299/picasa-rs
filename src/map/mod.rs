@@ -557,5 +557,8 @@ mod tests {
         assert_eq!(scope_step(&scope, &PathBuf::from("b.jpg"), 1), Some(0));
         assert_eq!(scope_step(&scope, &PathBuf::from("b.jpg"), -1), Some(0));
         assert_eq!(scope_step(&scope, &PathBuf::from("gone.jpg"), 1), None);
+        let single = vec![PathBuf::from("only.jpg")];
+        assert_eq!(scope_step(&single, &PathBuf::from("only.jpg"), 1), Some(0));
+        assert_eq!(scope_step(&single, &PathBuf::from("only.jpg"), -1), Some(0));
     }
 }

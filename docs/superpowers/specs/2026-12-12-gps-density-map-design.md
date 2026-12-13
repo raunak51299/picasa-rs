@@ -459,7 +459,8 @@ Rendered instead of the photo HUD/filmstrip when `view_mode == Map`
   `Projector` and stored as mercator; release point likewise), so the
   result stays geographically correct even if walkers also pans during the
   drag — the spike should try to suppress that pan, but correctness must
-  not depend on it. Release → `query_box` → action bar above the timeline
+  not depend on it. Release → `query_box` → action bar (top-center of the
+  map; the timeline panel floats top-left since the Task 11 revision)
   showing the total found, with: **View selection (M)** where M is the
   in-current-folder count that would actually become the scope (disabled
   when M = 0; scope follows the viewer folder, deviation 6), **Copy paths**
@@ -778,3 +779,11 @@ bincode 2.0.1, wgpu 30.0.1) plus a throwaway compile+run spike:
   egui renders on-demand, so idle parked time (no frames) must not
   expire the hover — a wall-time version failed exactly that way in
   the Task 12 smoke.
+- **Task 13 decisions (2026-12-13):** walkers' drag-pan is suppressed
+  while Shift is held or a box drag is active
+  (`drag_pan_buttons(egui::DragPanButtons::empty())` per frame; the
+  Map widget is rebuilt every frame so this is cheap) — without it the
+  map pans along with the drag and the mercator box collapses to zero
+  photos. Box drags start only on the primary-press edge, so Esc
+  cancelling a drag cannot restart it from the still-held button.
+  The action bar sits top-center (see §4.6 amendment).

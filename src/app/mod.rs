@@ -147,8 +147,9 @@ pub(crate) enum UiAction {
     ToggleSlideshow,
     SlideshowSlower,
     SlideshowFaster,
-    #[allow(dead_code)] // constructed by the HUD map button (Task 14)
     ToggleMap,
+    /// Clear the map-filter navigation scope (HUD badge).
+    ClearMapFilter,
     Close,
 }
 
@@ -871,7 +872,6 @@ impl App {
 
     /// Set the navigation scope from a map-filtered set (timeline/box).
     /// Returns the scope size (intersection with the current listing).
-    #[allow(dead_code)] // wired into timeline/box UI in Tasks 11/13
     pub(crate) fn apply_map_filter_scope(&mut self, filtered: &[PathBuf]) -> usize {
         let nav = self.nav_path_list();
         let scope = crate::map::scope_intersection(filtered, &nav);

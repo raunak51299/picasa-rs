@@ -402,15 +402,27 @@ impl App {
             GoogleMaps,
             CopyCoords,
         }
+        enum BoxBarAction {
+            View,
+            Copy,
+            Clear,
+        }
+        let mut box_action: Option<BoxBarAction> = None;
         let mut menu_action: Option<(MenuAction, PathBuf)> = None;
         let mut clicked: Option<PathBuf> = None;
-        Map::new(
+        let suppress_pan = state.box_drag.is_some() || ui.input(|input| input.modifiers.shift);
+        let map_widget = Map::new(
             Some(tiles as &mut dyn walkers::Tiles),
             &mut state.memory,
             my_position,
         )
-        .zoom_with_ctrl(false)
-        .show(ui, |ui, response, projector, _memory| {
+        .zoom_with_ctrl(false);
+        let map_widget = if suppress_pan {
+            map_widget.drag_pan_buttons(egui::DragPanButtons::empty())
+        } else {
+            map_widget
+        };
+        map_widget.show(ui, |ui, response, projector, _memory| {
             let rect = projector.map_rect();
             let nw = projector.unproject(rect.left_top().to_vec2());
             let se = projector.unproject(rect.right_bottom().to_vec2());
@@ -467,7 +479,9 @@ impl App {
                     .hover_card_rect
                     .is_some_and(|card_rect| card_rect.contains(pos))
             });
-            if !over_card && let Some(pos) = response.hover_pos().filter(|pos| rect.contains(*pos))
+            if state.box_drag.is_none()
+                && !over_card
+                && let Some(pos) = response.hover_pos().filter(|pos| rect.contains(*pos))
             {
                 let geo = projector.unproject(pos.to_vec2());
                 let point = latlon_to_mercator(geo.y(), geo.x());
@@ -504,19 +518,73 @@ impl App {
                 }
             }
 
-            // Click = press/release within 5 px (a pan drag must not open).
-            let (down, press_origin, interact_pos) = ui.input(|input| {
+            // Shift-drag box selection. Endpoints are unprojected at
+            // their own moments (press stored as mercator, release
+            // unprojected on release), so the query result stays
+            // correct even if walkers also pans during the drag.
+            let (down, pressed, press_origin, interact_pos, shift) = ui.input(|input| {
                 (
                     input.pointer.primary_down(),
+                    input.pointer.primary_pressed(),
                     input.pointer.press_origin(),
                     input.pointer.interact_pos(),
+                    input.modifiers.shift,
                 )
             });
+            let mut boxed = false;
+            // Start only on the press edge: after Esc cancels a drag,
+            // the still-held button must not restart it from the old
+            // press origin.
+            if state.box_drag.is_none()
+                && shift
+                && pressed
+                && let Some(origin) = press_origin
+                && rect.contains(origin)
+            {
+                let geo = projector.unproject(origin.to_vec2());
+                state.box_drag = Some(crate::map::BoxDrag {
+                    start_px: origin,
+                    start_mercator: latlon_to_mercator(geo.y(), geo.x()),
+                    current_px: origin,
+                });
+                state.box_paths = None;
+                state.hover = None;
+            }
+            let mut finalize: Option<([f64; 2], [f64; 2])> = None;
+            if let Some(drag) = &mut state.box_drag {
+                if let Some(pos) = interact_pos {
+                    drag.current_px = pos;
+                }
+                if !down {
+                    let end_pos = interact_pos.unwrap_or(drag.current_px);
+                    let geo = projector.unproject(end_pos.to_vec2());
+                    let end_mercator = latlon_to_mercator(geo.y(), geo.x());
+                    finalize = Some((
+                        [
+                            drag.start_mercator[0].min(end_mercator[0]),
+                            drag.start_mercator[1].min(end_mercator[1]),
+                        ],
+                        [
+                            drag.start_mercator[0].max(end_mercator[0]),
+                            drag.start_mercator[1].max(end_mercator[1]),
+                        ],
+                    ));
+                }
+            }
+            if let Some((bmin, bmax)) = finalize {
+                state.box_paths = Some(state.index.query_box(bmin, bmax, state.time_range));
+                state.box_drag = None;
+                state.click_press = None;
+                boxed = true;
+            }
+
+            // Click = press/release within 5 px (a pan drag must not open).
             if down {
                 if state.click_press.is_none() {
                     state.click_press = press_origin;
                 }
-            } else if let Some(origin) = state.click_press.take()
+            } else if !boxed
+                && let Some(origin) = state.click_press.take()
                 && let (Some(release), Some(hover)) = (interact_pos, &state.hover)
                 && origin.distance(release) < 5.0
                 && rect.contains(release)
@@ -563,6 +631,22 @@ impl App {
                         egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 214, 64)),
                     );
                 }
+            }
+
+            // Live box-selection rect.
+            if let Some(drag) = &state.box_drag {
+                let box_rect = egui::Rect::from_two_pos(drag.start_px, drag.current_px);
+                painter.rect_filled(
+                    box_rect.intersect(rect),
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(88, 166, 255, 40),
+                );
+                painter.rect_stroke(
+                    box_rect.intersect(rect),
+                    0.0,
+                    egui::Stroke::new(1.5, egui::Color32::from_rgb(88, 166, 255)),
+                    egui::StrokeKind::Inside,
+                );
             }
 
             // Right-click menu on the displayed photo (egui owns popup
@@ -648,6 +732,7 @@ impl App {
                 index: hover.index,
             })
         });
+        let box_snapshot = state.box_paths.clone();
         let mut card_clicked: Option<PathBuf> = None;
         let wants_thumb = match &hover_snapshot {
             Some(snap)
@@ -797,6 +882,81 @@ impl App {
             {
                 mstate.hover_card_rect = Some(rect);
             }
+        }
+
+        // Box-selection action bar (top-center): total found, view the
+        // in-folder subset as the navigation scope, copy all paths
+        // (tree-wide), or clear the selection.
+        if let Some(paths) = &box_snapshot {
+            let nav_paths = self.nav_path_list();
+            let scope_count = crate::map::scope_intersection(paths, &nav_paths).len();
+            let total = paths.len();
+            egui::Area::new(egui::Id::unique("map-box-bar"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 38.0))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(24, 24, 30, 215))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{total} photos in selection"))
+                                        .size(12.0)
+                                        .color(egui::Color32::WHITE),
+                                );
+                                let view_button = ui.add_enabled(
+                                    scope_count > 0,
+                                    egui::Button::new(
+                                        egui::RichText::new(format!(
+                                            "View selection ({scope_count})"
+                                        ))
+                                        .size(12.0),
+                                    )
+                                    .fill(egui::Color32::from_white_alpha(14))
+                                    .corner_radius(egui::CornerRadius::same(9))
+                                    .min_size(egui::vec2(0.0, 24.0)),
+                                );
+                                if view_button.clicked() {
+                                    box_action = Some(BoxBarAction::View);
+                                }
+                                let copy_button = ui.add_enabled(
+                                    total > 0,
+                                    egui::Button::new(egui::RichText::new("Copy paths").size(12.0))
+                                        .fill(egui::Color32::from_white_alpha(14))
+                                        .corner_radius(egui::CornerRadius::same(9))
+                                        .min_size(egui::vec2(0.0, 24.0)),
+                                );
+                                if copy_button.clicked() {
+                                    box_action = Some(BoxBarAction::Copy);
+                                }
+                                if timeline_button(ui, "Clear").clicked() {
+                                    box_action = Some(BoxBarAction::Clear);
+                                }
+                            });
+                        });
+                });
+        }
+
+        match box_action {
+            Some(BoxBarAction::View) => {
+                if let Some(paths) = &box_snapshot {
+                    self.apply_map_filter_scope(paths);
+                }
+            }
+            Some(BoxBarAction::Copy) => {
+                if let Some(paths) = &box_snapshot {
+                    self.copy_map_selection(paths.clone());
+                }
+            }
+            Some(BoxBarAction::Clear) => {
+                if let Some(mstate) = &mut self.map_state {
+                    mstate.box_paths = None;
+                }
+            }
+            None => {}
         }
 
         if let Some((kind, lat, lon)) = menu_photo {
