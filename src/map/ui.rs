@@ -10,6 +10,20 @@ use crate::app::{App, UiAction};
 use crate::map::spatial::{latlon_to_mercator, mercator_to_latlon};
 use crate::map::{MapLayerMode, MapStatus};
 
+/// Fixed hover-preview card size (logical px): the panel never
+/// resizes with the hovered thumbnail's aspect ratio — images are
+/// letterboxed (centered, never upscaled) inside the fixed image
+/// area, and the hint row is reserved even for single-photo hovers
+/// so the height doesn't jump either.
+const HOVER_CARD_W: f32 = 280.0;
+const HOVER_CARD_IMG_H: f32 = 200.0;
+
+/// Hover-card width for a viewport: fixed `HOVER_CARD_W`, clamped
+/// only so a tiny window can't push the card off-screen.
+fn hover_card_width(viewport_w: f32) -> f32 {
+    HOVER_CARD_W.clamp(160.0, (viewport_w - 20.0).max(160.0))
+}
+
 fn timeline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(egui::RichText::new(label).size(12.0))
@@ -1515,19 +1529,12 @@ impl App {
         if let Some(snap) = &hover_snapshot
             && pinned_snapshot.is_none()
         {
-            // Card width follows the thumbnail aspect at a fixed image
-            // height, so portrait photos don't sit narrow inside a wide
-            // empty box (and landscape ones fill the card).
-            let img_h = 200.0;
-            let img_w = match &snap.texture {
-                Some(texture) => {
-                    let size = texture.size_vec2();
-                    (img_h * (size.x.max(1.0) / size.y.max(1.0))).clamp(150.0, 300.0)
-                }
-                None => 264.0,
-            };
+            // Fixed-size card (see `hover_card_width`): thumbnails are
+            // letterboxed into the fixed image area below instead of
+            // sizing the card to their aspect ratio.
+            let img_h = HOVER_CARD_IMG_H;
             let viewport_w = ui.ctx().viewport_rect().width();
-            let card_w = (img_w + 16.0).clamp(160.0, (viewport_w - 20.0).max(160.0));
+            let card_w = hover_card_width(viewport_w);
             egui::Area::new(egui::Id::unique("map-hover-card"))
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
                 .order(egui::Order::Foreground)
@@ -1610,12 +1617,16 @@ impl App {
                                     .size(11.0)
                                     .color(egui::Color32::from_gray(170)),
                             );
+                            // Reserve the hint row even for single-photo
+                            // hovers so the card height never jumps.
                             if snap.stack_len > 1 {
                                 ui.label(
                                     egui::RichText::new("← → cycle · click to expand")
                                         .size(10.0)
                                         .color(egui::Color32::from_gray(185)),
                                 );
+                            } else {
+                                ui.label(egui::RichText::new("").size(10.0));
                             }
                         });
                     card_rect = Some(frame_response.response.rect);
@@ -1759,5 +1770,21 @@ impl App {
             let first = first.clone();
             self.open_map_photo(first);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hover_card_width;
+
+    #[test]
+    fn hover_card_width_is_fixed_at_any_normal_viewport() {
+        // The card must not resize with the hovered thumbnail's aspect
+        // ratio; the only adjustment is the tiny-window safety clamp.
+        assert_eq!(hover_card_width(1920.0), 280.0);
+        assert_eq!(hover_card_width(1280.0), 280.0);
+        assert_eq!(hover_card_width(800.0), 280.0);
+        assert_eq!(hover_card_width(260.0), 240.0);
+        assert_eq!(hover_card_width(100.0), 160.0);
     }
 }
