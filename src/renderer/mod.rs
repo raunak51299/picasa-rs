@@ -142,6 +142,12 @@ impl Renderer {
             ..Default::default()
         }))
         .context("could not create a wgpu device")?;
+        // Surface validation errors as logs instead of wgpu's default
+        // debug panic / release silence, so a driver quirk degrades the
+        // affected draw rather than taking the viewer down with it.
+        device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
+            log::error!("wgpu validation error: {error}");
+        }));
         log::info!("startup[{:.1}ms]: device created", crate::startup_ms());
 
         let capabilities = surface.get_capabilities(&adapter);
@@ -291,7 +297,16 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
-    pub fn create_photo(&self, full: &FullImage) -> GpuPhoto {
+    pub fn create_photo(&self, full: &FullImage) -> Result<GpuPhoto> {
+        if let Some(problem) = texture_buffer_problem(
+            full.width,
+            full.height,
+            full.width,
+            full.height,
+            full.rgba.len(),
+        ) {
+            anyhow::bail!("photo {}x{} rejected: {problem}", full.width, full.height);
+        }
         let t0 = std::time::Instant::now();
         let mip_level_count = full.width.max(full.height).max(1).ilog2() + 1;
         let size = wgpu::Extent3d {
@@ -361,7 +376,7 @@ impl Renderer {
             t0.elapsed()
         );
 
-        GpuPhoto {
+        Ok(GpuPhoto {
             display_width,
             display_height,
             texture_width: full.width,
@@ -371,16 +386,23 @@ impl Renderer {
             uv_offset,
             _texture: texture,
             bind_group,
-        }
+        })
     }
 
     /// Replace the pixels of an existing photo texture, keeping its bind group
     /// and dimensions. Used for animation frames; the caller must pass the
     /// texture's exact dimensions.
     pub fn update_photo(&self, photo: &GpuPhoto, rgba: &[u8], width: u32, height: u32) {
-        debug_assert_eq!(photo.texture_width, width);
-        debug_assert_eq!(photo.texture_height, height);
-        debug_assert_eq!(rgba.len(), (width as usize) * (height as usize) * 4);
+        if let Some(problem) = texture_buffer_problem(
+            photo.texture_width,
+            photo.texture_height,
+            width,
+            height,
+            rgba.len(),
+        ) {
+            log::error!("skipping frame upload: {problem}");
+            return;
+        }
 
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
@@ -594,6 +616,37 @@ impl Renderer {
     }
 }
 
+/// Validate that `rgba_len` bytes exactly back a `width`x`height` RGBA
+/// texture of `texture_width`x`texture_height`. Runtime-checked (not
+/// `debug_assert`): a mismatched upload is a wgpu validation error —
+/// panic in debug builds, silent corruption risk in release — whereas
+/// callers here can degrade (skip the frame / fail the photo) instead.
+/// `None` means the buffer is exact.
+fn texture_buffer_problem(
+    texture_width: u32,
+    texture_height: u32,
+    width: u32,
+    height: u32,
+    rgba_len: usize,
+) -> Option<&'static str> {
+    if texture_width == 0 || texture_height == 0 || width == 0 || height == 0 {
+        return Some("zero-sized texture");
+    }
+    if width != texture_width || height != texture_height {
+        return Some("frame dimensions do not match the texture");
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    match expected {
+        None => Some("texture dimensions overflow"),
+        Some(expected) if rgba_len != expected => {
+            Some("pixel buffer length does not match texture dimensions")
+        }
+        Some(_) => None,
+    }
+}
+
 /// True when a client area is large enough to hold a frame. A minimized
 /// window reports zero (or, through the 1x1 clamp, one) pixels per side.
 fn has_drawable_area(size: PhysicalSize<u32>) -> bool {
@@ -602,7 +655,7 @@ fn has_drawable_area(size: PhysicalSize<u32>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::has_drawable_area;
+    use super::{has_drawable_area, texture_buffer_problem};
     use winit::dpi::PhysicalSize;
 
     #[test]
@@ -611,6 +664,21 @@ mod tests {
         assert!(!has_drawable_area(PhysicalSize::new(0, 1080)));
         assert!(!has_drawable_area(PhysicalSize::new(1920, 0)));
         assert!(!has_drawable_area(PhysicalSize::new(1, 1)));
+    }
+
+    #[test]
+    fn texture_buffer_problem_catches_mismatches() {
+        // Exact fit is fine.
+        assert_eq!(texture_buffer_problem(4, 2, 4, 2, 32), None);
+        // Buffer length mismatch.
+        assert!(texture_buffer_problem(4, 2, 4, 2, 31).is_some());
+        assert!(texture_buffer_problem(4, 2, 4, 2, 33).is_some());
+        // Frame dimensions differ from the texture (the animation path).
+        assert!(texture_buffer_problem(4, 2, 2, 2, 16).is_some());
+        assert!(texture_buffer_problem(4, 2, 4, 3, 48).is_some());
+        // Zero-sized anything.
+        assert!(texture_buffer_problem(0, 2, 0, 2, 0).is_some());
+        assert!(texture_buffer_problem(4, 2, 4, 0, 0).is_some());
     }
 
     #[test]

@@ -152,9 +152,36 @@ impl App {
                 } else {
                     full
                 };
-                let gpu = renderer.create_photo(&full);
-
                 let is_current = index == self.nav.current();
+                let gpu = match renderer.create_photo(&full) {
+                    Ok(gpu) => gpu,
+                    Err(error) => {
+                        log::error!("could not upload {}: {error:#}", full.path.display());
+                        let message = format!("{error:#}");
+                        if is_current {
+                            let name = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            self.toast = Some(Toast {
+                                text: truncate(&format!("Could not open {name}: {message}"), 150),
+                                until: Instant::now() + TOAST_DURATION,
+                            });
+                            self.camera.clear_image();
+                            if ends_startup_on_error(
+                                crate::loader::JobKind::Full,
+                                is_current,
+                                self.startup_photo_presented,
+                            ) {
+                                self.flush_deferred_loader_events();
+                            }
+                        }
+                        self.failed_full.insert(path, message);
+                        self.request_window();
+                        return;
+                    }
+                };
                 let display_width = gpu.display_width as f32;
                 let display_height = gpu.display_height as f32;
 
