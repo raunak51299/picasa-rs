@@ -103,7 +103,10 @@ returns to the photo):
 - Drag pans, mouse wheel zooms the map.
 - Hover a dot for a preview card (top-right); `Left`/`Right` cycle a
   co-located stack; clicking a dot (or the card) opens that photo in the
-  viewer. Hovering alone never changes the current photo.
+  viewer. Hovering alone never changes the current photo. Co-located
+  photos collapse into counted badges on the map — clicking a badge pins
+  a scrollable thumbnail grid (top-right) for the stack; clicking a tile
+  opens that exact photo and scopes navigation to the stack.
 - Right-click a dot: open its location in Google Maps, or copy its coordinates.
 - Timeline panel (top-left): mouse wheel zooms the time axis around the
   cursor, drag the green handles to filter by date, drag the histogram to

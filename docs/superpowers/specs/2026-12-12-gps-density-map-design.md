@@ -800,3 +800,16 @@ bincode 2.0.1, wgpu 30.0.1) plus a throwaway compile+run spike:
   `© OpenStreetMap contributors` and links to the OSM copyright page;
   tile cache cleanup (384 MiB cap, oldest-first, background thread on
   lazy map init only).
+- **Marker bucketing + pinned stack pass (2026-12-13):** screen-space
+  greedy bucketing (`map/markers.rs`, 12px centroid merge,
+  (timestamp, path) order, cached behind the heatmap's quantized key
+  plus current photo) replaces per-photo dots; singles keep dots,
+  stacks draw counted badges (`99+` at ≥100). Hover/click/right-click
+  all hit-test the rendered buckets. Clicking a stacked badge pins a
+  virtualized 3-column thumbnail drawer (top-right, opaque, wheel-isolated,
+  visible-rows-only thumb requests + 1 lookahead row against the 64-entry
+  LRU); single click opens the photo; empty-map click dismisses the pin.
+  Esc priority is box-cancel → menu-close (suppressed) → pin-dismiss →
+  exit. Pinned indices trim against the timeline filter per frame;
+  tile click sets the map scope when it holds ≥2 in-folder photos;
+  Open stack / context View stack share `open_pinned_stack`.

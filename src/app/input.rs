@@ -53,15 +53,39 @@ impl App {
             if !repeat {
                 match code {
                     KeyCode::KeyM => self.view_mode = ViewMode::Photo,
-                    // Esc cancels an active box drag first; otherwise it
-                    // leaves Map mode like M.
+                    // Esc priority: box drag → context menu → pinned
+                    // stack → exit Map mode.
                     KeyCode::Escape => {
-                        if let Some(state) = &mut self.map_state
-                            && state.box_drag.is_some()
-                        {
-                            state.box_drag = None;
-                        } else {
-                            self.view_mode = ViewMode::Photo;
+                        let action = match &self.map_state {
+                            Some(state) => crate::map::map_esc_action(
+                                state.box_drag.is_some(),
+                                state.context_menu_open,
+                                state.pinned_stack.is_some(),
+                            ),
+                            None => crate::map::MapEscAction::ExitToPhoto,
+                        };
+                        match action {
+                            crate::map::MapEscAction::CancelBoxDrag => {
+                                if let Some(state) = &mut self.map_state {
+                                    state.box_drag = None;
+                                }
+                            }
+                            crate::map::MapEscAction::CloseContextMenu => {
+                                if let Some(state) = &mut self.map_state {
+                                    state.context_menu_open = false;
+                                    state.context_menu_suppressed = true;
+                                    state.context_menu_target = None;
+                                }
+                            }
+                            crate::map::MapEscAction::DismissPinnedStack => {
+                                if let Some(state) = &mut self.map_state {
+                                    state.pinned_stack = None;
+                                    state.pinned_drawer_rect = None;
+                                }
+                            }
+                            crate::map::MapEscAction::ExitToPhoto => {
+                                self.view_mode = ViewMode::Photo;
+                            }
                         }
                     }
                     KeyCode::KeyQ => event_loop.exit(),

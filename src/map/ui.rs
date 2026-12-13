@@ -8,7 +8,7 @@ use walkers::{Map, Tiles as _, lon_lat};
 
 use crate::app::{App, UiAction};
 use crate::map::MapStatus;
-use crate::map::spatial::{hover_radius_mercator, latlon_to_mercator, mercator_to_latlon};
+use crate::map::spatial::{latlon_to_mercator, mercator_to_latlon};
 
 fn timeline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
@@ -70,6 +70,9 @@ impl App {
     /// handles on the axis select the date range, dragging the
     /// histogram background pans the axis window.
     fn render_timeline_panel(&mut self, ctx: &egui::Context) {
+        if let Some(state) = &mut self.map_state {
+            state.timeline_panel_rect = None;
+        }
         let nav_paths = self.nav_path_list();
         let mut view_filtered: Option<Vec<PathBuf>> = None;
         egui::Area::new(egui::Id::unique("map-timeline"))
@@ -357,6 +360,7 @@ impl App {
                             }
                         });
                     });
+                state.timeline_panel_rect = Some(ui.min_rect());
                 // Wheel over the whole panel zooms the axis (consumed
                 // here, before the map widget renders and sees it).
                 if ui.rect_contains_pointer(ui.min_rect()) {
@@ -462,10 +466,290 @@ impl App {
         }
 
         let current_path = self.nav_current_path();
+        let nav_paths = self.nav_path_list();
+
+        // Pinned-stack drawer snapshot, rendered BEFORE the map widget
+        // below so wheel-over-drawer is consumed here and never zooms
+        // the underlying map. Replaces the hover card slot while open.
+        struct PinnedSnapshot {
+            entries: Vec<(PathBuf, i64)>,
+            textures: Vec<Option<egui::TextureHandle>>,
+            photo_indices: Vec<u32>,
+            reset_scroll: bool,
+        }
+        let pinned_snapshot = self.map_state.as_ref().and_then(|state| {
+            let pinned = state.pinned_stack.as_ref()?;
+            let entries: Vec<(PathBuf, i64)> = pinned
+                .photo_indices
+                .iter()
+                .filter_map(|&i| {
+                    state
+                        .index
+                        .photos()
+                        .get(i as usize)
+                        .map(|photo| (photo.path.clone(), photo.timestamp))
+                })
+                .collect();
+            if entries.is_empty() {
+                return None;
+            }
+            let textures = entries
+                .iter()
+                .map(|(path, _)| state.map_thumbs.get(path).cloned())
+                .collect();
+            Some(PinnedSnapshot {
+                entries,
+                textures,
+                photo_indices: pinned.photo_indices.clone(),
+                reset_scroll: pinned.reset_scroll,
+            })
+        });
+        enum DrawerAction {
+            Close,
+            OpenStack,
+        }
+        let mut drawer_action: Option<DrawerAction> = None;
+        let mut drawer_tile_clicked: Option<PathBuf> = None;
+        let mut drawer_thumb_requests: Vec<PathBuf> = Vec::new();
+        let mut drawer_rect: Option<egui::Rect> = None;
+        if let Some(snap) = &pinned_snapshot {
+            let viewport = ui.ctx().viewport_rect();
+            let drawer_w = 320.0f32.clamp(200.0, (viewport.width() - 20.0).max(200.0));
+            let max_h = (viewport.height() * 0.65).min(460.0);
+            let paths: Vec<PathBuf> = snap.entries.iter().map(|entry| entry.0.clone()).collect();
+            let scope_paths = crate::map::scope_intersection(&paths, &nav_paths);
+            let m_count = scope_paths.len();
+            let first_ts = snap.entries.iter().map(|entry| entry.1).min().unwrap_or(0);
+            let last_ts = snap.entries.iter().map(|entry| entry.1).max().unwrap_or(0);
+            let first_date = crate::info::format_unix_date(first_ts);
+            let last_date = crate::info::format_unix_date(last_ts);
+            let span_text = if first_date == last_date {
+                first_date
+            } else {
+                format!("{first_date} – {last_date}")
+            };
+            egui::Area::new(egui::Id::unique("map-pinned-drawer"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(drawer_w);
+                    let frame_response = egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(24, 24, 30, 242))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(drawer_w - 20.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} photos",
+                                            snap.entries.len()
+                                        ))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(span_text)
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(185)),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if timeline_button(ui, "×").clicked() {
+                                            drawer_action = Some(DrawerAction::Close);
+                                        }
+                                        let open_resp = ui.add_enabled(
+                                            m_count > 0,
+                                            egui::Button::new(
+                                                egui::RichText::new(format!(
+                                                    "Open stack ({m_count})"
+                                                ))
+                                                .size(12.0),
+                                            )
+                                            .fill(egui::Color32::from_white_alpha(14))
+                                            .corner_radius(egui::CornerRadius::same(9))
+                                            .min_size(egui::vec2(0.0, 24.0)),
+                                        );
+                                        if m_count == 0 {
+                                            open_resp.clone().on_hover_text(
+                                                "None of these photos are in the current folder",
+                                            );
+                                        }
+                                        if open_resp.clicked() {
+                                            drawer_action = Some(DrawerAction::OpenStack);
+                                        }
+                                    },
+                                );
+                            });
+                            let num_rows = snap.entries.len().div_ceil(3);
+                            let salt = if snap.reset_scroll {
+                                "map_pinned_stack_reset"
+                            } else {
+                                "map_pinned_stack"
+                            };
+                            egui::ScrollArea::vertical()
+                                .id_salt(salt)
+                                .max_height((max_h - 64.0).max(120.0))
+                                .show_rows(ui, 92.0, num_rows, |ui, row_range| {
+                                    // Only visible rows (+1 lookahead row)
+                                    // request thumbnails — never the whole stack.
+                                    let req_start = row_range.start * 3;
+                                    let req_end = ((row_range.end + 1) * 3).min(snap.entries.len());
+                                    for idx in req_start..req_end {
+                                        if snap.textures[idx].is_none() {
+                                            drawer_thumb_requests.push(snap.entries[idx].0.clone());
+                                        }
+                                    }
+                                    for row in row_range {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            for col in 0..3 {
+                                                let idx = row * 3 + col;
+                                                if idx >= snap.entries.len() {
+                                                    break;
+                                                }
+                                                let (path, ts) = &snap.entries[idx];
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    egui::vec2(92.0, 92.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let painter = ui.painter();
+                                                painter.rect_filled(
+                                                    rect,
+                                                    6.0,
+                                                    egui::Color32::from_rgb(30, 30, 36),
+                                                );
+                                                if let Some(texture) = &snap.textures[idx] {
+                                                    let texture_size = texture.size_vec2();
+                                                    let scale = ((rect.width() - 8.0)
+                                                        / texture_size.x.max(1.0))
+                                                    .min(
+                                                        (rect.height() - 8.0)
+                                                            / texture_size.y.max(1.0),
+                                                    )
+                                                    .min(1.0);
+                                                    let draw_rect = egui::Rect::from_center_size(
+                                                        rect.center(),
+                                                        texture_size * scale,
+                                                    );
+                                                    painter.image(
+                                                        texture.id(),
+                                                        draw_rect,
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(0.0, 0.0),
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                }
+                                                if resp.hovered() {
+                                                    painter.rect_stroke(
+                                                        rect,
+                                                        6.0,
+                                                        egui::Stroke::new(
+                                                            2.0,
+                                                            egui::Color32::from_rgb(88, 166, 255),
+                                                        ),
+                                                        egui::StrokeKind::Inside,
+                                                    );
+                                                }
+                                                if resp.clicked() {
+                                                    drawer_tile_clicked = Some(path.clone());
+                                                }
+                                                let file_name = path
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                                    .to_string();
+                                                resp.on_hover_text(format!(
+                                                    "{file_name}\n{}",
+                                                    format_unix_datetime(*ts)
+                                                ));
+                                            }
+                                        });
+                                    }
+                                });
+                        });
+                    drawer_rect = Some(frame_response.response.rect);
+                    // Consume leftover wheel delta so the map widget
+                    // (rendered later) never zooms from drawer scrolls.
+                    if ui.rect_contains_pointer(ui.min_rect()) {
+                        let _ =
+                            ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
+                    }
+                });
+            let mut to_request: Vec<PathBuf> = Vec::new();
+            if let Some(mstate) = &mut self.map_state {
+                mstate.pinned_drawer_rect = drawer_rect;
+                if snap.reset_scroll
+                    && let Some(pinned) = &mut mstate.pinned_stack
+                {
+                    pinned.reset_scroll = false;
+                }
+                for path in drawer_thumb_requests {
+                    if !mstate.map_thumbs.contains_key(&path)
+                        && mstate.thumb_wanted.insert(path.clone())
+                    {
+                        to_request.push(path);
+                    }
+                }
+            }
+            if let Some(loader) = &self.loader {
+                for path in to_request {
+                    loader.request_map_thumb(&path, 2);
+                }
+            }
+        } else if let Some(mstate) = &mut self.map_state {
+            mstate.pinned_drawer_rect = None;
+        }
+        match drawer_action {
+            Some(DrawerAction::Close) => {
+                if let Some(mstate) = &mut self.map_state {
+                    mstate.pinned_stack = None;
+                    mstate.pinned_drawer_rect = None;
+                }
+            }
+            Some(DrawerAction::OpenStack) => {
+                if let Some(snap) = &pinned_snapshot {
+                    self.open_pinned_stack(&snap.photo_indices);
+                }
+            }
+            None => {}
+        }
+        if let Some(path) = drawer_tile_clicked
+            && let Some(snap) = &pinned_snapshot
+        {
+            let paths: Vec<PathBuf> = snap.entries.iter().map(|entry| entry.0.clone()).collect();
+            let scope = crate::map::scope_intersection(&paths, &nav_paths);
+            if scope.len() >= 2 && scope.contains(&path) {
+                self.apply_map_filter_scope(&paths);
+            }
+            self.open_map_photo(path);
+        }
+
         let target_format = self.renderer.as_ref().map(|r| r.surface_format());
         let Some(state) = &mut self.map_state else {
             return;
         };
+        // Keep the pinned stack in sync with the timeline filter:
+        // trim indices outside the active range, dismiss when empty.
+        if state.time_range != (0, 0)
+            && let Some(pinned) = &mut state.pinned_stack
+        {
+            crate::map::markers::retain_in_range(
+                &mut pinned.photo_indices,
+                state.index.photos(),
+                state.time_range,
+            );
+            if pinned.photo_indices.is_empty() {
+                state.pinned_stack = None;
+            }
+        }
         let Some(tiles) = state.tiles.as_mut() else {
             ui.label("Map tiles unavailable");
             return;
@@ -477,6 +761,7 @@ impl App {
         enum MenuAction {
             GoogleMaps,
             CopyCoords,
+            ViewStack,
         }
         enum BoxBarAction {
             View,
@@ -484,7 +769,7 @@ impl App {
             Clear,
         }
         let mut box_action: Option<BoxBarAction> = None;
-        let mut menu_action: Option<(MenuAction, PathBuf)> = None;
+        let mut menu_action: Option<(MenuAction, crate::map::markers::MarkerBucket)> = None;
         let mut clicked: Option<PathBuf> = None;
         let suppress_pan = state.box_drag.is_some() || ui.input(|input| input.modifiers.shift);
         let map_widget = Map::new(
@@ -514,6 +799,59 @@ impl App {
             let min = [nw_m[0].min(se_m[0]), nw_m[1].min(se_m[1])];
             let max = [nw_m[0].max(se_m[0]), nw_m[1].max(se_m[1])];
             let visible = state.index.query_viewport(min, max, state.time_range);
+
+            // Screen-space marker buckets (cached behind the quantized
+            // viewport key; anchors re-projected fresh each frame).
+            let screen_positions: Vec<egui::Pos2> = visible
+                .iter()
+                .map(|&idx| {
+                    let photo = &state.index.photos()[idx as usize];
+                    projector.project(lon_lat(photo.lon, photo.lat)).to_pos2()
+                })
+                .collect();
+            let buckets = crate::map::markers::buckets_for_viewport(
+                &state.index,
+                min,
+                max,
+                state.time_range,
+                state.photos_generation,
+                current_path.as_deref(),
+                &screen_positions,
+                &mut state.marker_cache,
+            );
+            let bucket_screen: Vec<egui::Pos2> = buckets
+                .iter()
+                .map(|bucket| {
+                    let (lat, lon) = mercator_to_latlon(bucket.anchor_mercator);
+                    projector.project(lon_lat(lon, lat)).to_pos2()
+                })
+                .collect();
+            let hit_bucket = |pos: egui::Pos2| -> Option<usize> {
+                buckets
+                    .iter()
+                    .zip(&bucket_screen)
+                    .enumerate()
+                    .map(|(i, (bucket, sp))| {
+                        (
+                            sp.distance(pos),
+                            i,
+                            crate::map::markers::bucket_hit_radius(bucket.photo_indices.len()),
+                        )
+                    })
+                    .filter(|(dist, _, radius)| *dist <= *radius)
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, i, _)| i)
+            };
+            let overlay_rects = [
+                state.hover_card_rect,
+                state.pinned_drawer_rect,
+                state.timeline_panel_rect,
+            ];
+            let over_overlay = |pos: egui::Pos2| {
+                overlay_rects
+                    .iter()
+                    .any(|r| r.is_some_and(|rect| rect.contains(pos)))
+            };
 
             // Density heatmap between tiles and dots; skipped entirely
             // once zoomed in past the crossfade (opacity 0 at z>=16).
@@ -552,48 +890,44 @@ impl App {
                 }
             }
 
-            // Hover stack (nearest within ~12 px), index preserved while
-            // the stack identity is unchanged. While the pointer is over
-            // the preview card or a context menu is open, the stack is
+            // Hover from the rendered buckets (hit radius per bucket),
+            // index preserved while the stack identity is unchanged.
+            // While the pointer is over the preview card / pinned drawer
+            // / timeline panel or a context menu is open, the stack is
             // kept alive instead of being re-queried/cleared.
             let pointer_pos = ui.input(|input| input.pointer.latest_pos());
-            let over_card = pointer_pos.is_some_and(|pos| {
-                state
-                    .hover_card_rect
-                    .is_some_and(|card_rect| card_rect.contains(pos))
-            });
-            if state.box_drag.is_none()
-                && !over_card
-                && let Some(pos) = response.hover_pos().filter(|pos| rect.contains(*pos))
-            {
-                let geo = projector.unproject(pos.to_vec2());
-                let point = latlon_to_mercator(geo.y(), geo.x());
-                let radius = hover_radius_mercator(min, max, rect.width(), 12.0);
-                let stack: Vec<PathBuf> = state
-                    .index
-                    .query_nearest_stack(point, radius, state.time_range)
-                    .into_iter()
-                    .map(|i| state.index.photos()[i as usize].path.clone())
+            let over_ui = pointer_pos.is_some_and(over_overlay);
+            let hover_hit = if state.box_drag.is_none() && !over_ui {
+                pointer_pos
+                    .filter(|pos| rect.contains(*pos))
+                    .and_then(hit_bucket)
+            } else {
+                None
+            };
+            if let Some(bi) = hover_hit {
+                let bucket = &buckets[bi];
+                let stack: Vec<PathBuf> = bucket
+                    .photo_indices
+                    .iter()
+                    .map(|&i| state.index.photos()[i as usize].path.clone())
                     .collect();
-                if stack.is_empty() {
+                state.hover_miss_frames = 0;
+                let keep = match &state.hover {
+                    Some(hover) if hover.stack == stack => hover.index.min(stack.len() - 1),
+                    _ => 0,
+                };
+                state.hover = Some(crate::map::HoverState {
+                    stack,
+                    index: keep,
+                    bucket_anchor: bucket.anchor_mercator,
+                    photo_indices: bucket.photo_indices.clone(),
+                });
+            } else if state.box_drag.is_none() {
+                if over_ui || state.context_menu_open {
+                    state.hover_miss_frames = 0;
+                } else {
                     // Grace frames: keep the last stack briefly while
                     // the pointer travels (e.g. dot -> top-right card).
-                    state.hover_miss_frames = state.hover_miss_frames.saturating_add(1);
-                    if state.hover_miss_frames > 90 {
-                        state.hover = None;
-                    }
-                } else {
-                    state.hover_miss_frames = 0;
-                    let keep = match &state.hover {
-                        Some(hover) if hover.stack == stack => hover.index.min(stack.len() - 1),
-                        _ => 0,
-                    };
-                    state.hover = Some(crate::map::HoverState { stack, index: keep });
-                }
-            } else if state.box_drag.is_none() {
-                if over_card || state.context_menu_open {
-                    state.hover_miss_frames = 0;
-                } else {
                     state.hover_miss_frames = state.hover_miss_frames.saturating_add(1);
                     if state.hover_miss_frames > 90 {
                         state.hover = None;
@@ -622,6 +956,7 @@ impl App {
                 && shift
                 && pressed
                 && let Some(origin) = press_origin
+                && !over_overlay(origin)
                 && rect.contains(origin)
             {
                 let geo = projector.unproject(origin.to_vec2());
@@ -664,17 +999,37 @@ impl App {
             }
 
             // Click = press/release within 5 px (a pan drag must not open).
+            // Single bucket opens its photo; stacked bucket pins the
+            // drawer; empty map dismisses the pin.
             if down {
                 if state.click_press.is_none() {
                     state.click_press = press_origin;
                 }
             } else if !boxed
                 && let Some(origin) = state.click_press.take()
-                && let (Some(release), Some(hover)) = (interact_pos, &state.hover)
+                && let Some(release) = interact_pos
                 && origin.distance(release) < 5.0
                 && rect.contains(release)
+                && !over_overlay(origin)
             {
-                clicked = Some(hover.stack[hover.index].clone());
+                match hit_bucket(release) {
+                    Some(bi) if buckets[bi].photo_indices.len() >= 2 => {
+                        state.pinned_stack = Some(crate::map::PinnedStack {
+                            anchor_mercator: buckets[bi].anchor_mercator,
+                            photo_indices: buckets[bi].photo_indices.clone(),
+                            reset_scroll: true,
+                        });
+                        state.hover = None;
+                    }
+                    Some(bi) => {
+                        let index = buckets[bi].photo_indices[0];
+                        clicked = Some(state.index.photos()[index as usize].path.clone());
+                    }
+                    None => {
+                        state.pinned_stack = None;
+                        state.pinned_drawer_rect = None;
+                    }
+                }
             }
 
             // Persistent outline of the completed box selection (geo
@@ -702,49 +1057,82 @@ impl App {
                 }
             }
 
-            // Photo dots at projector-exact positions.
+            // Marker buckets at projector-exact anchor positions:
+            // single photos are dots, stacks are counted badges.
             let painter = ui.painter();
-            let stride = if visible.len() > 4000 {
-                visible.len() / 4000 + 1
-            } else {
-                1
-            };
-            for (n, &idx) in visible.iter().enumerate() {
-                if n % stride != 0 {
-                    continue;
-                }
-                let photo = &state.index.photos()[idx as usize];
-                let center = projector.project(lon_lat(photo.lon, photo.lat)).to_pos2();
+            for (bi, bucket) in buckets.iter().enumerate() {
+                let center = bucket_screen[bi];
                 if !rect.contains(center) {
                     continue;
                 }
-                painter.circle_filled(center, 4.5, egui::Color32::from_rgb(24, 24, 28));
-                painter.circle_stroke(center, 4.5, egui::Stroke::new(1.4, egui::Color32::WHITE));
-                if current_path.as_deref() == Some(photo.path.as_path()) {
+                let count = bucket.photo_indices.len();
+                let radius = crate::map::markers::badge_radius(count);
+                let is_hovered = state
+                    .hover
+                    .as_ref()
+                    .is_some_and(|hover| hover.bucket_anchor == bucket.anchor_mercator);
+                let is_pinned = state.pinned_stack.as_ref().is_some_and(|pinned| {
+                    pinned.anchor_mercator == bucket.anchor_mercator
+                        && pinned.photo_indices == bucket.photo_indices
+                });
+                if is_pinned {
+                    // Stronger solid accent ring + subtle outer halo.
                     painter.circle_stroke(
                         center,
-                        9.0,
+                        radius + 7.0,
+                        egui::Stroke::new(2.0, egui::Color32::from_white_alpha(110)),
+                    );
+                    painter.circle_stroke(
+                        center,
+                        radius + 3.5,
+                        egui::Stroke::new(3.0, egui::Color32::from_rgb(88, 166, 255)),
+                    );
+                }
+                if count == 1 {
+                    painter.circle_filled(center, 4.5, egui::Color32::from_rgb(24, 24, 28));
+                    painter.circle_stroke(
+                        center,
+                        4.5,
+                        egui::Stroke::new(1.4, egui::Color32::WHITE),
+                    );
+                } else {
+                    painter.circle_filled(
+                        center,
+                        radius,
+                        egui::Color32::from_rgba_unmultiplied(24, 24, 28, 242),
+                    );
+                    painter.circle_stroke(
+                        center,
+                        radius,
+                        egui::Stroke::new(1.75, egui::Color32::WHITE),
+                    );
+                    painter.text(
+                        center,
+                        egui::Align2::CENTER_CENTER,
+                        crate::map::markers::badge_text(count),
+                        egui::FontId::proportional(11.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+                if bucket.contains_current {
+                    painter.circle_stroke(
+                        center,
+                        radius + 3.0,
                         egui::Stroke::new(2.0, egui::Color32::from_rgb(88, 166, 255)),
                     );
                 }
-            }
-            // Hover ring on the displayed photo.
-            if let Some(hover) = &state.hover
-                && let Some(path) = hover.stack.get(hover.index)
-                && let Some(photo) = state.index.photos().iter().find(|p| &p.path == path)
-            {
-                let center = projector.project(lon_lat(photo.lon, photo.lat)).to_pos2();
-                if rect.contains(center) {
+                if is_hovered && !is_pinned {
                     // Bright double ring so the hovered pin is unmistakable
                     // against busy basemap tiles (matches the preview card).
+                    let outer = if count == 1 { 13.5 } else { radius + 4.0 };
                     painter.circle_stroke(
                         center,
-                        13.5,
+                        outer,
                         egui::Stroke::new(2.5, egui::Color32::from_rgb(0, 210, 255)),
                     );
                     painter.circle_stroke(
                         center,
-                        10.5,
+                        outer - 3.0,
                         egui::Stroke::new(1.8, egui::Color32::from_rgb(255, 190, 0)),
                     );
                 }
@@ -766,36 +1154,46 @@ impl App {
                 );
             }
 
-            // Right-click menu bound to a snapshot of the displayed
-            // photo taken on the right-press, so cursor drift onto a
-            // neighboring dot while reaching for a menu item cannot
+            // Right-click menu bound to a snapshot of the hit bucket
+            // taken on the right-press, so cursor drift onto a
+            // neighboring pin while reaching for a menu item cannot
             // retarget the actions (egui owns popup placement/dismissal).
             if ui.input(|input| input.pointer.secondary_pressed()) {
-                state.context_menu_target = state
-                    .hover
-                    .as_ref()
-                    .and_then(|hover| hover.stack.get(hover.index).cloned());
+                state.context_menu_suppressed = false;
+                state.context_menu_target = pointer_pos
+                    .filter(|pos| rect.contains(*pos))
+                    .and_then(hit_bucket)
+                    .map(|bi| buckets[bi].clone());
             }
-            let displayed = state
-                .hover
-                .as_ref()
-                .and_then(|hover| hover.stack.get(hover.index).cloned());
+            let hit_now = pointer_pos
+                .filter(|pos| rect.contains(*pos))
+                .and_then(hit_bucket);
             let menu_target = if state.context_menu_open {
-                state.context_menu_target.clone().or(displayed)
+                state
+                    .context_menu_target
+                    .clone()
+                    .or_else(|| hit_now.map(|bi| buckets[bi].clone()))
             } else {
                 state
                     .context_menu_target
                     .clone()
-                    .filter(|_| displayed.is_some())
-                    .or(displayed)
+                    .filter(|_| hit_now.is_some())
+                    .or_else(|| hit_now.map(|bi| buckets[bi].clone()))
             };
-            if let Some(target_path) = menu_target {
+            if !state.context_menu_suppressed
+                && let Some(bucket) = menu_target
+            {
                 response.context_menu(|ui| {
-                    let header = target_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string();
+                    let header = if bucket.photo_indices.len() == 1 {
+                        state.index.photos()[bucket.photo_indices[0] as usize]
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string()
+                    } else {
+                        format!("{} photos at this spot", bucket.photo_indices.len())
+                    };
                     ui.label(
                         egui::RichText::new(header)
                             .size(11.0)
@@ -803,16 +1201,35 @@ impl App {
                     );
                     ui.separator();
                     if ui.button("Open in Google Maps").clicked() {
-                        menu_action = Some((MenuAction::GoogleMaps, target_path.clone()));
+                        menu_action = Some((MenuAction::GoogleMaps, bucket.clone()));
                     }
                     if ui.button("Copy coordinates").clicked() {
-                        menu_action = Some((MenuAction::CopyCoords, target_path.clone()));
+                        menu_action = Some((MenuAction::CopyCoords, bucket.clone()));
+                    }
+                    if bucket.photo_indices.len() >= 2 {
+                        let bucket_paths: Vec<PathBuf> = bucket
+                            .photo_indices
+                            .iter()
+                            .map(|&i| state.index.photos()[i as usize].path.clone())
+                            .collect();
+                        let m = crate::map::scope_intersection(&bucket_paths, &nav_paths).len();
+                        let view_resp = ui.add_enabled(
+                            m > 0,
+                            egui::Button::new(egui::RichText::new(format!("View stack ({m})"))),
+                        );
+                        if view_resp.clicked() {
+                            menu_action = Some((MenuAction::ViewStack, bucket.clone()));
+                        }
                     }
                 });
             }
-            state.context_menu_open = response.context_menu_opened();
-            if !state.context_menu_open {
-                state.context_menu_target = None;
+            if state.context_menu_suppressed {
+                state.context_menu_open = false;
+            } else {
+                state.context_menu_open = response.context_menu_opened();
+                if !state.context_menu_open {
+                    state.context_menu_target = None;
+                }
             }
         });
 
@@ -871,6 +1288,8 @@ impl App {
             texture: Option<egui::TextureHandle>,
             stack_len: usize,
             index: usize,
+            anchor_mercator: [f64; 2],
+            photo_indices: Vec<u32>,
         }
         let hover_snapshot = state.hover.as_ref().and_then(|hover| {
             let path = hover.stack.get(hover.index)?.clone();
@@ -885,6 +1304,8 @@ impl App {
                 path,
                 stack_len: hover.stack.len(),
                 index: hover.index,
+                anchor_mercator: hover.bucket_anchor,
+                photo_indices: hover.photo_indices.clone(),
             })
         });
         let box_snapshot = state.box_paths.clone();
@@ -899,20 +1320,19 @@ impl App {
             }
             _ => None,
         };
-        let menu_photo = menu_action.as_ref().and_then(|(action, path)| {
-            let photo = state
-                .index
-                .photos()
-                .iter()
-                .find(|p| p.path.as_path() == path.as_path())?;
-            Some((
+        let menu_bucket = menu_action.as_ref().map(|(action, bucket)| {
+            (
                 match action {
                     MenuAction::GoogleMaps => 0,
                     MenuAction::CopyCoords => 1,
+                    MenuAction::ViewStack => 2,
                 },
-                photo.lat,
-                photo.lon,
-            ))
+                bucket.clone(),
+            )
+        });
+        let menu_photo = menu_bucket.as_ref().and_then(|(kind, bucket)| {
+            let photo = state.index.photos().get(bucket.photo_indices[0] as usize)?;
+            Some((*kind, photo.lat, photo.lon))
         });
         // Last uses of `state` above end its borrow (NLL); request the
         // preview thumbnail through fresh field borrows.
@@ -939,7 +1359,11 @@ impl App {
         // Hover preview card, fixed top-right (gpspix-style): hovering
         // only previews; clicking the dot (or the card) opens the photo.
         let mut card_rect: Option<egui::Rect> = None;
-        if let Some(snap) = &hover_snapshot {
+        // While a stack is pinned, the drawer owns the top-right slot;
+        // the hover card is suppressed so pins can't hijack it.
+        if let Some(snap) = &hover_snapshot
+            && pinned_snapshot.is_none()
+        {
             // Card width follows the thumbnail aspect at a fixed image
             // height, so portrait photos don't sit narrow inside a wide
             // empty box (and landscape ones fill the card).
@@ -1037,7 +1461,7 @@ impl App {
                             );
                             if snap.stack_len > 1 {
                                 ui.label(
-                                    egui::RichText::new("← → cycle photos")
+                                    egui::RichText::new("← → cycle photos · click to expand")
                                         .size(10.0)
                                         .color(egui::Color32::from_gray(185)),
                                 );
@@ -1131,17 +1555,58 @@ impl App {
         if let Some((kind, lat, lon)) = menu_photo {
             match kind {
                 0 => self.open_map_gps(lat, lon),
-                _ => self.copy_map_coordinates(lat, lon),
+                1 => self.copy_map_coordinates(lat, lon),
+                _ => {}
             }
+        }
+        if let Some((2, bucket)) = &menu_bucket {
+            self.open_pinned_stack(&bucket.photo_indices);
         }
         if attribution_clicked {
             self.open_osm_copyright();
         }
-        if let Some(path) = card_clicked.or(clicked) {
+        let pin_from_card = card_clicked.is_some()
+            && hover_snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.stack_len >= 2);
+        if pin_from_card && let Some(snap) = &hover_snapshot {
+            if let Some(mstate) = &mut self.map_state {
+                mstate.pinned_stack = Some(crate::map::PinnedStack {
+                    anchor_mercator: snap.anchor_mercator,
+                    photo_indices: snap.photo_indices.clone(),
+                    reset_scroll: true,
+                });
+                mstate.hover = None;
+            }
+        } else if let Some(path) = card_clicked.or(clicked) {
             self.open_map_photo(path);
         }
         if include_choice.is_some() {
             self.restart_map_scan();
+        }
+    }
+
+    /// Scope navigation to a pinned stack's in-current-folder photos
+    /// and open the earliest such photo in Photo mode. No-op when the
+    /// stack has no photos in the current folder.
+    fn open_pinned_stack(&mut self, indices: &[u32]) {
+        let paths: Vec<PathBuf> = match &self.map_state {
+            Some(state) => indices
+                .iter()
+                .filter_map(|&i| state.index.photos().get(i as usize))
+                .map(|photo| photo.path.clone())
+                .collect(),
+            None => return,
+        };
+        let nav_paths = self.nav_path_list();
+        let scope = crate::map::scope_intersection(&paths, &nav_paths);
+        if scope.is_empty() {
+            return;
+        }
+        self.apply_map_filter_scope(&paths);
+        if let Some(first) = paths.iter().find(|path| scope.contains(path)) {
+            let first = first.clone();
+            self.open_map_photo(first);
         }
     }
 }

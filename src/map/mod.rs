@@ -4,6 +4,7 @@
 
 pub mod cache;
 pub mod heatmap;
+pub mod markers;
 pub mod scanner;
 pub mod spatial;
 pub mod timeline;
@@ -29,6 +30,44 @@ const MAP_THUMB_LIMIT: usize = 64;
 pub struct HoverState {
     pub stack: Vec<PathBuf>,
     pub index: usize,
+    /// Bucket this hover came from (ring identity + pin source).
+    pub bucket_anchor: [f64; 2],
+    pub photo_indices: Vec<u32>,
+}
+
+/// A pinned co-located stack shown as the thumbnail drawer. Indices
+/// are into `index.photos()`, sorted by (timestamp, path); trimmed
+/// against the timeline filter each frame (dismissed when empty).
+#[derive(Clone, Debug)]
+pub struct PinnedStack {
+    pub anchor_mercator: [f64; 2],
+    pub photo_indices: Vec<u32>,
+    /// Set when a new stack is pinned; the drawer consumes it to
+    /// reset its scroll position to the top.
+    pub reset_scroll: bool,
+}
+
+/// What an `Esc` press does in Map mode, by priority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapEscAction {
+    CancelBoxDrag,
+    CloseContextMenu,
+    DismissPinnedStack,
+    ExitToPhoto,
+}
+
+/// Esc priority: cancel box drag → close context menu → dismiss
+/// pinned stack → exit Map mode.
+pub fn map_esc_action(box_drag: bool, menu_open: bool, pinned: bool) -> MapEscAction {
+    if box_drag {
+        MapEscAction::CancelBoxDrag
+    } else if menu_open {
+        MapEscAction::CloseContextMenu
+    } else if pinned {
+        MapEscAction::DismissPinnedStack
+    } else {
+        MapEscAction::ExitToPhoto
+    }
 }
 
 /// In-progress Shift+drag box selection (screen points are logical egui
@@ -73,6 +112,18 @@ pub struct MapState {
     /// Mercator bounds of the completed box selection, kept drawn on
     /// the map until Clear (or a new drag/scan).
     pub box_bounds: Option<([f64; 2], [f64; 2])>,
+    /// Screen-space marker buckets for the current viewport (cached
+    /// behind `MarkerCacheKey`; positions re-projected per frame).
+    pub marker_cache: Option<(
+        crate::map::markers::MarkerCacheKey,
+        Arc<Vec<crate::map::markers::MarkerBucket>>,
+    )>,
+    /// Pinned co-located stack shown as the thumbnail drawer.
+    pub pinned_stack: Option<PinnedStack>,
+    /// Last frame's pinned-drawer rect (click/wheel isolation).
+    pub pinned_drawer_rect: Option<egui::Rect>,
+    /// Last frame's timeline panel rect (click isolation).
+    pub timeline_panel_rect: Option<egui::Rect>,
     pub map_thumbs: HashMap<PathBuf, egui::TextureHandle>,
     thumb_order: VecDeque<PathBuf>,
     pub thumb_wanted: HashSet<PathBuf>,
@@ -84,9 +135,12 @@ pub struct MapState {
     /// moving from a dot to the top-right card/menu cannot clear it.
     pub hover_card_rect: Option<egui::Rect>,
     pub context_menu_open: bool,
-    /// Photo the open context menu is bound to (snapshotted on
+    /// Bucket the open context menu is bound to (snapshotted on
     /// right-press so cursor drift cannot retarget the actions).
-    pub context_menu_target: Option<PathBuf>,
+    pub context_menu_target: Option<crate::map::markers::MarkerBucket>,
+    /// Set by Esc-close: suppresses reopening the popup until the
+    /// next right-press (egui's internal popup state may lag ours).
+    pub context_menu_suppressed: bool,
     /// Rendered frames since the last hover-stack hit (or card/menu
     /// keepalive). The stack is cleared only after this exceeds the
     /// grace count, so moving from a dot to the top-right card does
@@ -138,6 +192,10 @@ impl MapState {
             box_drag: None,
             box_paths: None,
             box_bounds: None,
+            marker_cache: None,
+            pinned_stack: None,
+            pinned_drawer_rect: None,
+            timeline_panel_rect: None,
             map_thumbs: HashMap::new(),
             thumb_order: VecDeque::new(),
             thumb_wanted: HashSet::new(),
@@ -145,6 +203,7 @@ impl MapState {
             hover_card_rect: None,
             context_menu_open: false,
             context_menu_target: None,
+            context_menu_suppressed: false,
             hover_miss_frames: 0,
             status: MapStatus::Idle,
             pending_center: None,
@@ -194,6 +253,9 @@ impl MapState {
         self.box_paths = None;
         self.box_bounds = None;
         self.context_menu_target = None;
+        self.context_menu_suppressed = false;
+        self.pinned_stack = None;
+        self.pinned_drawer_rect = None;
         let cancel = Arc::new(AtomicBool::new(false));
         let rx = spawn_scan(ScanRequest {
             root: root.clone(),
@@ -423,7 +485,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
 
-    use super::{MapState, ScanHandle, cycle_index, scope_intersection, scope_step};
+    use super::{
+        MapEscAction, MapState, ScanHandle, cycle_index, map_esc_action, scope_intersection,
+        scope_step,
+    };
     use crate::map::spatial::{GeoPhoto, latlon_to_mercator};
 
     fn photo(name: &str, timestamp: i64) -> GeoPhoto {
@@ -531,6 +596,26 @@ mod tests {
         let _ = state.poll_scan();
         assert!(!state.is_scanning());
         assert!(matches!(state.status, super::MapStatus::Failed(_)));
+    }
+
+    #[test]
+    fn map_esc_action_priority_order() {
+        assert_eq!(
+            map_esc_action(true, true, true),
+            MapEscAction::CancelBoxDrag
+        );
+        assert_eq!(
+            map_esc_action(false, true, true),
+            MapEscAction::CloseContextMenu
+        );
+        assert_eq!(
+            map_esc_action(false, false, true),
+            MapEscAction::DismissPinnedStack
+        );
+        assert_eq!(
+            map_esc_action(false, false, false),
+            MapEscAction::ExitToPhoto
+        );
     }
 
     #[test]
