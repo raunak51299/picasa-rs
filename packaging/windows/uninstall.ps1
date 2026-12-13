@@ -15,7 +15,9 @@
     File extensions to clean up. Defaults to the formats install.ps1 registers.
 
 .PARAMETER RemoveFiles
-    Also delete the install directory.
+    Also delete the install directory and picasa-rs's app-data directories
+    (%APPDATA%\picasa-rs preferences and %LOCALAPPDATA%\picasa-rs GPS/tile
+    caches), when they exist.
 
 .EXAMPLE
     .\uninstall.ps1
@@ -95,6 +97,20 @@ Remove-Item -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\pic
 if ($RemoveFiles) {
     Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "Removed $InstallDir"
+    # App data lives outside the install dir: preferences under %APPDATA%
+    # and the GPS cache + tiles under %LOCALAPPDATA%. Both directories are
+    # picasa-rs-owned (named exactly picasa-rs under each root); remove
+    # only those exact paths so -RemoveFiles leaves no location history
+    # behind on the machine.
+    $appDataDirs = @()
+    if ($env:APPDATA) { $appDataDirs += Join-Path $env:APPDATA 'picasa-rs' }
+    if ($env:LOCALAPPDATA) { $appDataDirs += Join-Path $env:LOCALAPPDATA 'picasa-rs' }
+    foreach ($appDataDir in $appDataDirs) {
+        if (Test-Path -LiteralPath $appDataDir) {
+            Remove-Item -LiteralPath $appDataDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "Removed $appDataDir"
+        }
+    }
 }
 
 Add-Type -Namespace PicasaRs -Name Shell -MemberDefinition @'

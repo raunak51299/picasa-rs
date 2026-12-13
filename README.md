@@ -165,7 +165,8 @@ auto-confirms that prompt.
 nothing map-related runs during normal photo viewing. A background scan
 reads GPS EXIF (and timestamps) for the folder, caching results in
 `%LOCALAPPDATA%\picasa-rs\gps_cache.bin` (entries revalidated by file size
-and mtime, so reopening a folder is fast). Map tiles cache under
+and mtime, so reopening a folder is fast; each scan prunes entries outside
+the scanned set, and semantically invalid entries are dropped on load). Map tiles cache under
 `%LOCALAPPDATA%\picasa-rs\tiles\` (bounded to 384 MiB: on map open a
 background pass evicts the oldest tile files past the cap). Only tile x/y/z
 requests leave the
@@ -181,7 +182,9 @@ Windows installer helpers live in `packaging/windows/`:
 - `install.ps1` — per-user install to `%LOCALAPPDATA%\Programs\picasa-rs`:
   ProgID, image file associations, Default Programs registration, and an
   "Open with picasa-rs" context menu. HKCU only; no admin rights.
-- `uninstall.ps1` — removes the above; `-RemoveFiles` also deletes files.
+- `uninstall.ps1` — removes the above; `-RemoveFiles` also deletes the
+  install directory and picasa-rs's app-data directories (preferences in
+  `%APPDATA%\picasa-rs`, GPS cache and tiles in `%LOCALAPPDATA%\picasa-rs`).
 - `picasa-rs.ico` / `.rc` / `.svg` — app icon (embedded at build time via
   `windres` on GNU, `rc.exe` on MSVC).
 
