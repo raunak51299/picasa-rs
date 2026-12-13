@@ -5,6 +5,8 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### Added
 
 - GPS density map mode (`M` or the HUD Map button): standard (light)

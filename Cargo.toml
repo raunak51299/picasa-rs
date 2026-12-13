@@ -1,6 +1,6 @@
 [package]
 name = "picasa-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "A fast, transparent, Picasa-inspired photo viewer for Windows"
@@ -24,6 +24,8 @@ pollster = "1"
 rayon = "1"
 rstar = "0.12"
 serde = { version = "1", features = ["derive"] }
+# Exact pin: walkers 0.68 requires egui 0.38, incompatible with egui 0.37
+# above. Bump walkers and egui in lockstep.
 walkers = "=0.67.0"
 wgpu = "30"
 winit = "0.30"

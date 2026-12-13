@@ -51,6 +51,9 @@ function Resolve-PicasaExe {
     }
 
     $candidates = @(
+        # Shipped release-zip layout: scripts under installer\, exe at the zip root.
+        (Join-Path $PSScriptRoot "..\$appExe"),
+        # Repo layout: scripts in packaging\windows\, build output under target\release\.
         (Join-Path $PSScriptRoot '..\..\target\release\picasa-rs.exe'),
         (Join-Path $PSScriptRoot $appExe)
     )
