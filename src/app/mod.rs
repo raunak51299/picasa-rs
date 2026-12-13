@@ -884,6 +884,24 @@ impl App {
         len
     }
 
+    /// Scope navigation to a map-filtered set (timeline/box) and open
+    /// it in Photo mode: the current photo when it is in scope,
+    /// otherwise the first scoped photo. An empty scope (nothing in
+    /// the current folder) keeps Map mode and shows the scope toast.
+    pub(crate) fn open_scoped_map_selection(&mut self, filtered: &[PathBuf]) {
+        if self.apply_map_filter_scope(filtered) == 0 {
+            return;
+        }
+        let current = self.nav_current_path();
+        let target = self
+            .map_scope
+            .as_ref()
+            .and_then(|scope| crate::map::scope_open_target(scope, current.as_deref()).cloned());
+        if let Some(target) = target {
+            self.open_map_photo(target);
+        }
+    }
+
     /// Drain scan messages (called every frame; cheap when idle). On scan
     /// completion, arm the pending center from the current photo.
     fn poll_map_scan(&mut self) {

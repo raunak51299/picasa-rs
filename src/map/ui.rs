@@ -441,7 +441,7 @@ impl App {
                 }
             });
         if let Some(filtered) = view_filtered {
-            self.apply_map_filter_scope(&filtered);
+            self.open_scoped_map_selection(&filtered);
         }
     }
 
@@ -1638,9 +1638,9 @@ impl App {
             }
         }
 
-        // Box-selection action bar (top-center): total found, view the
-        // in-folder subset as the navigation scope, copy all paths
-        // (tree-wide), or clear the selection.
+        // Box-selection action bar (top-center): total found, open the
+        // in-folder subset in Photo mode as the navigation scope, copy
+        // all paths (tree-wide), or clear the selection.
         if let Some(paths) = &box_snapshot {
             let nav_paths = self.nav_path_list();
             let scope_count = crate::map::scope_intersection(paths, &nav_paths).len();
@@ -1697,7 +1697,7 @@ impl App {
         match box_action {
             Some(BoxBarAction::View) => {
                 if let Some(paths) = &box_snapshot {
-                    self.apply_map_filter_scope(paths);
+                    self.open_scoped_map_selection(paths);
                 }
             }
             Some(BoxBarAction::Copy) => {

@@ -507,6 +507,19 @@ pub fn scope_step(scope: &[PathBuf], current: &Path, delta: isize) -> Option<usi
     Some((position as isize + delta).rem_euclid(len) as usize)
 }
 
+/// Photo to open when a scoped selection is viewed in Photo mode:
+/// the current photo when it is in the scope (keep your place),
+/// otherwise the first scoped photo (scopes are in listing order).
+/// `None` for an empty scope.
+pub fn scope_open_target<'a>(scope: &'a [PathBuf], current: Option<&Path>) -> Option<&'a PathBuf> {
+    if let Some(path) = current
+        && let Some(found) = scope.iter().find(|candidate| candidate.as_path() == path)
+    {
+        return Some(found);
+    }
+    scope.first()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -514,7 +527,7 @@ mod tests {
 
     use super::{
         MapEscAction, MapLayerMode, MapState, ScanHandle, cycle_index, map_esc_action,
-        scope_intersection, scope_step, should_drill_down,
+        scope_intersection, scope_open_target, scope_step, should_drill_down,
     };
     use crate::map::spatial::{GeoPhoto, latlon_to_mercator};
 
@@ -698,5 +711,31 @@ mod tests {
         let single = vec![PathBuf::from("only.jpg")];
         assert_eq!(scope_step(&single, &PathBuf::from("only.jpg"), 1), Some(0));
         assert_eq!(scope_step(&single, &PathBuf::from("only.jpg"), -1), Some(0));
+    }
+
+    #[test]
+    fn scope_open_target_prefers_current_then_first_scoped() {
+        // Opening a scoped selection in Photo mode: keep showing the
+        // current photo when it is in scope; otherwise open the first
+        // scoped photo (scope is in listing order). Empty scope: None.
+        let scope = vec![
+            PathBuf::from("a.jpg"),
+            PathBuf::from("b.jpg"),
+            PathBuf::from("c.jpg"),
+        ];
+        assert_eq!(
+            scope_open_target(&scope, Some(std::path::Path::new("b.jpg"))).unwrap(),
+            &PathBuf::from("b.jpg")
+        );
+        assert_eq!(
+            scope_open_target(&scope, Some(std::path::Path::new("z.jpg"))).unwrap(),
+            &PathBuf::from("a.jpg")
+        );
+        assert_eq!(
+            scope_open_target(&scope, None).unwrap(),
+            &PathBuf::from("a.jpg")
+        );
+        assert!(scope_open_target(&[], Some(std::path::Path::new("a.jpg"))).is_none());
+        assert!(scope_open_target(&[], None).is_none());
     }
 }

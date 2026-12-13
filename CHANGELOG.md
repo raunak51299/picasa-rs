@@ -25,9 +25,10 @@ Notable changes to picasa-rs. Format follows
   clicking a dot (or the card) opens the displayed photo in the viewer.
 - Right-click dot menu: Open in Google Maps, Copy coordinates.
 - Box selection (`Shift`+drag) with live rect and action bar — View
-  selection (current-folder scope), Copy paths (tree-wide), Clear — plus
-  scoped navigation and the Photo-mode `Map filter: N photos [Clear]`
-  HUD badge. `Esc` cancels a drag in progress.
+  selection opens the current-folder subset in Photo mode as the scope
+  (as does the timeline's View filtered), Copy paths (tree-wide), Clear —
+  plus scoped navigation and the Photo-mode `Map filter: N photos
+  [Clear]` HUD badge. `Esc` cancels a drag in progress.
 - Optional subfolder inclusion for the map scan (header checkbox,
   persisted as `map_include_subfolders`) and `F5` map rescan.
 

@@ -115,11 +115,12 @@ returns to the photo):
 - Right-click a dot: open its location in Google Maps, or copy its coordinates.
 - Timeline panel (top-left): mouse wheel zooms the time axis around the
   cursor, drag the green handles to filter by date, drag the histogram to
-  pan a zoomed axis. **View filtered** scopes photo navigation to the
-  filtered set — clear it any time from the `Map filter` badge in the
-  Photo-mode HUD.
-- `Shift`+drag draws a box selection: **View selection** scopes navigation
-  to the boxed photos in the current folder, **Copy paths** copies every
+  pan a zoomed axis. **View filtered** opens the filtered set in Photo
+  mode as the navigation scope — clear it any time from the `Map filter`
+  badge in the Photo-mode HUD.
+- `Shift`+drag draws a box selection: **View selection** opens the boxed
+  photos in the current folder in Photo mode as the navigation scope,
+  **Copy paths** copies every
   boxed path (including subfolders when included). `Esc` cancels a drag in
   progress.
 - `F5` rescans the folder; the header checkbox optionally includes
