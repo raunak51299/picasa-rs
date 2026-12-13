@@ -54,7 +54,12 @@ fn compile_gnu(root: &Path, out: &Path, rc: &Path) {
         }
     };
 
-    assert!(status.success(), "windres failed with {status}");
+    if !status.success() {
+        println!(
+            "cargo:warning=windres failed with {status}; building without the embedded icon"
+        );
+        return;
+    }
     println!("cargo:rustc-link-arg={}", object.display());
 }
 
@@ -69,7 +74,7 @@ fn compile_msvc(root: &Path, out: &Path, rc: &Path) {
         return;
     };
     let resource = out.join("picasa-rs-resource.res");
-    let status = Command::new(&rc_exe)
+    let status = match Command::new(&rc_exe)
         .arg("/nologo")
         .arg("/i")
         .arg(root.join("packaging/windows"))
@@ -77,9 +82,23 @@ fn compile_msvc(root: &Path, out: &Path, rc: &Path) {
         .arg(&resource)
         .arg(rc)
         .status()
-        .unwrap_or_else(|error| panic!("could not run {}: {error}", rc_exe.display()));
+    {
+        Ok(status) => status,
+        Err(error) => {
+            println!(
+                "cargo:warning=could not run {}: {error}; building without the embedded icon",
+                rc_exe.display()
+            );
+            return;
+        }
+    };
 
-    assert!(status.success(), "rc.exe failed with {status}");
+    if !status.success() {
+        println!(
+            "cargo:warning=rc.exe failed with {status}; building without the embedded icon"
+        );
+        return;
+    }
     println!("cargo:rustc-link-arg={}", resource.display());
 }
 

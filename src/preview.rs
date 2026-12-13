@@ -396,7 +396,14 @@ mod platform {
     pub struct PreviewWindow;
 
     impl PreviewWindow {
-        pub fn show(_path: &Path, _x: i32, _y: i32, _width: u32, _height: u32) -> Result<Self> {
+        pub fn show(
+            _path: &Path,
+            _x: i32,
+            _y: i32,
+            _width: u32,
+            _height: u32,
+            _scrim_alpha: u8,
+        ) -> Result<Self> {
             Ok(Self)
         }
     }
