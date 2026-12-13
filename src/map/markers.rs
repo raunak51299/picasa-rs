@@ -3,6 +3,7 @@
 //! the rendered buckets 1:1. Pure logic; the map widget lives in
 //! `map/ui.rs`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -97,23 +98,45 @@ pub fn bucket_markers(
             .cmp(&pb.timestamp)
             .then_with(|| pa.path.cmp(&pb.path))
     });
+    // Grid hash over bucket centroids (cell = merge radius): only the
+    // 3x3 neighbouring cells can hold a centroid within merge distance,
+    // so the per-photo scan stays local instead of O(visible x buckets)
+    // at world zoom on large libraries. A bucket is re-hashed whenever
+    // its centroid drifts into a new cell.
+    let cell_of = |pos: egui::Pos2| -> (i32, i32) {
+        (
+            (pos.x / MERGE_RADIUS_PX).floor() as i32,
+            (pos.y / MERGE_RADIUS_PX).floor() as i32,
+        )
+    };
+    let centroid_of = |acc: &Acc| {
+        egui::pos2(
+            acc.screen_sum[0] / acc.count as f32,
+            acc.screen_sum[1] / acc.count as f32,
+        )
+    };
     let mut accs: Vec<Acc> = Vec::new();
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
     for (index, pos) in entries {
         let photo = &photos[index as usize];
+        let (cx, cy) = cell_of(pos);
         let mut best: Option<(usize, f32)> = None;
-        for (i, acc) in accs.iter().enumerate() {
-            let centroid = egui::pos2(
-                acc.screen_sum[0] / acc.count as f32,
-                acc.screen_sum[1] / acc.count as f32,
-            );
-            let dist = pos.distance(centroid);
-            if dist <= MERGE_RADIUS_PX && best.is_none_or(|(_, d)| dist < d) {
-                best = Some((i, dist));
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(cell_accs) = grid.get(&(cx + dx, cy + dy)) {
+                    for &i in cell_accs {
+                        let dist = pos.distance(centroid_of(&accs[i]));
+                        if dist <= MERGE_RADIUS_PX && best.is_none_or(|(_, d)| dist < d) {
+                            best = Some((i, dist));
+                        }
+                    }
+                }
             }
         }
         let contains = current.is_some_and(|path| photo.path.as_path() == path);
         match best {
             Some((i, _)) => {
+                let old_cell = cell_of(centroid_of(&accs[i]));
                 let acc = &mut accs[i];
                 acc.mercator_sum[0] += photo.mercator[0];
                 acc.mercator_sum[1] += photo.mercator[1];
@@ -122,14 +145,25 @@ pub fn bucket_markers(
                 acc.count += 1;
                 acc.indices.push(index);
                 acc.contains_current |= contains;
+                let new_cell = cell_of(centroid_of(acc));
+                if new_cell != old_cell {
+                    if let Some(cell_accs) = grid.get_mut(&old_cell) {
+                        cell_accs.retain(|&a| a != i);
+                    }
+                    grid.entry(new_cell).or_default().push(i);
+                }
             }
-            None => accs.push(Acc {
-                mercator_sum: photo.mercator,
-                screen_sum: [pos.x, pos.y],
-                count: 1,
-                indices: vec![index],
-                contains_current: contains,
-            }),
+            None => {
+                let i = accs.len();
+                accs.push(Acc {
+                    mercator_sum: photo.mercator,
+                    screen_sum: [pos.x, pos.y],
+                    count: 1,
+                    indices: vec![index],
+                    contains_current: contains,
+                });
+                grid.entry(cell_of(pos)).or_default().push(i);
+            }
         }
     }
     accs.into_iter()

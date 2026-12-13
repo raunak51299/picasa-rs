@@ -12,6 +12,12 @@ pub struct Navigation {
     paths: Vec<PathBuf>,
     index_by_path: HashMap<PathBuf, usize>,
     current: usize,
+    /// Bumped on every in-place listing mutation (removals), so caches
+    /// keyed on the listing can tell when it changed. Wholesale
+    /// replacement builds a fresh Navigation (generation restarts at 0);
+    /// callers keying caches across replacements must also include a
+    /// replacement counter or listing identity.
+    generation: u64,
 }
 
 /// Position of `target` in `paths` (exact, then case-insensitive filename
@@ -37,6 +43,7 @@ fn from_paths(paths: Vec<PathBuf>, current: usize) -> Navigation {
         paths,
         index_by_path,
         current,
+        generation: 0,
     }
 }
 
@@ -114,6 +121,16 @@ impl Navigation {
         self.paths.get(index).map(PathBuf::as_path)
     }
 
+    /// The whole listing, by reference (no per-call clone of every path).
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
+    }
+
+    /// Listing mutation counter (see the field docs).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn index_of(&self, path: &Path) -> Option<usize> {
         self.index_by_path.get(path).copied()
     }
@@ -165,21 +182,6 @@ impl Navigation {
         self.current.abs_diff(index) <= radius
     }
 
-    /// Remove the current image and return its path. The selection moves to
-    /// the image that took its place, or to the previous one at the end.
-    pub fn remove_current(&mut self) -> Option<PathBuf> {
-        if self.paths.is_empty() {
-            return None;
-        }
-
-        let removed = self.paths.remove(self.current);
-        self.rebuild_index();
-        if self.current >= self.paths.len() {
-            self.current = self.paths.len().saturating_sub(1);
-        }
-        Some(removed)
-    }
-
     /// Remove the image at `index` wherever it sits, preserving the
     /// current photo's identity when the removed image is not current
     /// (its index just shifts). Returns true when the current photo
@@ -191,6 +193,7 @@ impl Navigation {
         }
         let was_current = index == self.current;
         self.paths.remove(index);
+        self.generation += 1;
         self.rebuild_index();
         if was_current {
             if self.current >= self.paths.len() {
@@ -349,6 +352,7 @@ mod tests {
                 .collect(),
             index_by_path: HashMap::new(),
             current: 1,
+            generation: 0,
         };
         navigation.index_by_path = navigation
             .paths
@@ -357,17 +361,20 @@ mod tests {
             .map(|(index, path)| (path.clone(), index))
             .collect();
 
-        assert_eq!(navigation.remove_current(), Some(PathBuf::from("b.jpg")));
+        // Removing the current image advances to its successor...
+        assert!(navigation.remove_at(navigation.current()));
         assert_eq!(navigation.current(), 1);
         assert_eq!(navigation.current_path(), Some(Path::new("c.jpg")));
 
-        assert_eq!(navigation.remove_current(), Some(PathBuf::from("c.jpg")));
+        // ...or falls back to the previous image at the end...
+        assert!(navigation.remove_at(navigation.current()));
         assert_eq!(navigation.current(), 0);
         assert_eq!(navigation.current_path(), Some(Path::new("a.jpg")));
 
-        assert_eq!(navigation.remove_current(), Some(PathBuf::from("a.jpg")));
+        // ...down to an empty listing, where removal is a no-op.
+        assert!(navigation.remove_at(navigation.current()));
         assert_eq!(navigation.current_path(), None);
-        assert_eq!(navigation.remove_current(), None);
+        assert!(!navigation.remove_at(0));
     }
 
     #[test]

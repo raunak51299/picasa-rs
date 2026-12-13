@@ -790,6 +790,16 @@ impl App {
             .collect()
     }
 
+    /// The current folder listing by reference (no per-frame clone).
+    pub(crate) fn nav_paths(&self) -> &[PathBuf] {
+        self.nav.paths()
+    }
+
+    /// Listing mutation counter for cache keys (see `Navigation::generation`).
+    pub(crate) fn nav_generation(&self) -> u64 {
+        self.nav.generation()
+    }
+
     pub(crate) fn nav_current_path(&self) -> Option<PathBuf> {
         self.nav.current_path().map(Path::to_path_buf)
     }

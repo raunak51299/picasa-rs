@@ -8,7 +8,7 @@ use walkers::{Map, Tiles as _, lon_lat};
 
 use crate::app::{App, UiAction};
 use crate::map::spatial::{latlon_to_mercator, mercator_to_latlon};
-use crate::map::{MapLayerMode, MapStatus};
+use crate::map::{MapLayerMode, MapStatus, TimelineScopeKey};
 
 /// Fixed hover-preview card size (logical px): the panel never
 /// resizes with the hovered thumbnail's aspect ratio — images are
@@ -131,8 +131,76 @@ impl App {
         if let Some(state) = &mut self.map_state {
             state.timeline_panel_rect = None;
         }
-        let nav_paths = self.nav_path_list();
         let mut view_filtered: Option<Vec<PathBuf>> = None;
+        // Range defaults + the "shown" count are resolved before the Area
+        // closure (and memoized on the map state), so stationary frames
+        // neither recount the library nor clone every filtered path just
+        // to render a label. The filtered paths themselves are only
+        // materialized if the user actually clicks "View filtered".
+        let scope_count = {
+            // Phase 1: listing identity (immutable borrow, released here).
+            let nav_paths = self.nav_paths();
+            let nav_identity = (
+                self.nav_generation(),
+                nav_paths.len(),
+                nav_paths.as_ptr() as usize,
+                nav_paths.first().cloned().unwrap_or_default(),
+                nav_paths.last().cloned().unwrap_or_default(),
+            );
+            // Phase 2 (mutable state borrow): defaults, cache lookup, and
+            // — only on a miss — the filtered paths as owned clones.
+            let mut pending: Option<(TimelineScopeKey, Vec<PathBuf>)> = None;
+            let mut resolved: Option<usize> = None;
+            if let Some(state) = &mut self.map_state {
+                let full = crate::map::timeline::full_range(&state.index);
+                if full.1 <= full.0 {
+                    resolved = Some(0);
+                } else {
+                    if state.time_range == (0, 0) {
+                        state.time_range = full;
+                    }
+                    if state.timeline_view == (0, 0) {
+                        state.timeline_view = full;
+                    }
+                    let key = TimelineScopeKey {
+                        generation: state.photos_generation,
+                        range: state.time_range,
+                        nav_generation: nav_identity.0,
+                        nav_len: nav_identity.1,
+                        nav_ptr: nav_identity.2,
+                        nav_first: nav_identity.3.clone(),
+                        nav_last: nav_identity.4.clone(),
+                    };
+                    match &state.timeline_scope_cache {
+                        Some((cached_key, count)) if *cached_key == key => {
+                            resolved = Some(*count);
+                        }
+                        _ => {
+                            let filtered: Vec<PathBuf> = state
+                                .index
+                                .query_viewport([0.0, 0.0], [1.0, 1.0], state.time_range)
+                                .iter()
+                                .map(|&i| state.index.photos()[i as usize].path.clone())
+                                .collect();
+                            pending = Some((key, filtered));
+                        }
+                    }
+                }
+            }
+            // Phase 3: count against the (again immutably borrowed)
+            // listing, then memoize.
+            match (resolved, pending) {
+                (Some(count), _) => count,
+                (None, Some((key, filtered))) => {
+                    let count = crate::map::scope_count(&filtered, self.nav_paths());
+                    if let Some(state) = &mut self.map_state {
+                        state.timeline_scope_cache = Some((key, count));
+                    }
+                    count
+                }
+                (None, None) => 0,
+            }
+        };
         egui::Area::new(egui::Id::unique("map-timeline"))
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 38.0))
             .order(egui::Order::Foreground)
@@ -140,27 +208,13 @@ impl App {
                 let Some(state) = &mut self.map_state else {
                     return;
                 };
-                let full = crate::map::timeline::full_range(&state.index);
-                if full.1 <= full.0 {
-                    return; // empty/degenerate: no panel
-                }
-                if state.time_range == (0, 0) {
-                    state.time_range = full;
-                }
-                if state.timeline_view == (0, 0) {
-                    state.timeline_view = full;
-                }
                 let view = state.timeline_view;
                 let range = state.time_range;
                 let view_span = (view.1 - view.0).max(1);
-                let (bins, _) = state.timeline_data(view);
-                let filtered: Vec<PathBuf> = state
-                    .index
-                    .query_viewport([0.0, 0.0], [1.0, 1.0], range)
-                    .iter()
-                    .map(|&i| state.index.photos()[i as usize].path.clone())
-                    .collect();
-                let scope_count = crate::map::scope_intersection(&filtered, &nav_paths).len();
+                let (bins, full) = state.timeline_data(view);
+                if full.1 <= full.0 {
+                    return; // empty/degenerate: no panel
+                }
                 let panel_w = (ctx.viewport_rect().width() - 20.0).clamp(160.0, 400.0);
                 ui.set_width(panel_w);
                 let mut hist_rect = egui::Rect::NOTHING;
@@ -414,7 +468,15 @@ impl App {
                             if timeline_button(ui, &format!("View filtered ({scope_count})"))
                                 .clicked()
                             {
-                                view_filtered = Some(filtered.clone());
+                                // Materialize the filtered paths only now,
+                                // on the click that needs them.
+                                let filtered_now: Vec<PathBuf> = state
+                                    .index
+                                    .query_viewport([0.0, 0.0], [1.0, 1.0], range)
+                                    .iter()
+                                    .map(|&i| state.index.photos()[i as usize].path.clone())
+                                    .collect();
+                                view_filtered = Some(filtered_now);
                             }
                         });
                     });
@@ -546,7 +608,9 @@ impl App {
         }
 
         let current_path = self.nav_current_path();
-        let nav_paths = self.nav_path_list();
+        // (No owned nav_paths clone here: scope computations below borrow
+        // `self.nav_paths()` in statement scope, and the map-widget
+        // closure captures a slice taken just before it.)
 
         // Pinned-stack drawer snapshot, rendered BEFORE the map widget
         // below so wheel-over-drawer is consumed here and never zooms
@@ -597,7 +661,7 @@ impl App {
             let drawer_w = 320.0f32.clamp(200.0, (viewport.width() - 20.0).max(200.0));
             let max_h = (viewport.height() * 0.65).min(460.0);
             let paths: Vec<PathBuf> = snap.entries.iter().map(|entry| entry.0.clone()).collect();
-            let scope_paths = crate::map::scope_intersection(&paths, &nav_paths);
+            let scope_paths = crate::map::scope_intersection(&paths, self.nav_paths());
             let m_count = scope_paths.len();
             let first_ts = snap.entries.iter().map(|entry| entry.1).min().unwrap_or(0);
             let last_ts = snap.entries.iter().map(|entry| entry.1).max().unwrap_or(0);
@@ -821,7 +885,7 @@ impl App {
             && let Some(snap) = &pinned_snapshot
         {
             let paths: Vec<PathBuf> = snap.entries.iter().map(|entry| entry.0.clone()).collect();
-            let scope = crate::map::scope_intersection(&paths, &nav_paths);
+            let scope = crate::map::scope_intersection(&paths, self.nav_paths());
             if scope.len() >= 2 && scope.contains(&path) {
                 self.apply_map_filter_scope(&paths);
             }
@@ -829,6 +893,15 @@ impl App {
         }
 
         let target_format = self.renderer.as_ref().map(|r| r.surface_format());
+        // Listing storage identity for the widget closure below, which
+        // captures `state` (&mut self.map_state) and therefore cannot
+        // also borrow `self` to reach the listing. The closure
+        // reconstructs the slice from these raw parts (see the SAFETY
+        // note at the use site).
+        let nav_ptr_len = {
+            let paths = self.nav_paths();
+            (paths.as_ptr(), paths.len())
+        };
         let Some(state) = &mut self.map_state else {
             return;
         };
@@ -897,27 +970,49 @@ impl App {
             let se_m = latlon_to_mercator(se.y(), se.x());
             let min = [nw_m[0].min(se_m[0]), nw_m[1].min(se_m[1])];
             let max = [nw_m[0].max(se_m[0]), nw_m[1].max(se_m[1])];
-            let visible = state.index.query_viewport(min, max, state.time_range);
-
             // Screen-space marker buckets (cached behind the quantized
-            // viewport key; anchors re-projected fresh each frame).
-            let screen_positions: Vec<egui::Pos2> = visible
-                .iter()
-                .map(|&idx| {
-                    let photo = &state.index.photos()[idx as usize];
-                    projector.project(lon_lat(photo.lon, photo.lat)).to_pos2()
-                })
-                .collect();
-            let buckets = crate::map::markers::buckets_for_viewport(
-                &state.index,
+            // viewport key; anchors re-projected fresh each frame). On a
+            // cache hit, skip the viewport query and the per-photo
+            // screen projections entirely — they are only consumed on a
+            // miss.
+            let cache_key = crate::map::markers::marker_cache_key(
                 min,
                 max,
                 state.time_range,
                 state.photos_generation,
                 current_path.as_deref(),
-                &screen_positions,
-                &mut state.marker_cache,
             );
+            // The heatmap's density estimate needs the visible count even
+            // on a bucket-cache hit; there it is exactly the sum of the
+            // cached buckets' member counts (every visible photo is in
+            // precisely one bucket), so no query is needed either way.
+            let (buckets, visible_len) = match &state.marker_cache {
+                Some((cached_key, cached)) if *cached_key == cache_key => {
+                    let count: usize = cached.iter().map(|bucket| bucket.photo_indices.len()).sum();
+                    (std::sync::Arc::clone(cached), count)
+                }
+                _ => {
+                    let visible = state.index.query_viewport(min, max, state.time_range);
+                    let screen_positions: Vec<egui::Pos2> = visible
+                        .iter()
+                        .map(|&idx| {
+                            let photo = &state.index.photos()[idx as usize];
+                            projector.project(lon_lat(photo.lon, photo.lat)).to_pos2()
+                        })
+                        .collect();
+                    let buckets = crate::map::markers::buckets_for_viewport(
+                        &state.index,
+                        min,
+                        max,
+                        state.time_range,
+                        state.photos_generation,
+                        current_path.as_deref(),
+                        &screen_positions,
+                        &mut state.marker_cache,
+                    );
+                    (buckets, visible.len())
+                }
+            };
             let bucket_screen: Vec<egui::Pos2> = buckets
                 .iter()
                 .map(|bucket| {
@@ -977,7 +1072,7 @@ impl App {
                             view_max: [max[0] as f32, max[1] as f32],
                             viewport_size: [0.0, 0.0], // filled in prepare
                             point_radius_px: crate::map::heatmap::point_radius_px(projector.zoom()),
-                            max_density: crate::map::heatmap::estimate_dmax(visible.len()),
+                            max_density: crate::map::heatmap::estimate_dmax(visible_len),
                             opacity: heat_opacity,
                             rect_min: [rect.min.x, rect.min.y],
                             rect_size: [rect.width(), rect.height()],
@@ -1368,7 +1463,16 @@ impl App {
                             .iter()
                             .map(|&i| state.index.photos()[i as usize].path.clone())
                             .collect();
-                        let m = crate::map::scope_intersection(&bucket_paths, &nav_paths).len();
+                        // SAFETY: `nav_ptr_len` was captured from
+                        // `self.nav` immediately before the widget; the
+                        // listing storage cannot be mutated or reallocated
+                        // while this synchronous closure runs (nav
+                        // mutations occur in event/job handlers on this
+                        // thread outside render_map, and the closure only
+                        // touches MapState).
+                        let nav_paths: &[PathBuf] =
+                            unsafe { std::slice::from_raw_parts(nav_ptr_len.0, nav_ptr_len.1) };
+                        let m = crate::map::scope_count(&bucket_paths, nav_paths);
                         let view_resp = ui.add_enabled(
                             m > 0,
                             egui::Button::new(egui::RichText::new(format!("View stack ({m})"))),
@@ -1458,11 +1562,20 @@ impl App {
         }
         let hover_snapshot = state.hover.as_ref().and_then(|hover| {
             let path = hover.stack.get(hover.index)?.clone();
-            let photo = state
-                .index
-                .photos()
-                .iter()
-                .find(|p| p.path.as_path() == path.as_path())?;
+            // O(1) via the hover stack's own photo index (the linear
+            // find is only a fallback for a stale stack/index pair).
+            let photo = hover
+                .photo_indices
+                .get(hover.index)
+                .and_then(|&i| state.index.photos().get(i as usize))
+                .filter(|p| p.path.as_path() == path.as_path())
+                .or_else(|| {
+                    state
+                        .index
+                        .photos()
+                        .iter()
+                        .find(|p| p.path.as_path() == path.as_path())
+                })?;
             Some(HoverSnapshot {
                 texture: state.map_thumbs.get(&path).cloned(),
                 timestamp: photo.timestamp,
@@ -1642,8 +1755,7 @@ impl App {
         // in-folder subset in Photo mode as the navigation scope, copy
         // all paths (tree-wide), or clear the selection.
         if let Some(paths) = &box_snapshot {
-            let nav_paths = self.nav_path_list();
-            let scope_count = crate::map::scope_intersection(paths, &nav_paths).len();
+            let scope_count = crate::map::scope_count(paths, self.nav_paths());
             let total = paths.len();
             egui::Area::new(egui::Id::unique("map-box-bar"))
                 .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 38.0))
@@ -1760,8 +1872,7 @@ impl App {
                 .collect(),
             None => return,
         };
-        let nav_paths = self.nav_path_list();
-        let scope = crate::map::scope_intersection(&paths, &nav_paths);
+        let scope = crate::map::scope_intersection(&paths, self.nav_paths());
         if scope.is_empty() {
             return;
         }

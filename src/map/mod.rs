@@ -128,6 +128,21 @@ impl Drop for ScanHandle {
     }
 }
 
+/// Identity of everything the timeline scope count depends on: photo
+/// generation, active range, and the nav listing (its mutation
+/// generation, length, storage address, and end entries — the address
+/// distinguishes wholesale listing replacements that reuse generation 0).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelineScopeKey {
+    pub generation: u64,
+    pub range: (i64, i64),
+    pub nav_generation: u64,
+    pub nav_len: usize,
+    pub nav_ptr: usize,
+    pub nav_first: PathBuf,
+    pub nav_last: PathBuf,
+}
+
 /// All map-mode state. Constructed lazily on the first Photo→Map toggle;
 /// nothing here exists (or runs) during normal photo viewing.
 pub struct MapState {
@@ -211,6 +226,10 @@ pub struct MapState {
     heatmap_points: Arc<Vec<crate::map::heatmap::PointInstance>>,
     /// `(generation, bins, full range)`; rebuilt when photos change.
     pub timeline_cache: Option<crate::map::timeline::TimelineCache>,
+    /// Memoized "View filtered (N)" count for the timeline panel, keyed
+    /// by photo generation + filter range + listing identity, so a
+    /// stationary frame does not recount the whole library every frame.
+    pub timeline_scope_cache: Option<(TimelineScopeKey, usize)>,
     /// Active timeline drag (selection handle or axis pan).
     pub timeline_drag: Option<crate::map::timeline::TimelineDrag>,
 }
@@ -262,6 +281,7 @@ impl MapState {
             heatmap_key: None,
             heatmap_points: Arc::new(Vec::new()),
             timeline_cache: None,
+            timeline_scope_cache: None,
             timeline_drag: None,
         }
     }
@@ -511,6 +531,15 @@ pub fn scope_intersection(filtered: &[PathBuf], nav: &[PathBuf]) -> Vec<PathBuf>
         .collect()
 }
 
+/// Count-only form of `scope_intersection` for per-frame UI labels: same
+/// membership test, but clones no paths.
+pub fn scope_count(filtered: &[PathBuf], nav: &[PathBuf]) -> usize {
+    let wanted: HashSet<&Path> = filtered.iter().map(PathBuf::as_path).collect();
+    nav.iter()
+        .filter(|path| wanted.contains(path.as_path()))
+        .count()
+}
+
 /// Next hover-stack index when cycling `delta` from `current`
 /// (wrapping). Empty stack → 0.
 pub fn cycle_index(current: usize, delta: isize, len: usize) -> usize {
@@ -547,7 +576,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::{
-        MapEscAction, MapLayerMode, MapState, ScanHandle, cycle_index, map_esc_action,
+        MapEscAction, MapLayerMode, MapState, ScanHandle, cycle_index, map_esc_action, scope_count,
         scope_intersection, scope_open_target, scope_step, should_drill_down,
     };
     use crate::map::spatial::{GeoPhoto, latlon_to_mercator};
@@ -723,6 +752,9 @@ mod tests {
             vec![PathBuf::from("b.jpg"), PathBuf::from("c.jpg")]
         );
         assert!(scope_intersection(&[PathBuf::from("x.jpg")], &nav).is_empty());
+        assert_eq!(scope_count(&filtered, &nav), 2);
+        assert_eq!(scope_count(&[PathBuf::from("x.jpg")], &nav), 0);
+        assert_eq!(scope_count(&filtered, &[]), 0);
     }
 
     #[test]
