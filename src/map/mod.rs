@@ -113,15 +113,18 @@ pub struct ScanHandle {
     pub cancel: Arc<AtomicBool>,
     pub root: PathBuf,
     pub started: Instant,
-    /// Scanner thread; joined on explicit cancellation so a superseded
-    /// scan cannot keep walking/saving beside its replacement.
-    pub thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for ScanHandle {
     fn drop(&mut self) {
-        // Cancel-on-drop (app exit): signal only — joining here could
-        // block teardown on a scanner stuck in a single slow file read.
+        // Signal-only cancellation: the scanner thread is detached and
+        // observes the flag at its next per-entry/per-file check. It is
+        // never joined — joining would freeze the UI thread behind a
+        // scanner stuck in a single slow/network file read. A superseded
+        // scan cannot overwrite its replacement's cache: it re-checks
+        // the flag immediately before saving, and saves are atomic
+        // unique-tmp renames whose entries are size/mtime-revalidated on
+        // the next scan.
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
@@ -313,7 +316,7 @@ impl MapState {
         self.pinned_stack = None;
         self.pinned_drawer_rect = None;
         let cancel = Arc::new(AtomicBool::new(false));
-        let (rx, thread) = spawn_scan(ScanRequest {
+        let rx = spawn_scan(ScanRequest {
             root: root.clone(),
             recursive,
             generation,
@@ -326,21 +329,17 @@ impl MapState {
             cancel,
             root,
             started: Instant::now(),
-            thread,
         });
         self.status = MapStatus::Scanning { done: 0, total: 0 };
     }
 
     pub fn cancel_scan(&mut self) {
-        if let Some(mut handle) = self.scan.take() {
-            handle.cancel.store(true, Ordering::Relaxed);
-            // Join so the old scan is fully stopped (collection and
-            // per-file loops both poll the cancel flag) before its
-            // replacement starts touching the same cache file.
-            if let Some(thread) = handle.thread.take() {
-                let _ = thread.join();
-            }
-        }
+        // Signal and detach (the dropped handle's Drop also sets the
+        // flag): never join here — start_scan/cancel run on the UI
+        // thread, and a scanner blocked in one slow file read would
+        // freeze it. The superseded scan re-checks the flag before any
+        // cache save, so it cannot overwrite its replacement's cache.
+        self.scan = None;
         if matches!(self.status, MapStatus::Scanning { .. }) {
             self.status = MapStatus::Idle;
         }
@@ -619,7 +618,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             root: PathBuf::from("photos"),
             started: std::time::Instant::now(),
-            thread: None,
         });
         tx.send(ScanMsg::Batch(vec![
             photo("a.jpg", 100),
@@ -655,7 +653,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             root: PathBuf::from("photos"),
             started: std::time::Instant::now(),
-            thread: None,
         });
         tx.send(ScanMsg::Batch(vec![
             photo("a.jpg", 100),
@@ -674,6 +671,46 @@ mod tests {
     }
 
     #[test]
+    fn cancel_scan_detaches_instead_of_joining_a_blocked_scanner() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let mut state = MapState::new(false);
+        let (_tx, rx) = mpsc::channel();
+        let gate = Arc::new(AtomicBool::new(false));
+        let scanner_gate = Arc::clone(&gate);
+        // Detached "blocked scanner": stands in for a thread stuck in one
+        // slow file read. The gate releases it after the outcome is known.
+        std::thread::spawn(move || {
+            while !scanner_gate.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.scan = Some(ScanHandle {
+            rx,
+            cancel: Arc::clone(&cancel),
+            root: PathBuf::from("photos"),
+            started: std::time::Instant::now(),
+        });
+        state.status = super::MapStatus::Scanning { done: 0, total: 0 };
+
+        let outcome = std::thread::scope(|scope| {
+            let (done_tx, done_rx) = mpsc::channel();
+            scope.spawn(move || {
+                state.cancel_scan();
+                let _ = done_tx.send(());
+            });
+            let result = done_rx.recv_timeout(Duration::from_secs(2));
+            gate.store(true, Ordering::Relaxed);
+            result
+        });
+        outcome.expect("cancel_scan must signal and detach, not join a blocked scanner");
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn poll_scan_disconnect_marks_failed_without_panic() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
@@ -686,7 +723,6 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             root: PathBuf::from("photos"),
             started: std::time::Instant::now(),
-            thread: None,
         });
         state.status = super::MapStatus::Scanning { done: 0, total: 0 };
         let _ = state.poll_scan();

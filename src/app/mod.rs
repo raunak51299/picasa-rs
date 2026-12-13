@@ -1036,7 +1036,10 @@ impl App {
     /// Run slow file work off the UI thread; the result comes back through
     /// `UserEvent::JobDone`. A panicking job still reports back (as
     /// `Failed`) so `jobs_running` cannot leak and wedge later operations.
-    fn spawn_job(&mut self, job: impl FnOnce() -> JobResult + Send + 'static) {
+    /// Returns false when the thread could not be started (the job is
+    /// dropped and never reports back): callers holding per-job state
+    /// (e.g. the delete in-flight guard) must clean up on false.
+    fn spawn_job(&mut self, job: impl FnOnce() -> JobResult + Send + 'static) -> bool {
         let sender = self.jobs_tx.clone();
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new()
@@ -1050,12 +1053,16 @@ impl App {
                 let _ = proxy.send_event(UserEvent::JobDone);
             });
         match spawned {
-            Ok(_) => self.jobs_running += 1,
+            Ok(_) => {
+                self.jobs_running += 1;
+                true
+            }
             Err(error) => {
                 // Resource exhaustion must not panic the UI thread or leak
                 // the running-job count; surface it like a failed job.
                 log::warn!("could not start background job: {error}");
                 self.show_toast(format!("Background operation failed: {error}"));
+                false
             }
         }
     }

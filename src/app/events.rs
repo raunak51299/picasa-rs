@@ -158,27 +158,41 @@ impl App {
                     Err(error) => {
                         log::error!("could not upload {}: {error:#}", full.path.display());
                         let message = format!("{error:#}");
-                        if is_current {
-                            let name = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_string();
-                            self.toast = Some(Toast {
-                                text: truncate(&format!("Could not open {name}: {message}"), 150),
-                                until: Instant::now() + TOAST_DURATION,
-                            });
-                            self.camera.clear_image();
-                            if ends_startup_on_error(
-                                crate::loader::JobKind::Full,
-                                is_current,
-                                self.startup_photo_presented,
-                            ) {
-                                self.flush_deferred_loader_events();
+                        // Mirror the Error handler's ordering: record the
+                        // failure first (only when no copy is loaded — a
+                        // duplicate decode may have landed meanwhile),
+                        // then end the startup gate and flush, so a
+                        // deferred success replayed by the flush cannot be
+                        // poisoned by a stale failed_full insert afterwards.
+                        if !self.photos.contains_key(&path) {
+                            self.failed_full.insert(path.clone(), message.clone());
+                            if is_current {
+                                let name = path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_string();
+                                self.toast = Some(Toast {
+                                    text: truncate(
+                                        &format!("Could not open {name}: {message}"),
+                                        150,
+                                    ),
+                                    until: Instant::now() + TOAST_DURATION,
+                                });
+                                self.camera.clear_image();
                             }
                         }
-                        self.failed_full.insert(path, message);
+                        if ends_startup_on_error(
+                            crate::loader::JobKind::Full,
+                            is_current,
+                            self.startup_photo_presented,
+                        ) {
+                            self.flush_deferred_loader_events();
+                        }
                         self.request_window();
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
                         return;
                     }
                 };

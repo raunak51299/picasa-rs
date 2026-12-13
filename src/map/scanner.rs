@@ -280,20 +280,15 @@ fn run(request: ScanRequest, tx: mpsc::Sender<ScanMsg>) {
 /// Spawn the scanner thread. The returned receiver closes when the scan
 /// finishes (Done sent) or is cancelled/panics — the UI treats disconnect
 /// as scan-finished.
-pub fn spawn_scan(
-    request: ScanRequest,
-) -> (mpsc::Receiver<ScanMsg>, Option<std::thread::JoinHandle<()>>) {
+pub fn spawn_scan(request: ScanRequest) -> mpsc::Receiver<ScanMsg> {
     let (tx, rx) = mpsc::channel();
     let spawn = std::thread::Builder::new()
         .name("picasa-map-scan".to_string())
         .spawn(move || run(request, tx));
-    match spawn {
-        Ok(handle) => (rx, Some(handle)),
-        Err(error) => {
-            log::warn!("could not start map scanner thread: {error}");
-            (rx, None)
-        }
+    if let Err(error) = spawn {
+        log::warn!("could not start map scanner thread: {error}");
     }
+    rx
 }
 
 #[cfg(test)]
@@ -492,7 +487,7 @@ mod tests {
         cancelled: bool,
     ) -> Vec<ScanMsg> {
         let cancel = Arc::new(AtomicBool::new(cancelled));
-        let (rx, _thread) = super::spawn_scan(ScanRequest {
+        let rx = super::spawn_scan(ScanRequest {
             root: dir.to_path_buf(),
             recursive: false,
             generation: 1,

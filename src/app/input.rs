@@ -334,11 +334,29 @@ impl App {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        self.spawn_job(move || JobResult::Deleted {
-            result: delete::move_to_recycle_bin(&path),
-            path,
-            name,
+        let guard_path = path.clone();
+        let spawned = self.spawn_job(move || {
+            // Convert a panic inside the shell call into a Deleted
+            // failure so finish_delete always runs and clears the
+            // in-flight guard (a generic JobResult::Failed carries no
+            // path and would leak it for the whole session).
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                delete::move_to_recycle_bin(&path)
+            })) {
+                Ok(result) => result,
+                Err(payload) => Err(anyhow::anyhow!(
+                    "recycle operation panicked: {}",
+                    super::jobs_panic_message(payload)
+                )),
+            };
+            JobResult::Deleted { result, path, name }
         });
+        if !spawned {
+            // The job never ran and will never report back: release the
+            // guard so the user can retry instead of being silently
+            // blocked from ever deleting this path again.
+            self.deletes_in_flight.remove(&guard_path);
+        }
     }
 
     pub(super) fn finish_delete(

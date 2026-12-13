@@ -204,8 +204,13 @@ fn token_user_sid_string(token: HANDLE) -> Option<String> {
     if needed == 0 {
         return None;
     }
-    let mut buffer = vec![0u8; needed as usize];
-    // SAFETY: buffer is `needed` bytes at a writable allocation.
+    // usize words, not bytes: the TOKEN_USER reference formed below must
+    // be aligned for its `*mut SID` field — a Vec<u8> only guarantees
+    // 1-byte alignment.
+    let words = (needed as usize).div_ceil(size_of::<usize>()).max(1);
+    let mut buffer = vec![0usize; words];
+    // SAFETY: buffer holds at least `needed` bytes at a writable,
+    // usize-aligned allocation.
     if unsafe {
         GetTokenInformation(
             token,
@@ -254,17 +259,15 @@ fn current_user_sid() -> Result<String> {
     token_user_sid_string(token.0).context("could not read the current user SID")
 }
 
-/// SID string of the user behind process `pid`, when it can be determined.
-fn process_user_sid_string(pid: u32) -> Option<String> {
-    // SAFETY: plain open-by-pid with a limited query right.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if process.is_null() || process == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let process = OwnedHandle(process);
+/// SID string of the user behind an open process handle, when it can be
+/// determined. Callers pass the handle they already opened (and
+/// validated) for the same process, so the exe-name and SID checks can
+/// never disagree about which process was examined (no PID-reuse window
+/// between separate opens).
+fn process_user_sid_string(process: HANDLE) -> Option<String> {
     let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: `process` is a valid open process handle owned above.
-    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
+    // SAFETY: `process` is a valid open process handle owned by the caller.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
         return None;
     }
     let token = OwnedHandle(token);
@@ -316,7 +319,7 @@ fn verify_pipe_server(handle: HANDLE) -> bool {
     if !server_name.eq_ignore_ascii_case(&own_name) {
         return false;
     }
-    match (process_user_sid_string(pid), current_user_sid()) {
+    match (process_user_sid_string(process.0), current_user_sid()) {
         (Some(server_sid), Ok(own_sid)) => server_sid == own_sid,
         _ => false,
     }
