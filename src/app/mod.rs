@@ -226,6 +226,8 @@ pub struct App {
     thumb_viewport: Option<Range<usize>>,
     photo_fade: f32,
     photo_fade_start: Instant,
+    /// Help banner is visible while now < this; starts expired and is
+    /// only shown by pressing H.
     show_help_until: Instant,
     /// Whether the last presented frame showed the help banner / a toast.
     /// `about_to_wait` uses these to request the one frame that removes an
@@ -442,7 +444,7 @@ impl App {
             thumb_viewport: None,
             photo_fade: 1.0,
             photo_fade_start: now,
-            show_help_until: now + HELP_DURATION,
+            show_help_until: Self::initial_show_help_until(now),
             help_visible: false,
             toast: None,
             toast_visible: false,
@@ -952,6 +954,14 @@ impl App {
         let dx = position.x - anchor.x;
         let dy = position.y - anchor.y;
         dx * dx + dy * dy >= HUD_WAKE_DISTANCE * HUD_WAKE_DISTANCE
+    }
+
+    /// Help-banner deadline at startup: already expired, so the banner
+    /// does not show on launch — only pressing H shows it (the key
+    /// handler sets the deadline to now + HELP_DURATION). Kept pure so
+    /// it can be tested without constructing an App.
+    fn initial_show_help_until(now: Instant) -> Instant {
+        now.checked_sub(HELP_DURATION).unwrap_or(now)
     }
 
     fn show_toast(&mut self, text: impl AsRef<str>) {
@@ -1996,5 +2006,16 @@ mod tests {
             let clockwise = super::stepped_quarter_turn(turns, true);
             assert_eq!(super::stepped_quarter_turn(clockwise, false), turns);
         }
+    }
+
+    #[test]
+    fn help_banner_deadline_starts_expired() {
+        // The help banner must not show on launch; only pressing H
+        // (which sets the deadline to now + HELP_DURATION) shows it.
+        let now = std::time::Instant::now();
+        assert!(
+            App::initial_show_help_until(now) <= now,
+            "initial help deadline must already be expired at startup"
+        );
     }
 }
