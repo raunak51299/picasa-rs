@@ -56,6 +56,28 @@ pub enum MapEscAction {
     ExitToPhoto,
 }
 
+/// Which map layers are shown. Session-only (not persisted): `Auto`
+/// crossfades heatmap → markers across zoom 11–13 (see
+/// `heatmap::heatmap_opacity`/`markers_opacity`); `Heat`/`Pins` pin
+/// one layer at every zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapLayerMode {
+    #[default]
+    Auto,
+    Heat,
+    Pins,
+}
+
+/// Whether a click on a multi-photo bucket drill-zooms to the bucket
+/// instead of pinning its stack drawer: only in `Auto` at the pure
+/// heatmap end of the crossfade. The `<= 11.0` (not `<`) is a safeguard
+/// so a hotspot clicked right at the boundary still drills (entry
+/// zoom 10.5 opens safely below it). Single-photo buckets never reach
+/// here — they always open directly.
+pub fn should_drill_down(zoom: f64, mode: MapLayerMode) -> bool {
+    mode == MapLayerMode::Auto && zoom <= 11.0
+}
+
 /// Esc priority: cancel box drag → close context menu → dismiss
 /// pinned stack → exit Map mode.
 pub fn map_esc_action(box_drag: bool, menu_open: bool, pinned: bool) -> MapEscAction {
@@ -106,6 +128,8 @@ pub struct MapState {
     /// `(0, 0)` means "unset" (full range, like `time_range`).
     pub timeline_view: (i64, i64),
     pub include_subfolders: bool,
+    /// Heatmap/marker layer mode (session-only, default `Auto`).
+    pub layer_mode: MapLayerMode,
     pub hover: Option<HoverState>,
     pub box_drag: Option<BoxDrag>,
     pub box_paths: Option<Vec<PathBuf>>,
@@ -179,15 +203,18 @@ pub struct MapState {
 
 impl MapState {
     pub fn new(include_subfolders: bool) -> Self {
-        // walkers defaults MapMemory to zoom 16; entry zoom is 13 so the
-        // heatmap crossfade (full below 13) starts visible.
+        // walkers defaults MapMemory to zoom 16; entry zoom is 10.5 so
+        // Auto opens cleanly on the pure heatmap (< 11), safely below
+        // the crossfade boundary — a hotspot click right after opening
+        // reliably drill-zooms (see `should_drill_down`).
         let mut memory = walkers::MapMemory::default();
-        let _ = memory.set_zoom(13.0);
+        let _ = memory.set_zoom(10.5);
         Self {
             index: SpatialIndex::new(),
             time_range: (0, 0),
             timeline_view: (0, 0),
             include_subfolders,
+            layer_mode: MapLayerMode::Auto,
             hover: None,
             box_drag: None,
             box_paths: None,
@@ -486,8 +513,8 @@ mod tests {
     use std::sync::mpsc;
 
     use super::{
-        MapEscAction, MapState, ScanHandle, cycle_index, map_esc_action, scope_intersection,
-        scope_step,
+        MapEscAction, MapLayerMode, MapState, ScanHandle, cycle_index, map_esc_action,
+        scope_intersection, scope_step, should_drill_down,
     };
     use crate::map::spatial::{GeoPhoto, latlon_to_mercator};
 
@@ -503,11 +530,24 @@ mod tests {
     }
 
     #[test]
-    fn new_map_state_starts_at_zoom_13() {
+    fn new_map_state_starts_at_zoom_10_5_in_auto_layer() {
         // walkers' MapMemory default zoom is 16; the map must open at the
-        // documented entry zoom 13 (heatmap crossfade starts below it).
+        // documented entry zoom 10.5 — cleanly inside the pure-heatmap
+        // band (< 11) in Auto, not on the crossfade boundary, so a
+        // hotspot click right after opening reliably drill-zooms.
         let state = MapState::new(false);
-        assert_eq!(state.memory.zoom(), 13.0);
+        assert_eq!(state.memory.zoom(), 10.5);
+        assert_eq!(state.layer_mode, MapLayerMode::Auto);
+    }
+
+    #[test]
+    fn drill_down_only_in_auto_at_or_below_zoom_11() {
+        assert!(should_drill_down(10.5, MapLayerMode::Auto));
+        assert!(should_drill_down(11.0, MapLayerMode::Auto));
+        assert!(!should_drill_down(11.1, MapLayerMode::Auto));
+        assert!(!should_drill_down(14.0, MapLayerMode::Auto));
+        assert!(!should_drill_down(10.5, MapLayerMode::Heat));
+        assert!(!should_drill_down(10.5, MapLayerMode::Pins));
     }
 
     #[test]

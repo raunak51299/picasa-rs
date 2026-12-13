@@ -37,11 +37,28 @@ pub fn badge_text(count: usize) -> String {
 
 /// Badge radius in logical px by member count: single photos keep the
 /// classic ~4.5px dot; badges are ~20px across and widen for 2-3 chars.
+/// Labels with 3+ characters (`99+`) get +4px so the `+` clears the
+/// stroke; they render as stadium pills via `badge_size`.
 pub fn badge_radius(count: usize) -> f32 {
     if count <= 1 {
         4.5
     } else {
-        (badge_text(count).len() as f32 * 3.3 + 5.0).max(10.0)
+        let label_len = badge_text(count).len();
+        let radius = (label_len as f32 * 3.3 + 5.0).max(10.0);
+        if label_len >= 3 { radius + 4.0 } else { radius }
+    }
+}
+
+/// Drawn badge size (width × height, logical px). Badges with 3+
+/// character labels are short stadium pills: the +4px radius padding
+/// goes only into the width (height keeps the un-padded diameter), so
+/// `99+` stays wider than tall instead of growing into a big circle.
+pub fn badge_size(count: usize) -> egui::Vec2 {
+    let radius = badge_radius(count);
+    if count > 1 && badge_text(count).len() >= 3 {
+        egui::vec2(radius * 2.0, (radius * 2.0 - 8.0).max(radius))
+    } else {
+        egui::vec2(radius * 2.0, radius * 2.0)
     }
 }
 
@@ -211,7 +228,9 @@ mod tests {
 
     use crate::map::spatial::GeoPhoto;
 
-    use super::{badge_radius, badge_text, bucket_markers, marker_cache_key, retain_in_range};
+    use super::{
+        badge_radius, badge_size, badge_text, bucket_markers, marker_cache_key, retain_in_range,
+    };
 
     fn photo(name: &str, timestamp: i64, mercator: [f64; 2]) -> GeoPhoto {
         GeoPhoto {
@@ -281,6 +300,27 @@ mod tests {
         assert!(badge_radius(2) >= 10.0, "badge ~20px diameter");
         assert!(badge_radius(100) > badge_radius(99));
         assert!(badge_radius(99) > badge_radius(9));
+        // 3-char labels get +4px of horizontal padding in the radius so
+        // the `+` clears the stroke (stadium pill, see badge_size).
+        assert!(
+            (badge_radius(100) - 18.9).abs() < 0.01,
+            "99+ radius {}",
+            badge_radius(100)
+        );
+        let size_99 = badge_size(99);
+        assert!((size_99.x - 23.2).abs() < 0.05, "99 size {size_99:?}");
+        assert!((size_99.y - 23.2).abs() < 0.05, "99 size {size_99:?}");
+        let size_99plus = badge_size(100);
+        assert!(
+            (size_99plus.x - 37.8).abs() < 0.05,
+            "99+ size {size_99plus:?}"
+        );
+        assert!(
+            (size_99plus.y - 29.8).abs() < 0.05,
+            "99+ size {size_99plus:?}"
+        );
+        assert!(size_99plus.x > size_99plus.y, "99+ is a wide stadium pill");
+        assert_eq!(badge_size(1), egui::vec2(9.0, 9.0));
     }
 
     #[test]

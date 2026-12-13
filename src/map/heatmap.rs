@@ -4,6 +4,8 @@
 
 use std::sync::Arc;
 
+use crate::map::MapLayerMode;
+
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C)]
 pub struct PointInstance {
@@ -30,17 +32,28 @@ pub struct HeatmapUniforms {
     pub _pad: [f32; 7],
 }
 
-/// 1 below z13, smoothstep down to 0.25 across 13..15, then to 0 at 16.
-pub fn zoom_opacity(zoom: f64) -> f32 {
+/// Heatmap opacity by zoom and layer mode. `Auto`: 1.0 below z11,
+/// smoothstep down to 0.0 across 11..=13, 0.0 above. `Heat`/`Pins`
+/// override at every zoom. Complementary to `markers_opacity` in
+/// `Auto`, so the two layers crossfade instead of overlapping.
+pub fn heatmap_opacity(zoom: f64, mode: MapLayerMode) -> f32 {
     let z = zoom as f32;
-    if z < 13.0 {
-        1.0
-    } else if z < 15.0 {
-        1.0 + (0.25 - 1.0) * smoothstep(13.0, 15.0, z)
-    } else if z < 16.0 {
-        0.25 * (1.0 - smoothstep(15.0, 16.0, z))
-    } else {
-        0.0
+    match mode {
+        MapLayerMode::Heat => 1.0,
+        MapLayerMode::Pins => 0.0,
+        MapLayerMode::Auto => 1.0 - smoothstep(11.0, 13.0, z),
+    }
+}
+
+/// Marker (dot/badge) opacity by zoom and layer mode. `Auto`: 0.0
+/// below z11, smoothstep up to 1.0 across 11..=13, 1.0 above.
+/// `Heat`/`Pins` override at every zoom.
+pub fn markers_opacity(zoom: f64, mode: MapLayerMode) -> f32 {
+    let z = zoom as f32;
+    match mode {
+        MapLayerMode::Heat => 0.0,
+        MapLayerMode::Pins => 1.0,
+        MapLayerMode::Auto => smoothstep(11.0, 13.0, z),
     }
 }
 
@@ -641,31 +654,52 @@ impl egui_wgpu::CallbackTrait for HeatmapPaint {
 #[cfg(test)]
 mod tests {
     use super::{
-        HeatmapUniforms, PointInstance, estimate_dmax, physical_rect, point_radius_px, zoom_opacity,
+        HeatmapUniforms, PointInstance, estimate_dmax, heatmap_opacity, markers_opacity,
+        physical_rect, point_radius_px,
     };
+    use crate::map::MapLayerMode;
 
     #[test]
-    fn zoom_opacity_bands_match_spec() {
-        assert_eq!(zoom_opacity(0.0), 1.0);
-        assert_eq!(zoom_opacity(10.0), 1.0);
-        assert_eq!(zoom_opacity(13.0), 1.0);
-        let mid = zoom_opacity(14.0);
-        assert!(mid > 0.25 && mid < 1.0, "14 -> {mid}");
-        assert_eq!(zoom_opacity(15.0), 0.25);
-        let late = zoom_opacity(15.5);
-        assert!(late > 0.0 && late < 0.25, "15.5 -> {late}");
-        assert_eq!(zoom_opacity(16.0), 0.0);
-        assert_eq!(zoom_opacity(17.0), 0.0);
-        assert_eq!(zoom_opacity(20.0), 0.0);
+    fn auto_opacity_bands_crossfade_11_to_13() {
+        // Pure heatmap below the crossfade, pure markers above it.
+        assert_eq!(heatmap_opacity(10.5, MapLayerMode::Auto), 1.0);
+        assert_eq!(markers_opacity(10.5, MapLayerMode::Auto), 0.0);
+        assert_eq!(heatmap_opacity(11.0, MapLayerMode::Auto), 1.0);
+        assert_eq!(markers_opacity(11.0, MapLayerMode::Auto), 0.0);
+        assert_eq!(heatmap_opacity(12.0, MapLayerMode::Auto), 0.5);
+        assert_eq!(markers_opacity(12.0, MapLayerMode::Auto), 0.5);
+        assert_eq!(heatmap_opacity(13.0, MapLayerMode::Auto), 0.0);
+        assert_eq!(markers_opacity(13.0, MapLayerMode::Auto), 1.0);
+        assert_eq!(heatmap_opacity(14.0, MapLayerMode::Auto), 0.0);
+        assert_eq!(markers_opacity(14.0, MapLayerMode::Auto), 1.0);
     }
 
     #[test]
-    fn zoom_opacity_is_monotonic_non_increasing() {
-        let mut previous = f32::INFINITY;
+    fn layer_mode_overrides_ignore_zoom() {
+        for zoom in [10.5, 12.0, 14.0] {
+            assert_eq!(heatmap_opacity(zoom, MapLayerMode::Heat), 1.0);
+            assert_eq!(markers_opacity(zoom, MapLayerMode::Heat), 0.0);
+            assert_eq!(heatmap_opacity(zoom, MapLayerMode::Pins), 0.0);
+            assert_eq!(markers_opacity(zoom, MapLayerMode::Pins), 1.0);
+        }
+    }
+
+    #[test]
+    fn auto_opacities_are_complementary_and_monotonic() {
+        let mut previous_heat = f32::INFINITY;
+        let mut previous_markers = 0.0f32;
         for step in 0..=40 {
-            let opacity = zoom_opacity(step as f64 * 0.5);
-            assert!(opacity <= previous, "step {step}: {opacity} > {previous}");
-            previous = opacity;
+            let zoom = step as f64 * 0.5;
+            let heat = heatmap_opacity(zoom, MapLayerMode::Auto);
+            let markers = markers_opacity(zoom, MapLayerMode::Auto);
+            assert!(
+                (heat + markers - 1.0).abs() < 0.001,
+                "z{zoom}: heat {heat} + markers {markers} != 1"
+            );
+            assert!(heat <= previous_heat, "z{zoom}: heat rose");
+            assert!(markers >= previous_markers, "z{zoom}: markers fell");
+            previous_heat = heat;
+            previous_markers = markers;
         }
     }
 

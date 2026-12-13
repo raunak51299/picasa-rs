@@ -16,6 +16,10 @@ Notable changes to picasa-rs. Format follows
 - Timeline panel (top-left): photo-count histogram with mouse-wheel axis
   zoom around the cursor, draggable green range handles, axis pan by
   dragging the histogram, Reset, and View filtered scoping.
+- Map layer toggle (`Auto | Heat | Pins`, top-right): `Auto` crossfades
+  between the density heatmap and dot/badge markers across zoom 11–13
+  (the map now opens zoomed out on the heatmap; clicking a hotspot there
+  drill-zooms into it), while `Heat`/`Pins` pin a single layer.
 - Hover preview card (top-right) with oriented thumbnail, filename,
   date/time, and stack badge; `Left`/`Right` cycle co-located photos;
   clicking a dot (or the card) opens the displayed photo in the viewer.

@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use walkers::{Map, Tiles as _, lon_lat};
 
 use crate::app::{App, UiAction};
-use crate::map::MapStatus;
 use crate::map::spatial::{latlon_to_mercator, mercator_to_latlon};
+use crate::map::{MapLayerMode, MapStatus};
 
 fn timeline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
@@ -17,6 +17,50 @@ fn timeline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
             .corner_radius(egui::CornerRadius::same(9))
             .min_size(egui::vec2(0.0, 24.0)),
     )
+}
+
+/// One segment of the top-bar layer-mode pill; the active segment is
+/// filled brighter and set in strong white.
+fn layer_mode_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let text = egui::RichText::new(label).size(12.0).color(if active {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_gray(185)
+    });
+    let text = if active { text.strong() } else { text };
+    ui.add(
+        egui::Button::new(text)
+            .fill(egui::Color32::from_white_alpha(if active {
+                52
+            } else {
+                14
+            }))
+            .corner_radius(egui::CornerRadius::same(9))
+            .min_size(egui::vec2(0.0, 24.0)),
+    )
+}
+
+/// `color` with its alpha multiplied by `factor` (marker crossfade).
+fn scaled_alpha(color: egui::Color32, factor: f32) -> egui::Color32 {
+    let alpha = (color.a() as f32 * factor).round().clamp(0.0, 255.0) as u8;
+    egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// Ring around a marker badge: a circle for round badges/dots, a
+/// stadium outline (expanded by `expand`) for 3+ char pill badges.
+fn badge_ring(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    badge_size: egui::Vec2,
+    expand: f32,
+    stroke: egui::Stroke,
+) {
+    if badge_size.x > badge_size.y {
+        let rect = egui::Rect::from_center_size(center, badge_size).expand(expand);
+        painter.rect_stroke(rect, rect.height() / 2.0, stroke, egui::StrokeKind::Inside);
+    } else {
+        painter.circle_stroke(center, badge_size.x / 2.0 + expand, stroke);
+    }
 }
 
 /// `YYYY-MM-DD HH:MM` for hover-card timestamps (naive, as-if-UTC).
@@ -399,7 +443,7 @@ impl App {
             if let Some((lat, lon)) = state.pending_center.take() {
                 state.center_on(lat, lon);
                 if state.memory.zoom() < 10.0 {
-                    let _ = state.memory.set_zoom(13.0);
+                    let _ = state.memory.set_zoom(10.5);
                 }
             }
             if (state.my_position.is_none() || state.fallback_center)
@@ -409,7 +453,7 @@ impl App {
                 state.center_on(lat, lon);
                 state.fallback_center = false;
                 if state.memory.zoom() < 10.0 {
-                    let _ = state.memory.set_zoom(13.0);
+                    let _ = state.memory.set_zoom(10.5);
                 }
             }
             // Completed scan with no geotagged photos: park at a world
@@ -431,9 +475,10 @@ impl App {
         let Some(state) = &self.map_state else {
             return;
         };
-        let (include_now, status) = (
+        let (include_now, status, layer_now) = (
             state.include_subfolders,
             status_text(&state.status, state.index.len()),
+            state.layer_mode,
         );
         // Attribution text is ours (compliance wording), shown whenever
         // a tile source exists; the pill itself is clickable (below).
@@ -444,6 +489,7 @@ impl App {
             .map(|_| "© OpenStreetMap contributors".to_string());
         let show_empty = matches!(state.status, MapStatus::Ready { .. }) && state.index.is_empty();
         let mut include_choice: Option<bool> = None;
+        let mut layer_choice: Option<MapLayerMode> = None;
         ui.horizontal(|ui| {
             let mut include = include_now;
             if ui.checkbox(&mut include, "Include subfolders").changed() {
@@ -454,6 +500,18 @@ impl App {
                 if timeline_button(ui, "Back to Photo (Esc)").clicked() {
                     self.view_mode = crate::app::ViewMode::Photo;
                 }
+                ui.add_space(10.0);
+                // Right-to-left: Pins/Heat/Auto land leftwards in that
+                // order, reading Auto | Heat | Pins left of Back.
+                if layer_mode_button(ui, "Pins", layer_now == MapLayerMode::Pins).clicked() {
+                    layer_choice = Some(MapLayerMode::Pins);
+                }
+                if layer_mode_button(ui, "Heat", layer_now == MapLayerMode::Heat).clicked() {
+                    layer_choice = Some(MapLayerMode::Heat);
+                }
+                if layer_mode_button(ui, "Auto", layer_now == MapLayerMode::Auto).clicked() {
+                    layer_choice = Some(MapLayerMode::Auto);
+                }
             });
         });
         if let Some(include) = include_choice
@@ -463,6 +521,14 @@ impl App {
                 state.include_subfolders = include;
             }
             self.set_map_include_subfolders_pref(include);
+        }
+        if let Some(mode) = layer_choice
+            && mode != layer_now
+        {
+            if let Some(state) = &mut self.map_state {
+                state.layer_mode = mode;
+            }
+            ui.ctx().request_repaint();
         }
 
         let current_path = self.nav_current_path();
@@ -594,6 +660,9 @@ impl App {
                             };
                             egui::ScrollArea::vertical()
                                 .id_salt(salt)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                                 .max_height((max_h - 64.0).max(120.0))
                                 .show_rows(ui, 92.0, num_rows, |ui, row_range| {
                                     // Only visible rows (+1 lookahead row)
@@ -647,6 +716,19 @@ impl App {
                                                         egui::Color32::WHITE,
                                                     );
                                                 }
+                                                // Subtle always-on frame so very dark
+                                                // thumbnails stay delineated on the
+                                                // dark drawer; hover stroke below
+                                                // paints over it.
+                                                painter.rect_stroke(
+                                                    rect,
+                                                    6.0,
+                                                    egui::Stroke::new(
+                                                        1.0,
+                                                        egui::Color32::from_white_alpha(26),
+                                                    ),
+                                                    egui::StrokeKind::Inside,
+                                                );
                                                 if resp.hovered() {
                                                     painter.rect_stroke(
                                                         rect,
@@ -771,6 +853,9 @@ impl App {
         let mut box_action: Option<BoxBarAction> = None;
         let mut menu_action: Option<(MenuAction, crate::map::markers::MarkerBucket)> = None;
         let mut clicked: Option<PathBuf> = None;
+        // Anchor queued by a drill-down click inside the map widget;
+        // applied after the widget (it holds `&mut state.memory`).
+        let mut drill_target: Option<[f64; 2]> = None;
         let suppress_pan = state.box_drag.is_some() || ui.input(|input| input.modifiers.shift);
         let map_widget = Map::new(
             Some(tiles as &mut dyn walkers::Tiles),
@@ -854,9 +939,12 @@ impl App {
             };
 
             // Density heatmap between tiles and dots; skipped entirely
-            // once zoomed in past the crossfade (opacity 0 at z>=16).
-            let opacity = crate::map::heatmap::zoom_opacity(projector.zoom());
-            if opacity > 0.0
+            // (no GPU callback, no points rebuild) whenever its layer
+            // opacity is effectively zero: Pins mode, or Auto past z13.
+            let zoom = projector.zoom();
+            let heat_opacity = crate::map::heatmap::heatmap_opacity(zoom, state.layer_mode);
+            let markers_opacity = crate::map::heatmap::markers_opacity(zoom, state.layer_mode);
+            if heat_opacity > 0.001
                 && let Some(target_format) = target_format
             {
                 let points = crate::map::heatmap::points_for_viewport(
@@ -876,7 +964,7 @@ impl App {
                             viewport_size: [0.0, 0.0], // filled in prepare
                             point_radius_px: crate::map::heatmap::point_radius_px(projector.zoom()),
                             max_density: crate::map::heatmap::estimate_dmax(visible.len()),
-                            opacity,
+                            opacity: heat_opacity,
                             rect_min: [rect.min.x, rect.min.y],
                             rect_size: [rect.width(), rect.height()],
                             _pad: [0.0; 7],
@@ -1000,7 +1088,9 @@ impl App {
 
             // Click = press/release within 5 px (a pan drag must not open).
             // Single bucket opens its photo; stacked bucket pins the
-            // drawer; empty map dismisses the pin.
+            // drawer — except in Auto at the pure-heatmap end (zoom
+            // <= 11), where it drill-zooms to the bucket instead.
+            // Empty map dismisses the pin.
             if down {
                 if state.click_press.is_none() {
                     state.click_press = press_origin;
@@ -1014,12 +1104,23 @@ impl App {
             {
                 match hit_bucket(release) {
                     Some(bi) if buckets[bi].photo_indices.len() >= 2 => {
-                        state.pinned_stack = Some(crate::map::PinnedStack {
-                            anchor_mercator: buckets[bi].anchor_mercator,
-                            photo_indices: buckets[bi].photo_indices.clone(),
-                            reset_scroll: true,
-                        });
-                        state.hover = None;
+                        if crate::map::should_drill_down(projector.zoom(), state.layer_mode) {
+                            // Auto at the pure-heatmap end: drill-zoom to
+                            // the bucket (applied after the widget) so
+                            // the individual badges fade into view,
+                            // instead of pinning the stack here.
+                            drill_target = Some(buckets[bi].anchor_mercator);
+                            state.pinned_stack = None;
+                            state.pinned_drawer_rect = None;
+                            state.hover = None;
+                        } else {
+                            state.pinned_stack = Some(crate::map::PinnedStack {
+                                anchor_mercator: buckets[bi].anchor_mercator,
+                                photo_indices: buckets[bi].photo_indices.clone(),
+                                reset_scroll: true,
+                            });
+                            state.hover = None;
+                        }
                     }
                     Some(bi) => {
                         let index = buckets[bi].photo_indices[0];
@@ -1059,7 +1160,15 @@ impl App {
 
             // Marker buckets at projector-exact anchor positions:
             // single photos are dots, stacks are counted badges.
+            // When markers_opacity is effectively zero (Heat mode, or
+            // Auto below z11) no dots/badges paint — but the pinned,
+            // current-photo, and hovered rings still draw (here) and
+            // the box-selection highlights draw regardless, so every
+            // interaction keeps a visual anchor in heat-only view.
+            // During the Auto 11..13 crossfade, marker fill, stroke,
+            // and badge-text alpha scale with markers_opacity.
             let painter = ui.painter();
+            let show_markers = markers_opacity > 0.001;
             for (bi, bucket) in buckets.iter().enumerate() {
                 let center = bucket_screen[bi];
                 if !rect.contains(center) {
@@ -1067,6 +1176,7 @@ impl App {
                 }
                 let count = bucket.photo_indices.len();
                 let radius = crate::map::markers::badge_radius(count);
+                let badge_size = crate::map::markers::badge_size(count);
                 let is_hovered = state
                     .hover
                     .as_ref()
@@ -1077,62 +1187,94 @@ impl App {
                 });
                 if is_pinned {
                     // Stronger solid accent ring + subtle outer halo.
-                    painter.circle_stroke(
+                    badge_ring(
+                        painter,
                         center,
-                        radius + 7.0,
+                        badge_size,
+                        7.0,
                         egui::Stroke::new(2.0, egui::Color32::from_white_alpha(110)),
                     );
-                    painter.circle_stroke(
+                    badge_ring(
+                        painter,
                         center,
-                        radius + 3.5,
+                        badge_size,
+                        3.5,
                         egui::Stroke::new(3.0, egui::Color32::from_rgb(88, 166, 255)),
                     );
                 }
-                if count == 1 {
-                    painter.circle_filled(center, 4.5, egui::Color32::from_rgb(24, 24, 28));
-                    painter.circle_stroke(
-                        center,
-                        4.5,
-                        egui::Stroke::new(1.4, egui::Color32::WHITE),
-                    );
-                } else {
-                    painter.circle_filled(
-                        center,
-                        radius,
-                        egui::Color32::from_rgba_unmultiplied(24, 24, 28, 242),
-                    );
-                    painter.circle_stroke(
-                        center,
-                        radius,
-                        egui::Stroke::new(1.75, egui::Color32::WHITE),
-                    );
-                    painter.text(
-                        center,
-                        egui::Align2::CENTER_CENTER,
-                        crate::map::markers::badge_text(count),
-                        egui::FontId::proportional(11.0),
-                        egui::Color32::WHITE,
-                    );
+                if show_markers {
+                    let stroke_color = scaled_alpha(egui::Color32::WHITE, markers_opacity);
+                    if count == 1 {
+                        painter.circle_filled(
+                            center,
+                            4.5,
+                            scaled_alpha(egui::Color32::from_rgb(24, 24, 28), markers_opacity),
+                        );
+                        painter.circle_stroke(center, 4.5, egui::Stroke::new(1.4, stroke_color));
+                    } else {
+                        let label = crate::map::markers::badge_text(count);
+                        let fill = egui::Color32::from_rgba_unmultiplied(
+                            24,
+                            24,
+                            28,
+                            (242.0 * markers_opacity).round() as u8,
+                        );
+                        if label.len() >= 3 {
+                            // Short stadium pill so `99+` clears the stroke.
+                            let badge_rect = egui::Rect::from_center_size(center, badge_size);
+                            let corner = badge_rect.height() / 2.0;
+                            painter.rect_filled(badge_rect, corner, fill);
+                            painter.rect_stroke(
+                                badge_rect,
+                                corner,
+                                egui::Stroke::new(1.75, stroke_color),
+                                egui::StrokeKind::Inside,
+                            );
+                        } else {
+                            painter.circle_filled(center, radius, fill);
+                            painter.circle_stroke(
+                                center,
+                                radius,
+                                egui::Stroke::new(1.75, stroke_color),
+                            );
+                        }
+                        painter.text(
+                            center,
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            egui::FontId::proportional(11.0),
+                            stroke_color,
+                        );
+                    }
                 }
                 if bucket.contains_current {
-                    painter.circle_stroke(
+                    badge_ring(
+                        painter,
                         center,
-                        radius + 3.0,
+                        badge_size,
+                        3.0,
                         egui::Stroke::new(2.0, egui::Color32::from_rgb(88, 166, 255)),
                     );
                 }
                 if is_hovered && !is_pinned {
                     // Bright double ring so the hovered pin is unmistakable
                     // against busy basemap tiles (matches the preview card).
-                    let outer = if count == 1 { 13.5 } else { radius + 4.0 };
-                    painter.circle_stroke(
+                    // Expands are relative to the badge size: dots get the
+                    // wide 13.5px ring, badges sit 4px / 1px outside.
+                    let (outer_expand, inner_expand) =
+                        if count == 1 { (9.0, 6.0) } else { (4.0, 1.0) };
+                    badge_ring(
+                        painter,
                         center,
-                        outer,
+                        badge_size,
+                        outer_expand,
                         egui::Stroke::new(2.5, egui::Color32::from_rgb(0, 210, 255)),
                     );
-                    painter.circle_stroke(
+                    badge_ring(
+                        painter,
                         center,
-                        outer - 3.0,
+                        badge_size,
+                        inner_expand,
                         egui::Stroke::new(1.8, egui::Color32::from_rgb(255, 190, 0)),
                     );
                 }
@@ -1232,6 +1374,15 @@ impl App {
                 }
             }
         });
+
+        // Drill-down queued by a hotspot click in Auto at zoom <= 11:
+        // center on the bucket and zoom to 13.5 so the individual
+        // badges fade in (markers_opacity is 1.0 there in Auto).
+        if let Some(anchor) = drill_target {
+            let (lat, lon) = mercator_to_latlon(anchor);
+            state.center_on(lat, lon);
+            let _ = state.memory.set_zoom(13.5);
+        }
 
         if show_empty {
             egui::Area::new(egui::Id::unique("map-empty"))
