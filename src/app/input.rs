@@ -326,6 +326,9 @@ impl App {
     }
 
     fn delete_path(&mut self, path: PathBuf) {
+        if !self.deletes_in_flight.insert(path.clone()) {
+            return; // already being recycled
+        }
         let name = path
             .file_name()
             .unwrap_or_default()
@@ -344,6 +347,7 @@ impl App {
         name: String,
         result: anyhow::Result<()>,
     ) {
+        self.deletes_in_flight.remove(&path);
         match result {
             Ok(()) => {
                 self.photos.remove(&path);
@@ -361,10 +365,13 @@ impl App {
                     self.animation = None;
                 }
 
-                if let Some(index) = self.nav.index_of(&path) {
-                    self.nav.set_current(index);
-                    self.nav.remove_current();
-                }
+                // Remove by index, preserving the current photo's identity
+                // when the user navigated away while the delete ran; only
+                // a removed current photo advances the view (below).
+                let current_removed = self
+                    .nav
+                    .index_of(&path)
+                    .is_some_and(|index| self.nav.remove_at(index));
 
                 self.toast = Some(Toast {
                     text: format!("Moved {name} to the Recycle Bin"),
@@ -374,7 +381,7 @@ impl App {
 
                 if self.nav.is_empty() {
                     self.quit_requested = true;
-                } else {
+                } else if current_removed {
                     self.on_current_changed();
                 }
             }

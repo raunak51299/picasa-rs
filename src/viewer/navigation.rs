@@ -173,16 +173,45 @@ impl Navigation {
         }
 
         let removed = self.paths.remove(self.current);
+        self.rebuild_index();
+        if self.current >= self.paths.len() {
+            self.current = self.paths.len().saturating_sub(1);
+        }
+        Some(removed)
+    }
+
+    /// Remove the image at `index` wherever it sits, preserving the
+    /// current photo's identity when the removed image is not current
+    /// (its index just shifts). Returns true when the current photo
+    /// itself was removed and the selection advanced to its successor
+    /// (or the new last image).
+    pub fn remove_at(&mut self, index: usize) -> bool {
+        if index >= self.paths.len() {
+            return false;
+        }
+        let was_current = index == self.current;
+        self.paths.remove(index);
+        self.rebuild_index();
+        if was_current {
+            if self.current >= self.paths.len() {
+                self.current = self.paths.len().saturating_sub(1);
+            }
+            true
+        } else {
+            if index < self.current {
+                self.current -= 1;
+            }
+            false
+        }
+    }
+
+    fn rebuild_index(&mut self) {
         self.index_by_path = self
             .paths
             .iter()
             .enumerate()
             .map(|(index, path)| (path.clone(), index))
             .collect();
-        if self.current >= self.paths.len() {
-            self.current = self.paths.len().saturating_sub(1);
-        }
-        Some(removed)
     }
 }
 
@@ -242,7 +271,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 
 #[cfg(test)]
 mod tests {
-    use super::{Navigation, list_images, natural_cmp};
+    use super::{Navigation, from_paths, list_images, natural_cmp};
     use std::cmp::Ordering;
     use std::collections::HashMap;
     use std::fs;
@@ -339,6 +368,31 @@ mod tests {
         assert_eq!(navigation.remove_current(), Some(PathBuf::from("a.jpg")));
         assert_eq!(navigation.current_path(), None);
         assert_eq!(navigation.remove_current(), None);
+    }
+
+    #[test]
+    fn remove_at_preserves_current_identity_unless_removing_it() {
+        let mut navigation = from_paths(
+            ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            2,
+        );
+        // Before the current photo: identity unchanged, index shifts down.
+        assert!(!navigation.remove_at(0));
+        assert_eq!(navigation.current_path(), Some(Path::new("c.jpg")));
+        assert_eq!(navigation.current(), 1);
+        // After the current photo: nothing changes.
+        assert!(!navigation.remove_at(2));
+        assert_eq!(navigation.current_path(), Some(Path::new("c.jpg")));
+        // The current photo itself (now the last one): selection falls
+        // back to the new last image.
+        assert!(navigation.remove_at(1));
+        assert_eq!(navigation.current_path(), Some(Path::new("b.jpg")));
+        // Out of range: no-op.
+        assert!(!navigation.remove_at(99));
+        assert_eq!(navigation.len(), 1);
     }
 
     #[test]

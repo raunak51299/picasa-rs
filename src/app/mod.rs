@@ -236,6 +236,9 @@ pub struct App {
     toast: Option<Toast>,
     toast_visible: bool,
     pending_delete: Option<PathBuf>,
+    /// Deletes with a recycle operation in flight; a second Delete for
+    /// the same path must not spawn a duplicate shell operation.
+    deletes_in_flight: HashSet<PathBuf>,
     show_info: bool,
     photo_info: Option<PhotoInfo>,
     show_share: bool,
@@ -449,6 +452,7 @@ impl App {
             toast: None,
             toast_visible: false,
             pending_delete: None,
+            deletes_in_flight: HashSet::new(),
             show_info: false,
             photo_info: None,
             show_share: false,
