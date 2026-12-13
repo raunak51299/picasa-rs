@@ -1,6 +1,5 @@
 //! Parallel header-only EXIF scanner: walk, parse GPS/DateTime/Orientation
 //! from headers (never decode pixels), stream batches to the UI thread.
-#![allow(dead_code)] // consumed by MapState (map/mod.rs) from Task 8; remove then
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;

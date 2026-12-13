@@ -66,14 +66,6 @@ pub fn histogram_range(index: &SpatialIndex, lo: i64, hi: i64) -> Vec<u32> {
     bins
 }
 
-/// 120-bin histogram over the index's full timestamp range.
-/// Empty index -> zero bins and `(0, 0)`; a single timestamp -> all in
-/// bin 0 with a degenerate `(ts, ts)` range.
-pub fn histogram(index: &SpatialIndex) -> (Vec<u32>, (i64, i64)) {
-    let full = full_range(index);
-    (histogram_range(index, full.0, full.1), full)
-}
-
 /// Normalize a range into `full` (swap ends, clamp inside).
 fn clamp_into(range: (i64, i64), full: (i64, i64)) -> (i64, i64) {
     let (mut start, mut end) = range;
@@ -200,7 +192,7 @@ mod tests {
     use crate::map::spatial::{GeoPhoto, SpatialIndex, latlon_to_mercator};
 
     use super::{
-        HISTOGRAM_BINS, clamp_time_range, histogram, histogram_range, pan_axis, selection_outside,
+        HISTOGRAM_BINS, clamp_time_range, full_range, histogram_range, pan_axis, selection_outside,
         wheel_factor, zoom_axis,
     };
 
@@ -225,7 +217,9 @@ mod tests {
 
     #[test]
     fn histogram_empty_is_zero_bins_and_origin_range() {
-        let (bins, full) = histogram(&SpatialIndex::new());
+        let index = SpatialIndex::new();
+        let full = full_range(&index);
+        let bins = histogram_range(&index, full.0, full.1);
         assert_eq!(bins.len(), HISTOGRAM_BINS);
         assert!(bins.iter().all(|&n| n == 0));
         assert_eq!(full, (0, 0));
@@ -233,7 +227,9 @@ mod tests {
 
     #[test]
     fn histogram_bins_min_max_and_middle() {
-        let (bins, full) = histogram(&index_with(&[0, 60, 119, 120, 240]));
+        let index = index_with(&[0, 60, 119, 120, 240]);
+        let full = full_range(&index);
+        let bins = histogram_range(&index, full.0, full.1);
         assert_eq!(full, (0, 240));
         // span 240 over 120 bins = 2s per bin
         assert_eq!(bins[0], 1, "ts=0 in first bin");
@@ -246,7 +242,9 @@ mod tests {
 
     #[test]
     fn histogram_single_photo() {
-        let (bins, full) = histogram(&index_with(&[42]));
+        let index = index_with(&[42]);
+        let full = full_range(&index);
+        let bins = histogram_range(&index, full.0, full.1);
         assert_eq!(full, (42, 42));
         assert_eq!(bins.iter().sum::<u32>(), 1);
         assert_eq!(bins[0], 1);

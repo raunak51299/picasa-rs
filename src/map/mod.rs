@@ -1,6 +1,5 @@
 //! GPS density map: lazy-initialized on first switch to Map mode.
 //! Nothing in this module runs at photo-viewer startup.
-#![allow(dead_code)] // fields consumed incrementally by Tasks 9-13; remove then
 
 pub mod cache;
 pub mod heatmap;
@@ -112,7 +111,6 @@ pub enum MapStatus {
 pub struct ScanHandle {
     pub rx: mpsc::Receiver<ScanMsg>,
     pub cancel: Arc<AtomicBool>,
-    pub generation: u64,
     pub root: PathBuf,
     pub started: Instant,
     /// Scanner thread; joined on explicit cancellation so a superseded
@@ -286,10 +284,6 @@ impl MapState {
         }
     }
 
-    pub fn is_scanning(&self) -> bool {
-        self.scan.is_some()
-    }
-
     pub fn start_scan(
         &mut self,
         root: PathBuf,
@@ -330,7 +324,6 @@ impl MapState {
         self.scan = Some(ScanHandle {
             rx,
             cancel,
-            generation,
             root,
             started: Instant::now(),
             thread,
@@ -624,7 +617,6 @@ mod tests {
         state.scan = Some(ScanHandle {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
-            generation: 1,
             root: PathBuf::from("photos"),
             started: std::time::Instant::now(),
             thread: None,
@@ -645,7 +637,7 @@ mod tests {
         assert_eq!(state.index.len(), 2);
         assert_eq!(state.time_range, (100, 300));
         assert!(state.scan_completed);
-        assert!(!state.is_scanning());
+        assert!(state.scan.is_none());
     }
 
     #[test]
@@ -661,7 +653,6 @@ mod tests {
         state.scan = Some(ScanHandle {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
-            generation: 1,
             root: PathBuf::from("photos"),
             started: std::time::Instant::now(),
             thread: None,
@@ -693,14 +684,13 @@ mod tests {
         state.scan = Some(ScanHandle {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
-            generation: 1,
             root: PathBuf::from("photos"),
             started: std::time::Instant::now(),
             thread: None,
         });
         state.status = super::MapStatus::Scanning { done: 0, total: 0 };
         let _ = state.poll_scan();
-        assert!(!state.is_scanning());
+        assert!(state.scan.is_none());
         assert!(matches!(state.status, super::MapStatus::Failed(_)));
     }
 

@@ -33,7 +33,6 @@ pub struct Preferences {
     pub slideshow_interval: Duration,
     pub scrim_opacity: f32,
     pub confirm_delete: bool,
-    #[allow(dead_code)] // read by MapState from Task 8
     pub map_include_subfolders: bool,
 }
 

@@ -1,5 +1,4 @@
 //! Web Mercator projection and the rstar spatial index over geotagged photos.
-#![allow(dead_code)] // consumed by MapState (map/mod.rs) from Task 8; remove then
 
 use std::path::PathBuf;
 
@@ -32,19 +31,6 @@ pub fn latlon_to_mercator(lat: f64, lon: f64) -> [f64; 2] {
     let lat_rad = lat.to_radians();
     let y = (1.0 - ((lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI)) / 2.0;
     [x, y]
-}
-
-/// Mercator radius corresponding to `radius_px` screen pixels across a
-/// viewport spanning `bounds` (x span used; y span scales identically in
-/// Web Mercator at a given zoom). Degenerate widths fall back to 1 px.
-pub fn hover_radius_mercator(
-    bounds_min: [f64; 2],
-    bounds_max: [f64; 2],
-    rect_width_px: f32,
-    radius_px: f32,
-) -> f64 {
-    let span = (bounds_max[0] - bounds_min[0]).abs();
-    span * f64::from(radius_px) / f64::from(rect_width_px.max(1.0))
 }
 
 pub fn mercator_to_latlon(p: [f64; 2]) -> (f64, f64) {
@@ -150,33 +136,6 @@ impl SpatialIndex {
         hits
     }
 
-    /// Nearest photos to `point` within `radius` (mercator units), nearest
-    /// first; equal distances break ties by path so stacks are stable.
-    pub fn query_nearest_stack(&self, point: [f64; 2], radius: f64, range: (i64, i64)) -> Vec<u32> {
-        let envelope = rect(
-            [point[0] - radius, point[1] - radius],
-            [point[0] + radius, point[1] + radius],
-        );
-        let mut hits: Vec<u32> = self
-            .tree
-            .locate_in_envelope(&envelope)
-            .filter(|entry| self.in_range(entry.index, range))
-            .map(|entry| entry.index)
-            .collect();
-        hits.sort_by(|&a, &b| {
-            let dist = |index: u32| {
-                let p = self.photos[index as usize].mercator;
-                (p[0] - point[0]).powi(2) + (p[1] - point[1]).powi(2)
-            };
-            dist(a).total_cmp(&dist(b)).then_with(|| {
-                self.photos[a as usize]
-                    .path
-                    .cmp(&self.photos[b as usize].path)
-            })
-        });
-        hits
-    }
-
     pub fn query_box(&self, min: [f64; 2], max: [f64; 2], range: (i64, i64)) -> Vec<PathBuf> {
         self.query_viewport(min, max, range)
             .into_iter()
@@ -195,9 +154,7 @@ impl Default for SpatialIndex {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{
-        GeoPhoto, SpatialIndex, hover_radius_mercator, latlon_to_mercator, mercator_to_latlon,
-    };
+    use super::{GeoPhoto, SpatialIndex, latlon_to_mercator, mercator_to_latlon};
 
     fn photo(name: &str, lat: f64, lon: f64, timestamp: i64) -> GeoPhoto {
         GeoPhoto {
@@ -264,30 +221,6 @@ mod tests {
     }
 
     #[test]
-    fn nearest_stack_orders_by_distance_then_path() {
-        let index = sample_index();
-        let point = latlon_to_mercator(51.5074, -0.1278);
-        let stack = index.query_nearest_stack(point, 0.01, (0, 1000));
-        assert_eq!(stack.len(), 2);
-        // Identical coordinates: path tie-break is deterministic.
-        assert_eq!(
-            index.photos()[stack[0] as usize].path,
-            PathBuf::from("london.jpg")
-        );
-        assert_eq!(
-            index.photos()[stack[1] as usize].path,
-            PathBuf::from("london2.jpg")
-        );
-        // Radius cutoff far from everything.
-        let nowhere = latlon_to_mercator(0.0, 0.0);
-        assert!(
-            index
-                .query_nearest_stack(nowhere, 0.001, (0, 1000))
-                .is_empty()
-        );
-    }
-
-    #[test]
     fn box_query_returns_paths_in_index_order() {
         let index = sample_index();
         let min = latlon_to_mercator(40.0, -10.0);
@@ -304,22 +237,15 @@ mod tests {
     }
 
     #[test]
-    fn hover_radius_scales_with_viewport_span() {
-        // 0.2 mercator across 1000 px -> 12 px is 0.0024 mercator units.
-        let r = hover_radius_mercator([0.4, 0.4], [0.6, 0.6], 1000.0, 12.0);
-        assert!((r - 0.0024).abs() < 1e-12, "radius {r}");
-        // Degenerate widths never produce inf/NaN.
-        let zero = hover_radius_mercator([0.4, 0.4], [0.6, 0.6], 0.0, 12.0);
-        assert!(zero.is_finite() && zero > 0.0);
-    }
-
-    #[test]
     fn bulk_rebuild_preserves_queries() {
         let mut index = sample_index();
-        let point = latlon_to_mercator(51.5074, -0.1278);
-        let before = index.query_nearest_stack(point, 0.01, (0, 1000));
+        let min = latlon_to_mercator(40.0, -10.0);
+        let max = latlon_to_mercator(55.0, 20.0);
+        let bounds = [min[0], max[1]];
+        let bounds_max = [max[0], min[1]];
+        let before = index.query_box(bounds, bounds_max, (0, 1000));
         index.bulk_rebuild();
-        assert_eq!(index.query_nearest_stack(point, 0.01, (0, 1000)), before);
+        assert_eq!(index.query_box(bounds, bounds_max, (0, 1000)), before);
         assert_eq!(index.len(), 4);
     }
 }

@@ -783,7 +783,6 @@ impl App {
     }
 
     /// Current folder listing as owned paths (for map scope intersection).
-    #[allow(dead_code)] // consumed via apply_map_filter_scope (Tasks 11/13)
     pub(crate) fn nav_path_list(&self) -> Vec<PathBuf> {
         (0..self.nav.len())
             .filter_map(|index| self.nav.path(index).map(Path::to_path_buf))
@@ -885,7 +884,6 @@ impl App {
     /// Hand a map photo off to the viewer and switch back to Photo mode.
     /// In-listing photos just become current; others go through the normal
     /// folder-open machinery (which re-roots the map on completion).
-    #[allow(dead_code)] // called from the map panel (Task 9)
     pub(crate) fn open_map_photo(&mut self, path: PathBuf) {
         self.view_mode = ViewMode::Photo;
         if let Some(index) = self.nav.index_of(&path) {

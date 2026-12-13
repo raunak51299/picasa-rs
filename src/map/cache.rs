@@ -31,7 +31,6 @@ const MAX_ENTRIES: u64 = 1_000_000;
 /// Smallest possible encoded entry (path len + size + mtime + tag = 4 B).
 const MIN_ENTRY_BYTES: u64 = 4;
 
-#[allow(dead_code)] // consumed by the scanner (map/scanner.rs)
 pub const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Cap for the on-disk tile cache (`%LOCALAPPDATA%\picasa-rs\tiles\`):
@@ -106,7 +105,6 @@ pub fn spawn_tile_cache_cleanup(dir: PathBuf) -> Option<std::thread::JoinHandle<
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[allow(dead_code)] // consumed by the scanner (map/scanner.rs)
 pub struct GeoData {
     pub lat: f64,
     pub lon: f64,
@@ -115,7 +113,6 @@ pub struct GeoData {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[allow(dead_code)] // consumed by the scanner (map/scanner.rs)
 pub struct CacheEntry {
     pub path: PathBuf,
     pub file_size: u64,
@@ -126,7 +123,6 @@ pub struct CacheEntry {
 
 /// `%LOCALAPPDATA%\picasa-rs\gps_cache.bin`, falling back to the Roaming
 /// `%APPDATA%` root when LOCALAPPDATA is unavailable.
-#[allow(dead_code)] // consumed by the scanner (map/scanner.rs)
 pub fn cache_file_path() -> Option<PathBuf> {
     for variable in ["LOCALAPPDATA", "APPDATA"] {
         if let Some(base) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
@@ -252,7 +248,6 @@ fn load_inner(path: &Path) -> Result<HashMap<PathBuf, CacheEntry>> {
 
 /// Load the cache, falling back to empty (with a warning) on any failure —
 /// a corrupt cache must never block photo viewing.
-#[allow(dead_code)] // consumed by the scanner (map/scanner.rs)
 pub fn load_cache(path: &Path) -> HashMap<PathBuf, CacheEntry> {
     match load_inner(path) {
         Ok(entries) => entries,
@@ -265,7 +260,6 @@ pub fn load_cache(path: &Path) -> HashMap<PathBuf, CacheEntry> {
 
 /// Atomically write the whole cache (tmp file + sync + rename, the
 /// `preferences` save pattern) so a crash never truncates it.
-#[allow(dead_code)] // consumed by the scanner (map/scanner.rs)
 pub fn save_cache(path: &Path, entries: &HashMap<PathBuf, CacheEntry>) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
