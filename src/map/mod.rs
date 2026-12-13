@@ -427,7 +427,7 @@ impl MapState {
 
     /// Store a decoded hover thumbnail as an egui texture (cap with
     /// insertion-order eviction). Consumes the `thumb_wanted` marker.
-    pub fn insert_map_thumb(&mut self, thumb: Thumbnail, ctx: &egui::Context) {
+    pub fn insert_map_thumb(&mut self, thumb: &Thumbnail, ctx: &egui::Context) {
         let path = thumb.path.clone();
         if self.map_thumbs.contains_key(&path) {
             self.thumb_order.retain(|p| p != &path);

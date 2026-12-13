@@ -1771,6 +1771,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.failed_full
                     .insert(path, "loading timed out".to_string());
             }
+            // A timed-out first photo must also open the startup gate, or
+            // deferred thumbnails/prefetches stay wedged behind it.
+            if !self.startup_photo_presented {
+                self.flush_deferred_loader_events();
+            }
             if let Some(window) = &self.window {
                 window.request_redraw();
             }

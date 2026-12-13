@@ -50,6 +50,17 @@ impl App {
         }
     }
 
+    /// End the startup deferral phase and replay everything it held back.
+    /// Called when the first photo presents, when it errors, and when its
+    /// load times out — otherwise a failed first photo wedges the gate.
+    pub(super) fn flush_deferred_loader_events(&mut self) {
+        self.startup_photo_presented = true;
+        let deferred = std::mem::take(&mut self.deferred_loader_events);
+        for event in deferred {
+            self.on_loader_event(event);
+        }
+    }
+
     pub(super) fn on_loader_event(&mut self, event: LoaderEvent) {
         let event_path = match &event {
             LoaderEvent::Full(full) => &full.path,
@@ -60,23 +71,29 @@ impl App {
         // Map hover thumbnails route before the nav-index gate below: they
         // are requested by path and may belong to photos outside the
         // current folder listing (recursive scans), which the gate would
-        // otherwise drop as stale-index events.
-        let map_thumb_path = match &event {
-            LoaderEvent::Thumb(thumb) => Some(thumb.path.clone()),
-            LoaderEvent::Error { path, kind, .. } | LoaderEvent::Stale { path, kind, .. }
-                if *kind == crate::loader::JobKind::Thumb =>
-            {
-                Some(path.clone())
-            }
-            _ => None,
-        };
-        if let Some(path) = map_thumb_path
+        // otherwise drop as stale-index events. This is a fan-out, not an
+        // exclusive route: after serving the map we fall through so a
+        // listed photo also lands in the filmstrip caches below (and a
+        // filmstrip-relevant error/stale still marks/reports there); an
+        // unlisted photo is then dropped by the index gate as before.
+        let is_thumb_event = matches!(&event, LoaderEvent::Thumb(_))
+            || matches!(
+                &event,
+                LoaderEvent::Error {
+                    kind: crate::loader::JobKind::Thumb,
+                    ..
+                } | LoaderEvent::Stale {
+                    kind: crate::loader::JobKind::Thumb,
+                    ..
+                }
+            );
+        if is_thumb_event
             && self
                 .map_state
                 .as_ref()
-                .is_some_and(|state| state.thumb_wanted.contains(&path))
+                .is_some_and(|state| state.thumb_wanted.contains(event_path))
         {
-            match event {
+            match &event {
                 LoaderEvent::Thumb(thumb) => {
                     let ctx = self.egui_ctx.clone();
                     if let Some(state) = &mut self.map_state {
@@ -85,12 +102,11 @@ impl App {
                 }
                 LoaderEvent::Error { path, .. } | LoaderEvent::Stale { path, .. } => {
                     if let Some(state) = &mut self.map_state {
-                        state.thumb_wanted.remove(&path);
+                        state.thumb_wanted.remove(path);
                     }
                 }
                 _ => {}
             }
-            return;
         }
         // The listing may have been rebuilt while this job was in flight
         // (drop/F5/delete), shifting indices. Always resolve the event's
@@ -197,6 +213,7 @@ impl App {
                     self.no_animation.insert(animation.path);
                     return;
                 }
+                self.failed_animation.remove(&animation.path);
                 self.start_animation(animation);
             }
             LoaderEvent::Error {
@@ -206,45 +223,68 @@ impl App {
                 ..
             } => {
                 let is_current = index == self.nav.current();
-                match kind {
-                    crate::loader::JobKind::Full => {
-                        if is_current {
-                            let name = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_string();
-                            self.toast = Some(Toast {
-                                text: truncate(&format!("Could not open {name}: {message}"), 150),
-                                until: Instant::now() + TOAST_DURATION,
-                            });
-                            // Keep the error card on screen rather than
-                            // presenting an empty backdrop.
-                            self.camera.clear_image();
+                // A superseded concurrent decode may error after the
+                // winner already landed; don't let it poison that success.
+                let already_resolved = error_already_resolved(
+                    kind,
+                    self.photos.contains_key(&path),
+                    self.thumbs.contains_key(&path),
+                    self.animation
+                        .as_ref()
+                        .is_some_and(|playback| playback.path() == path.as_path()),
+                );
+                let end_startup =
+                    ends_startup_on_error(kind, is_current, self.startup_photo_presented);
+                if !already_resolved {
+                    match kind {
+                        crate::loader::JobKind::Full => {
+                            if is_current {
+                                let name = path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_string();
+                                self.toast = Some(Toast {
+                                    text: truncate(
+                                        &format!("Could not open {name}: {message}"),
+                                        150,
+                                    ),
+                                    until: Instant::now() + TOAST_DURATION,
+                                });
+                                // Keep the error card on screen rather than
+                                // presenting an empty backdrop.
+                                self.camera.clear_image();
+                            }
+                            self.failed_full.insert(path, message);
                         }
-                        self.failed_full.insert(path, message);
-                    }
-                    crate::loader::JobKind::Thumb => {
-                        if self.is_thumb_relevant(index) {
-                            self.failed_thumb.insert(path);
+                        crate::loader::JobKind::Thumb => {
+                            if self.is_thumb_relevant(index) {
+                                self.failed_thumb.insert(path);
+                            }
                         }
-                    }
-                    crate::loader::JobKind::Animation => {
-                        self.failed_animation.insert(path.clone());
-                        if is_current {
-                            let name = path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_string();
-                            self.toast = Some(Toast {
-                                text: truncate(&format!("Could not play {name}: {message}"), 150),
-                                until: Instant::now() + TOAST_DURATION,
-                            });
+                        crate::loader::JobKind::Animation => {
+                            self.failed_animation.insert(path.clone());
+                            if is_current {
+                                let name = path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .to_string();
+                                self.toast = Some(Toast {
+                                    text: truncate(
+                                        &format!("Could not play {name}: {message}"),
+                                        150,
+                                    ),
+                                    until: Instant::now() + TOAST_DURATION,
+                                });
+                            }
                         }
                     }
                 }
                 self.request_window();
+                if end_startup {
+                    self.flush_deferred_loader_events();
+                }
             }
             LoaderEvent::Stale { path, kind, .. } => {
                 log::trace!("skipped stale job for {}", path.display());
@@ -268,5 +308,43 @@ impl App {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::JobKind;
+
+    #[test]
+    fn only_the_matching_success_suppresses_an_error() {
+        // (full_cached, thumb_cached, animation_playing)
+        assert!(error_already_resolved(JobKind::Full, true, false, false));
+        assert!(error_already_resolved(JobKind::Thumb, false, true, false));
+        assert!(error_already_resolved(
+            JobKind::Animation,
+            false,
+            false,
+            true
+        ));
+        // A success of a different kind must not suppress the error.
+        assert!(!error_already_resolved(JobKind::Full, false, true, true));
+        assert!(!error_already_resolved(JobKind::Thumb, true, false, true));
+        assert!(!error_already_resolved(
+            JobKind::Animation,
+            true,
+            true,
+            false
+        ));
+        assert!(!error_already_resolved(JobKind::Full, false, false, false));
+    }
+
+    #[test]
+    fn startup_ends_only_on_current_full_error_before_presenting() {
+        assert!(ends_startup_on_error(JobKind::Full, true, false));
+        assert!(!ends_startup_on_error(JobKind::Full, false, false));
+        assert!(!ends_startup_on_error(JobKind::Full, true, true));
+        assert!(!ends_startup_on_error(JobKind::Thumb, true, false));
+        assert!(!ends_startup_on_error(JobKind::Animation, true, false));
     }
 }

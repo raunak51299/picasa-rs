@@ -55,9 +55,7 @@ fn compile_gnu(root: &Path, out: &Path, rc: &Path) {
     };
 
     if !status.success() {
-        println!(
-            "cargo:warning=windres failed with {status}; building without the embedded icon"
-        );
+        println!("cargo:warning=windres failed with {status}; building without the embedded icon");
         return;
     }
     println!("cargo:rustc-link-arg={}", object.display());
@@ -94,9 +92,7 @@ fn compile_msvc(root: &Path, out: &Path, rc: &Path) {
     };
 
     if !status.success() {
-        println!(
-            "cargo:warning=rc.exe failed with {status}; building without the embedded icon"
-        );
+        println!("cargo:warning=rc.exe failed with {status}; building without the embedded icon");
         return;
     }
     println!("cargo:rustc-link-arg={}", resource.display());
