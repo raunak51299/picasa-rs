@@ -441,7 +441,6 @@ impl Loader {
     /// Thumbnail for a map hover preview: requested by path with no folder
     /// index, so it is never stale and dedups against filmstrip requests
     /// for the same path through the shared claim map.
-    #[allow(dead_code)] // consumed by the map hover card (Task 12)
     pub fn request_map_thumb(&self, path: &Path, priority: u8) {
         self.request(path, MAP_THUMB_INDEX, JobKind::Thumb, priority);
     }

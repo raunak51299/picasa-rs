@@ -19,6 +19,17 @@ fn timeline_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
+/// `YYYY-MM-DD HH:MM` for hover-card timestamps (naive, as-if-UTC).
+fn format_unix_datetime(timestamp: i64) -> String {
+    let secs = timestamp.rem_euclid(86_400);
+    format!(
+        "{} {:02}:{:02}",
+        crate::info::format_unix_date(timestamp),
+        secs / 3_600,
+        (secs % 3_600) / 60
+    )
+}
+
 fn status_text(status: &MapStatus, geotagged: usize) -> String {
     match status {
         MapStatus::Idle => "Ready".to_string(),
@@ -387,6 +398,11 @@ impl App {
             .my_position
             .map(|(lat, lon)| lon_lat(lon, lat))
             .unwrap_or_else(|| lon_lat(0.0, 20.0));
+        enum MenuAction {
+            GoogleMaps,
+            CopyCoords,
+        }
+        let mut menu_action: Option<(MenuAction, PathBuf)> = None;
         let mut clicked: Option<PathBuf> = None;
         Map::new(
             Some(tiles as &mut dyn walkers::Tiles),
@@ -442,8 +458,17 @@ impl App {
             }
 
             // Hover stack (nearest within ~12 px), index preserved while
-            // the stack identity is unchanged.
-            if let Some(pos) = response.hover_pos().filter(|pos| rect.contains(*pos)) {
+            // the stack identity is unchanged. While the pointer is over
+            // the preview card or a context menu is open, the stack is
+            // kept alive instead of being re-queried/cleared.
+            let pointer_pos = ui.input(|input| input.pointer.latest_pos());
+            let over_card = pointer_pos.is_some_and(|pos| {
+                state
+                    .hover_card_rect
+                    .is_some_and(|card_rect| card_rect.contains(pos))
+            });
+            if !over_card && let Some(pos) = response.hover_pos().filter(|pos| rect.contains(*pos))
+            {
                 let geo = projector.unproject(pos.to_vec2());
                 let point = latlon_to_mercator(geo.y(), geo.x());
                 let radius = hover_radius_mercator(min, max, rect.width(), 12.0);
@@ -454,8 +479,14 @@ impl App {
                     .map(|i| state.index.photos()[i as usize].path.clone())
                     .collect();
                 if stack.is_empty() {
-                    state.hover = None;
+                    // Grace frames: keep the last stack briefly while
+                    // the pointer travels (e.g. dot -> top-right card).
+                    state.hover_miss_frames = state.hover_miss_frames.saturating_add(1);
+                    if state.hover_miss_frames > 90 {
+                        state.hover = None;
+                    }
                 } else {
+                    state.hover_miss_frames = 0;
                     let keep = match &state.hover {
                         Some(hover) if hover.stack == stack => hover.index.min(stack.len() - 1),
                         _ => 0,
@@ -463,7 +494,14 @@ impl App {
                     state.hover = Some(crate::map::HoverState { stack, index: keep });
                 }
             } else if state.box_drag.is_none() {
-                state.hover = None;
+                if over_card || state.context_menu_open {
+                    state.hover_miss_frames = 0;
+                } else {
+                    state.hover_miss_frames = state.hover_miss_frames.saturating_add(1);
+                    if state.hover_miss_frames > 90 {
+                        state.hover = None;
+                    }
+                }
             }
 
             // Click = press/release within 5 px (a pan drag must not open).
@@ -526,6 +564,27 @@ impl App {
                     );
                 }
             }
+
+            // Right-click menu on the displayed photo (egui owns popup
+            // placement/dismissal). No stack -> no menu.
+            let displayed = state.hover.as_ref().and_then(|hover| {
+                hover
+                    .stack
+                    .get(hover.index)
+                    .cloned()
+                    .map(|path| (path, hover.index, hover.stack.len()))
+            });
+            if let Some((path, _, _)) = displayed {
+                response.context_menu(|ui| {
+                    if ui.button("Open in Google Maps").clicked() {
+                        menu_action = Some((MenuAction::GoogleMaps, path.clone()));
+                    }
+                    if ui.button("Copy coordinates").clicked() {
+                        menu_action = Some((MenuAction::CopyCoords, path.clone()));
+                    }
+                });
+            }
+            state.context_menu_open = response.context_menu_opened();
         });
 
         if show_empty {
@@ -564,7 +623,189 @@ impl App {
                 });
         }
 
-        if let Some(path) = clicked {
+        // Hover preview snapshot: clone everything the top-right card
+        // (and the context-menu actions) need, then drop the state
+        // borrow so the loader/`&mut self` calls below are free to run.
+        struct HoverSnapshot {
+            path: PathBuf,
+            timestamp: i64,
+            texture: Option<egui::TextureHandle>,
+            stack_len: usize,
+            index: usize,
+        }
+        let hover_snapshot = state.hover.as_ref().and_then(|hover| {
+            let path = hover.stack.get(hover.index)?.clone();
+            let photo = state
+                .index
+                .photos()
+                .iter()
+                .find(|p| p.path.as_path() == path.as_path())?;
+            Some(HoverSnapshot {
+                texture: state.map_thumbs.get(&path).cloned(),
+                timestamp: photo.timestamp,
+                path,
+                stack_len: hover.stack.len(),
+                index: hover.index,
+            })
+        });
+        let mut card_clicked: Option<PathBuf> = None;
+        let wants_thumb = match &hover_snapshot {
+            Some(snap)
+                if snap.texture.is_none()
+                    && state.hover_thumb_path.as_deref() != Some(snap.path.as_path())
+                    && !state.map_thumbs.contains_key(&snap.path) =>
+            {
+                Some(snap.path.clone())
+            }
+            _ => None,
+        };
+        let menu_photo = menu_action.as_ref().and_then(|(action, path)| {
+            let photo = state
+                .index
+                .photos()
+                .iter()
+                .find(|p| p.path.as_path() == path.as_path())?;
+            Some((
+                match action {
+                    MenuAction::GoogleMaps => 0,
+                    MenuAction::CopyCoords => 1,
+                },
+                photo.lat,
+                photo.lon,
+            ))
+        });
+        // Last uses of `state` above end its borrow (NLL); request the
+        // preview thumbnail through fresh field borrows.
+        if let Some(path) = wants_thumb {
+            let mut request = false;
+            if let Some(mstate) = &mut self.map_state {
+                mstate.thumb_wanted.insert(path.clone());
+                mstate.hover_thumb_path = Some(path.clone());
+                request = true;
+            }
+            if request && let Some(loader) = &self.loader {
+                loader.request_map_thumb(&path, 2);
+            }
+        }
+
+        if hover_snapshot.is_none()
+            && let Some(mstate) = &mut self.map_state
+        {
+            mstate.hover_card_rect = None;
+            mstate.context_menu_open = false;
+        }
+
+        // Hover preview card, fixed top-right (gpspix-style): hovering
+        // only previews; clicking the dot (or the card) opens the photo.
+        let mut card_rect: Option<egui::Rect> = None;
+        if let Some(snap) = &hover_snapshot {
+            let card_w = (ui.ctx().viewport_rect().width() - 20.0).clamp(160.0, 300.0);
+            egui::Area::new(egui::Id::unique("map-hover-card"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-10.0, 38.0))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(card_w);
+                    let frame_response = egui::Frame::NONE
+                        .fill(egui::Color32::from_rgba_unmultiplied(24, 24, 30, 210))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)))
+                        .inner_margin(egui::Margin::symmetric(8, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(card_w - 16.0);
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(card_w - 16.0, 180.0),
+                                egui::Sense::click(),
+                            );
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(30, 30, 36));
+                            if let Some(texture) = &snap.texture {
+                                let texture_size = texture.size_vec2();
+                                let scale = ((rect.width() - 8.0) / texture_size.x.max(1.0))
+                                    .min((rect.height() - 8.0) / texture_size.y.max(1.0))
+                                    .min(1.0);
+                                let draw_rect = egui::Rect::from_center_size(
+                                    rect.center(),
+                                    texture_size * scale,
+                                );
+                                painter.image(
+                                    texture.id(),
+                                    draw_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            } else {
+                                painter.text(
+                                    rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Loading preview…",
+                                    egui::FontId::proportional(12.0),
+                                    egui::Color32::from_gray(170),
+                                );
+                            }
+                            if response.clicked() {
+                                card_clicked = Some(snap.path.clone());
+                            }
+                            let file_name = snap
+                                .path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(file_name)
+                                        .size(12.0)
+                                        .color(egui::Color32::WHITE),
+                                );
+                                if snap.stack_len > 1 {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} / {}",
+                                                    snap.index + 1,
+                                                    snap.stack_len
+                                                ))
+                                                .size(11.0)
+                                                .color(egui::Color32::from_gray(170)),
+                                            );
+                                        },
+                                    );
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(format_unix_datetime(snap.timestamp))
+                                    .size(11.0)
+                                    .color(egui::Color32::from_gray(170)),
+                            );
+                            if snap.stack_len > 1 {
+                                ui.label(
+                                    egui::RichText::new("← → cycle photos")
+                                        .size(10.0)
+                                        .color(egui::Color32::from_gray(140)),
+                                );
+                            }
+                        });
+                    card_rect = Some(frame_response.response.rect);
+                });
+            if let Some(rect) = card_rect
+                && let Some(mstate) = &mut self.map_state
+            {
+                mstate.hover_card_rect = Some(rect);
+            }
+        }
+
+        if let Some((kind, lat, lon)) = menu_photo {
+            match kind {
+                0 => self.open_map_gps(lat, lon),
+                _ => self.copy_map_coordinates(lat, lon),
+            }
+        }
+        if let Some(path) = card_clicked.or(clicked) {
             self.open_map_photo(path);
         }
         if include_choice.is_some() {

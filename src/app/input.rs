@@ -35,6 +35,21 @@ impl App {
         // Map mode owns the keyboard: photo shortcuts are inert here (the
         // egui map widget handles pan/zoom keys itself).
         if self.view_mode == ViewMode::Map {
+            // Arrow keys cycle the hover stack (repeat allowed: holding
+            // the key keeps cycling).
+            match code {
+                KeyCode::ArrowLeft => {
+                    if let Some(state) = &mut self.map_state {
+                        state.cycle_hover(-1);
+                    }
+                }
+                KeyCode::ArrowRight => {
+                    if let Some(state) = &mut self.map_state {
+                        state.cycle_hover(1);
+                    }
+                }
+                _ => {}
+            }
             if !repeat {
                 match code {
                     KeyCode::KeyM | KeyCode::Escape => self.view_mode = ViewMode::Photo,
@@ -414,6 +429,26 @@ impl App {
             ok_text: "Opened the photo location in Google Maps".to_string(),
             err_text: "Could not open Google Maps".to_string(),
             result: share::open_url(&url),
+        });
+    }
+
+    /// Open a map photo's location in Google Maps (context menu).
+    pub(crate) fn open_map_gps(&mut self, lat: f64, lon: f64) {
+        let url = format!("https://www.google.com/maps/search/?api=1&query={lat:.6},{lon:.6}");
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: "Opened the photo location in Google Maps".to_string(),
+            err_text: "Could not open Google Maps".to_string(),
+            result: share::open_url(&url),
+        });
+    }
+
+    /// Copy a map photo's coordinates as `{lat:.6},{lon:.6}`.
+    pub(crate) fn copy_map_coordinates(&mut self, lat: f64, lon: f64) {
+        let text = format!("{lat:.6},{lon:.6}");
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: "Copied coordinates".to_string(),
+            err_text: "Could not copy coordinates".to_string(),
+            result: share::copy_text(&text),
         });
     }
 

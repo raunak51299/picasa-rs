@@ -435,8 +435,9 @@ Rendered instead of the photo HUD/filmstrip when `view_mode == Map`
 - **Hover:** cursor in map rect → `projector.unproject(cursor)` → mercator
   point, radius from unprojecting a 12 px x-offset (zoom/latitude-robust) →
   `query_nearest_stack`. Non-empty stack (and not box-dragging) shows the
-  card: `egui::Area` near the cursor (clamped into the window, flips side
-  near edges) with the oriented thumbnail (request on first sight of a
+  card: `egui::Area` fixed at the **top-right** of the map (user override
+  2026-12-13, gpspix-style; supersedes the near-cursor placement) with the
+  oriented thumbnail (request on first sight of a
   path; placeholder while loading), filename, formatted date, and
   `1 / N` badge when N > 1. `←`/`→` while hovering cycles — the guaranteed
   path. Wheel-over-card cycling is best-effort only: with
@@ -764,3 +765,16 @@ bincode 2.0.1, wgpu 30.0.1) plus a throwaway compile+run spike:
 - **Runtime spike output:** `projector zoom=12 ... roundtrip=(77.594600,
   12.971600)` exact; both tile constructors and callback registration
   executed without panic.
+- **Task 12 decisions (2026-12-13):** the hover card is fixed at the
+  top-right of the map (user override of the near-cursor card in §4.6,
+  gpspix-style preview pane) — hovering only previews; clicking the dot
+  or the card opens the currently displayed photo. Wheel-over-card
+  cycling is **not** claimed: `←`/`→` are the guaranteed cycling path
+  (plain wheel keeps zooming the map, including over the card). Because
+  the card sits far from the dots, the hover stack is kept alive while
+  the pointer is over the card rect or a context menu is open, plus a
+  90-rendered-frame grace after the last stack hit so the pointer can
+  travel from dot to card. The grace is frame-counted, not wall-time:
+  egui renders on-demand, so idle parked time (no frames) must not
+  expire the hover — a wall-time version failed exactly that way in
+  the Task 12 smoke.

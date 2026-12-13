@@ -73,6 +73,20 @@ pub struct MapState {
     pub map_thumbs: HashMap<PathBuf, egui::TextureHandle>,
     thumb_order: VecDeque<PathBuf>,
     pub thumb_wanted: HashSet<PathBuf>,
+    /// Last path a hover thumbnail was requested for (one request per
+    /// displayed path; errored requests are not retried in a loop).
+    pub hover_thumb_path: Option<PathBuf>,
+    /// Last frame's hover-card rect; while the pointer is inside it
+    /// (or a context menu is open) the hover stack is kept alive, so
+    /// moving from a dot to the top-right card/menu cannot clear it.
+    pub hover_card_rect: Option<egui::Rect>,
+    pub context_menu_open: bool,
+    /// Rendered frames since the last hover-stack hit (or card/menu
+    /// keepalive). The stack is cleared only after this exceeds the
+    /// grace count, so moving from a dot to the top-right card does
+    /// not clear it. Frame-based (not wall-time): egui renders
+    /// on-demand, so idle parked time must not eat the grace.
+    pub hover_miss_frames: u32,
     pub status: MapStatus,
     /// Center target `(lat, lon)` queued by scan completion, consumed by
     /// the map renderer (Task 9).
@@ -120,6 +134,10 @@ impl MapState {
             map_thumbs: HashMap::new(),
             thumb_order: VecDeque::new(),
             thumb_wanted: HashSet::new(),
+            hover_thumb_path: None,
+            hover_card_rect: None,
+            context_menu_open: false,
+            hover_miss_frames: 0,
             status: MapStatus::Idle,
             pending_center: None,
             center_on_current: false,
@@ -162,6 +180,8 @@ impl MapState {
         self.index.clear();
         self.photos_generation += 1;
         self.hover = None;
+        self.hover_miss_frames = 0;
+        self.hover_thumb_path = None;
         self.box_drag = None;
         self.box_paths = None;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -331,6 +351,13 @@ impl MapState {
             }
         }
     }
+
+    /// Cycle the displayed photo within the hover stack (arrow keys).
+    pub fn cycle_hover(&mut self, delta: isize) {
+        if let Some(hover) = &mut self.hover {
+            hover.index = cycle_index(hover.index, delta, hover.stack.len());
+        }
+    }
 }
 
 /// `%LOCALAPPDATA%\picasa-rs\tiles` (sibling of the GPS cache file).
@@ -361,6 +388,15 @@ pub fn scope_intersection(filtered: &[PathBuf], nav: &[PathBuf]) -> Vec<PathBuf>
         .collect()
 }
 
+/// Next hover-stack index when cycling `delta` from `current`
+/// (wrapping). Empty stack → 0.
+pub fn cycle_index(current: usize, delta: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (current as isize + delta).rem_euclid(len as isize) as usize
+}
+
 /// Next scope index when stepping `delta` from `current` (wrapping).
 /// `None` when `current` is not in the scope.
 pub fn scope_step(scope: &[PathBuf], current: &Path, delta: isize) -> Option<usize> {
@@ -374,7 +410,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
 
-    use super::{MapState, ScanHandle, scope_intersection, scope_step};
+    use super::{MapState, ScanHandle, cycle_index, scope_intersection, scope_step};
     use crate::map::spatial::{GeoPhoto, latlon_to_mercator};
 
     fn photo(name: &str, timestamp: i64) -> GeoPhoto {
@@ -482,6 +518,17 @@ mod tests {
         let _ = state.poll_scan();
         assert!(!state.is_scanning());
         assert!(matches!(state.status, super::MapStatus::Failed(_)));
+    }
+
+    #[test]
+    fn cycle_index_wraps_within_stack() {
+        assert_eq!(cycle_index(0, 1, 3), 1);
+        assert_eq!(cycle_index(2, 1, 3), 0, "wraps forward past the end");
+        assert_eq!(cycle_index(0, -1, 3), 2, "wraps backward past the start");
+        assert_eq!(cycle_index(1, -1, 3), 0);
+        assert_eq!(cycle_index(0, 1, 1), 0, "single entry stays");
+        assert_eq!(cycle_index(0, 1, 0), 0, "empty stack is 0");
+        assert_eq!(cycle_index(0, -1, 0), 0, "empty stack is 0 either way");
     }
 
     #[test]

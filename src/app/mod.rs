@@ -184,7 +184,7 @@ pub struct App {
     load_deadline: Option<Instant>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
-    loader: Option<Loader>,
+    pub(crate) loader: Option<Loader>,
     camera: Camera,
     /// Quarter turns applied to each photo for this run only. The file's EXIF
     /// orientation is never rewritten.
