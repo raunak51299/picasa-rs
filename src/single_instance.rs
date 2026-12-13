@@ -22,19 +22,25 @@ use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE,
     GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, SetLastError,
 };
-use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
-use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenThread, THREAD_TERMINATE,
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    OpenProcessToken, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    THREAD_TERMINATE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use winit::event_loop::EventLoopProxy;
@@ -66,18 +72,37 @@ pub struct SingleInstance {
     handle: HANDLE,
 }
 
+/// Outcome of claiming the single-instance slot.
+pub enum AcquireOutcome {
+    /// This process owns the viewer (and the listener may be started).
+    /// The guard is never read through — its mere presence in the
+    /// caller's variable keeps the mutex claimed for the process's life.
+    #[allow(dead_code)]
+    Owner(SingleInstance),
+    /// Another process (same user/session conventions) already owns it:
+    /// forward the request instead of opening a second window.
+    HeldByOther,
+    /// Single-instance is disabled because the owner-only DACL could not
+    /// be built. The viewer still runs standalone — but no mutex/pipe is
+    /// ever created with the default (world-accessible) DACL.
+    Disabled,
+}
+
 impl SingleInstance {
-    /// Returns `Some` when this process owns the viewer and `None` when another
-    /// process already does. The mutex is released by the OS on process exit,
-    /// so a crashed viewer never blocks the next launch.
-    pub fn acquire() -> Result<Option<Self>> {
+    /// Claim the viewer slot. The mutex is released by the OS on process
+    /// exit, so a crashed viewer never blocks the next launch.
+    pub fn acquire() -> Result<AcquireOutcome> {
         let name = wide(MUTEX_NAME);
-        let security = owner_only_or_default();
-        let attributes = security
-            .as_ref()
-            .map_or(std::ptr::null(), |security| &security.attributes);
+        let security = match OwnerOnlySecurity::new() {
+            Ok(security) => security,
+            Err(error) => {
+                log::warn!("single-instance disabled (owner-only DACL unavailable): {error:#}");
+                return Ok(AcquireOutcome::Disabled);
+            }
+        };
+        let attributes = &security.attributes;
         // SAFETY: `name` is a valid null-terminated UTF-16 string and the
-        // security attributes (when present) outlive the call.
+        // security attributes outlive the call.
         unsafe { SetLastError(0) };
         let handle = unsafe { CreateMutexW(attributes, 0, name.as_ptr()) };
         if handle.is_null() {
@@ -85,7 +110,7 @@ impl SingleInstance {
             if error == ERROR_ACCESS_DENIED {
                 // A viewer at a different integrity level owns the name; let
                 // the forwarding attempt decide what happens next.
-                return Ok(None);
+                return Ok(AcquireOutcome::HeldByOther);
             }
             bail!("could not create the single-instance mutex (error {error})");
         }
@@ -93,10 +118,10 @@ impl SingleInstance {
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             // SAFETY: the handle came from CreateMutexW and is still open.
             unsafe { CloseHandle(handle) };
-            return Ok(None);
+            return Ok(AcquireOutcome::HeldByOther);
         }
 
-        Ok(Some(Self { handle }))
+        Ok(AcquireOutcome::Owner(Self { handle }))
     }
 }
 
@@ -159,18 +184,141 @@ impl Drop for OwnerOnlySecurity {
     }
 }
 
-/// Build the owner-only attributes, falling back to the default DACL with a
-/// warning if the descriptor cannot be built: single-instance hand-off is a
-/// convenience feature and must not stop the viewer from starting.
-fn owner_only_or_default() -> Option<OwnerOnlySecurity> {
-    match OwnerOnlySecurity::new() {
-        Ok(security) => Some(security),
-        Err(error) => {
-            log::warn!(
-                "single-instance owner-only DACL unavailable, using default DACL: {error:#}"
-            );
-            None
+/// RAII wrapper for a Win32 handle closed exactly once on drop.
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: handle came from a successful creation/open call.
+            unsafe { CloseHandle(self.0) };
         }
+    }
+}
+
+/// SID string (e.g. `S-1-5-21-...`) of the user behind `token`.
+fn token_user_sid_string(token: HANDLE) -> Option<String> {
+    let mut needed: u32 = 0;
+    // SAFETY: `token` is valid; a zero-length query sizes the buffer.
+    unsafe { GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    // SAFETY: buffer is `needed` bytes at a writable allocation.
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return None;
+    }
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    let mut sid_string = std::ptr::null_mut();
+    // SAFETY: `user.User.Sid` points into the token-info buffer above,
+    // which outlives the call; on success `sid_string` is LocalAlloc'd.
+    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_string) } == 0
+        || sid_string.is_null()
+    {
+        return None;
+    }
+    let raw = sid_string;
+    let mut length = 0usize;
+    while unsafe { *raw.add(length) } != 0 {
+        length += 1;
+    }
+    let wide = unsafe { std::slice::from_raw_parts(raw, length) };
+    let text = String::from_utf16_lossy(wide);
+    // SAFETY: from ConvertSidToStringSidW above; freed exactly once.
+    unsafe { LocalFree(raw.cast()) };
+    Some(text)
+}
+
+/// SID string of the current process's user.
+fn current_user_sid() -> Result<String> {
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: pseudo-handle from GetCurrentProcess; token out-param valid.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        bail!("could not open the process token (error {})", unsafe {
+            GetLastError()
+        });
+    }
+    let token = OwnedHandle(token);
+    token_user_sid_string(token.0).context("could not read the current user SID")
+}
+
+/// SID string of the user behind process `pid`, when it can be determined.
+fn process_user_sid_string(pid: u32) -> Option<String> {
+    // SAFETY: plain open-by-pid with a limited query right.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() || process == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let process = OwnedHandle(process);
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: `process` is a valid open process handle owned above.
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 || token.is_null() {
+        return None;
+    }
+    let token = OwnedHandle(token);
+    token_user_sid_string(token.0)
+}
+
+/// Verify a connected pipe handle belongs to another picasa-rs process of
+/// the current user: server PID queried from the pipe itself, image file
+/// name matching our own executable, and the server process's user SID
+/// equal to ours. Any check that cannot be performed fails closed, so a
+/// squatted pipe name (created by another session/user) can never harvest
+/// the forwarded path.
+fn verify_pipe_server(handle: HANDLE) -> bool {
+    let mut pid: u32 = 0;
+    // SAFETY: `handle` is a connected pipe client handle owned by the caller.
+    if unsafe { GetNamedPipeServerProcessId(handle, &mut pid) } == 0
+        || pid == 0
+        || pid == unsafe { GetCurrentProcessId() }
+    {
+        return false;
+    }
+    // SAFETY: plain open-by-pid with a limited query right.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() || process == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let process = OwnedHandle(process);
+    let mut buffer = vec![0u16; 4096];
+    let mut len = buffer.len() as u32;
+    // SAFETY: buffer is writable with capacity `len` wide chars.
+    if unsafe { QueryFullProcessImageNameW(process.0, 0, buffer.as_mut_ptr(), &mut len) } == 0 {
+        return false;
+    }
+    let server_exe = String::from_utf16_lossy(&buffer[..len as usize]);
+    let own_name = std::env::current_exe()
+        .ok()
+        .and_then(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    if own_name.is_empty() {
+        return false;
+    }
+    let server_name = Path::new(&server_exe)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !server_name.eq_ignore_ascii_case(&own_name) {
+        return false;
+    }
+    match (process_user_sid_string(pid), current_user_sid()) {
+        (Some(server_sid), Ok(own_sid)) => server_sid == own_sid,
+        _ => false,
     }
 }
 
@@ -194,34 +342,41 @@ pub fn start_server(proxy: EventLoopProxy<UserEvent>) -> Result<()> {
 
 /// Ask the running viewer to handle `request`.
 pub fn forward(request: &Request) -> Result<()> {
-    forward_to(&pipe_name()?, request)
+    forward_inner(&pipe_name()?, request, true)
 }
 
 fn pipe_name() -> Result<String> {
-    let mut session = 0u32;
-    // SAFETY: `session` is a valid out pointer.
-    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) } == 0 {
-        bail!(
-            "could not determine the Windows session id (error {})",
-            unsafe { GetLastError() }
-        );
-    }
-    Ok(format!(r"\\.\pipe\picasa-rs-{session}"))
+    // Scoped by user SID, not just session id: pipe names live in the
+    // machine-wide `\\.\pipe\` namespace, so a session integer alone is
+    // both enumerable and squattable from another logon session. The SID
+    // is included by both the server and forwarding clients of this user
+    // (and, with server verification in `forward_inner`, a squatter in
+    // another session still cannot impersonate the viewer).
+    Ok(format!(r"\\.\pipe\picasa-rs-{}", current_user_sid()?))
 }
 
 fn serve(name: &str, mut deliver: impl FnMut(Request) -> bool) {
-    let name = wide(name);
-    let security = owner_only_or_default();
-    let attributes = security
-        .as_ref()
-        .map_or(std::ptr::null(), |security| &security.attributes);
+    let wide_name = wide(name);
+    // Fail closed: never serve on the default (world-accessible) DACL.
+    // A constant-SDDL failure is effectively impossible; if it somehow
+    // happens the listener simply does not exist this run.
+    let security = match OwnerOnlySecurity::new() {
+        Ok(security) => security,
+        Err(error) => {
+            log::error!(
+                "single-instance listener disabled (owner-only DACL unavailable): {error:#}"
+            );
+            return;
+        }
+    };
+    let attributes = &security.attributes;
     let mut create_failures = 0u32;
     loop {
         // SAFETY: the name is a valid null-terminated UTF-16 string; the
         // security attributes (when present) outlive every call below.
         let handle = unsafe {
             CreateNamedPipeW(
-                name.as_ptr(),
+                wide_name.as_ptr(),
                 PIPE_ACCESS_INBOUND,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
@@ -285,9 +440,16 @@ fn serve(name: &str, mut deliver: impl FnMut(Request) -> bool) {
     }
 }
 
+/// Test entry point: connect and write without server verification
+/// (in-process test servers share our PID by construction).
+#[cfg(test)]
 fn forward_to(name: &str, request: &Request) -> Result<()> {
+    forward_inner(name, request, false)
+}
+
+fn forward_inner(name: &str, request: &Request, verify_server: bool) -> Result<()> {
     let frame = encode(request)?;
-    let name = wide(name);
+    let wide_name = wide(name);
     let deadline = Instant::now() + CONNECT_TIMEOUT;
 
     // The new process was just launched by the user and may bring the running
@@ -301,7 +463,7 @@ fn forward_to(name: &str, request: &Request) -> Result<()> {
         // optional arguments are null.
         let handle = unsafe {
             CreateFileW(
-                name.as_ptr(),
+                wide_name.as_ptr(),
                 GENERIC_WRITE,
                 0,
                 std::ptr::null(),
@@ -311,6 +473,13 @@ fn forward_to(name: &str, request: &Request) -> Result<()> {
             )
         };
         if handle != INVALID_HANDLE_VALUE {
+            if verify_server && !verify_pipe_server(handle) {
+                // SAFETY: `handle` came from CreateFileW and is closed once.
+                unsafe { CloseHandle(handle) };
+                bail!(
+                    "the pipe at {name} is not served by another picasa-rs process of the current user; refusing to forward"
+                );
+            }
             let result = write_with_deadline(handle, &frame, CONNECT_TIMEOUT);
             // SAFETY: `handle` came from CreateFileW and is closed once,
             // after the writer thread finished or was cancelled and joined.
@@ -324,7 +493,7 @@ fn forward_to(name: &str, request: &Request) -> Result<()> {
         }
         if error == ERROR_PIPE_BUSY {
             // SAFETY: the name is valid and the timeout is bounded.
-            unsafe { WaitNamedPipeW(name.as_ptr(), 250) };
+            unsafe { WaitNamedPipeW(wide_name.as_ptr(), 250) };
         } else {
             thread::sleep(Duration::from_millis(50));
         }
@@ -604,8 +773,9 @@ fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HEADER_LEN, KIND_FOCUS, KIND_OPEN, MAX_BODY, OwnerOnlySecurity, PIPE_TEST_COUNTER, Request,
-        decode_body, encode, forward_to, is_retryable, parse_header, serve,
+        AcquireOutcome, HEADER_LEN, KIND_FOCUS, KIND_OPEN, MAX_BODY, OwnerOnlySecurity,
+        PIPE_TEST_COUNTER, Request, SingleInstance, decode_body, encode, forward_to, is_retryable,
+        parse_header, pipe_name, serve,
     };
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
@@ -615,6 +785,24 @@ mod tests {
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY,
     };
+
+    #[test]
+    fn pipe_name_is_scoped_to_the_current_user_sid() {
+        let name = pipe_name().unwrap();
+        assert!(
+            name.starts_with(r"\\.\pipe\picasa-rs-S-1-5-"),
+            "pipe name must embed the user SID, got {name}"
+        );
+    }
+
+    #[test]
+    fn second_acquire_in_the_same_process_is_held_by_other() {
+        let first = SingleInstance::acquire().unwrap();
+        assert!(matches!(first, AcquireOutcome::Owner(_)));
+        let second = SingleInstance::acquire().unwrap();
+        assert!(matches!(second, AcquireOutcome::HeldByOther));
+        drop(first);
+    }
 
     #[test]
     fn focus_requests_round_trip() {

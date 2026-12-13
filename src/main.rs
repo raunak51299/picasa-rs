@@ -133,7 +133,7 @@ fn run() -> Result<()> {
     let mut instance = single_instance::SingleInstance::acquire()
         .context("could not check for a running picasa-rs instance")?;
     #[cfg(windows)]
-    if instance.is_none() {
+    if matches!(instance, single_instance::AcquireOutcome::HeldByOther) {
         let request = match args
             .iter()
             .find(|arg| !arg.to_string_lossy().starts_with('-'))
@@ -164,7 +164,7 @@ fn run() -> Result<()> {
                 loop {
                     instance = single_instance::SingleInstance::acquire()
                         .context("could not check for a running picasa-rs instance")?;
-                    if instance.is_some() {
+                    if !matches!(instance, single_instance::AcquireOutcome::HeldByOther) {
                         break;
                     }
                     if Instant::now() >= deadline {
@@ -186,7 +186,7 @@ fn run() -> Result<()> {
 
     let proxy = event_loop.create_proxy();
     #[cfg(windows)]
-    if instance.is_some()
+    if matches!(instance, single_instance::AcquireOutcome::Owner(_))
         && let Err(error) = single_instance::start_server(proxy.clone())
     {
         log::warn!("single-instance listener unavailable: {error:#}");
