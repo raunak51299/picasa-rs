@@ -5,6 +5,28 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- GPS density map mode (`M` or the HUD Map button): standard (light)
+  OpenStreetMap basemap with photo dots and a two-pass wgpu density
+  heatmap, lazily initialized so normal photo startup pays nothing.
+  Background EXIF GPS scan with an on-disk cache (`gps_cache.bin`,
+  revalidated by size/mtime) and disk-cached tiles; only tile x/y/z
+  requests leave the machine.
+- Timeline panel (top-left): photo-count histogram with mouse-wheel axis
+  zoom around the cursor, draggable green range handles, axis pan by
+  dragging the histogram, Reset, and View filtered scoping.
+- Hover preview card (top-right) with oriented thumbnail, filename,
+  date/time, and stack badge; `Left`/`Right` cycle co-located photos;
+  clicking a dot (or the card) opens the displayed photo in the viewer.
+- Right-click dot menu: Open in Google Maps, Copy coordinates.
+- Box selection (`Shift`+drag) with live rect and action bar — View
+  selection (current-folder scope), Copy paths (tree-wide), Clear — plus
+  scoped navigation and the Photo-mode `Map filter: N photos [Clear]`
+  HUD badge. `Esc` cancels a drag in progress.
+- Optional subfolder inclusion for the map scan (header checkbox,
+  persisted as `map_include_subfolders`) and `F5` map rescan.
+
 ## [0.1.0] - 2026-12-11
 
 First public release: a Picasa-inspired, transparent fullscreen photo

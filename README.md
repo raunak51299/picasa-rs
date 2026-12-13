@@ -22,6 +22,12 @@ Built with Rust, [`winit`](https://crates.io/crates/winit),
 - **Folder browsing** — `Left`/`Right` with wrap-around, natural filename
   sort, neighbor prefetch, virtualized filmstrip (scroll the whole folder,
   thumbnails load lazily). Drag-and-drop a file or folder to open it.
+- **GPS density map** (`M` or the HUD **Map** button) — every geotagged
+  photo in the folder plotted on a standard OpenStreetMap basemap (light
+  tiles only), with a GPU density heatmap, a time-filterable histogram,
+  hover previews, box selection by region, and click-to-open hand-off into
+  the viewer. Lazily initialized on first use, so photo startup is
+  unaffected.
 - **Slideshow** — `Space`/`S`, 2–30 s interval (`[`/`]`), fade-in per photo;
   `Esc` stops without closing.
 - **Animated photos** — GIF/WebP play with their frame delays, looping;
@@ -81,6 +87,7 @@ have no console window; debug builds keep one.
 | `Ctrl+E`, `Ctrl+Enter`, `Ctrl+P` | Show in Explorer, open default app, print |
 | `Delete` | Move to Recycle Bin (asks first, unless disabled) |
 | `R` / `L`, `Ctrl+Left/Right` | Rotate view 90° (session only) |
+| `M` or HUD **Map** button | Open/close the GPS map (see below) |
 | `F5` | Refresh folder listing, retry failures |
 | `H` | Help hint |
 | `Esc` | Stop slideshow, or close |
@@ -90,6 +97,25 @@ have no console window; debug builds keep one.
 
 HUD and filmstrip appear on real mouse movement and fade after 3 s idle.
 
+**In Map mode** (`M` or `Esc` returns to the photo):
+
+- Drag pans, mouse wheel zooms the map.
+- Hover a dot for a preview card (top-right); `Left`/`Right` cycle a
+  co-located stack; clicking a dot (or the card) opens that photo in the
+  viewer. Hovering alone never changes the current photo.
+- Right-click a dot: open its location in Google Maps, or copy its coordinates.
+- Timeline panel (top-left): mouse wheel zooms the time axis around the
+  cursor, drag the green handles to filter by date, drag the histogram to
+  pan a zoomed axis. **View filtered** scopes photo navigation to the
+  filtered set — clear it any time from the `Map filter` badge in the
+  Photo-mode HUD.
+- `Shift`+drag draws a box selection: **View selection** scopes navigation
+  to the boxed photos in the current folder, **Copy paths** copies every
+  boxed path (including subfolders when included). `Esc` cancels a drag in
+  progress.
+- `F5` rescans the folder; the header checkbox optionally includes
+  subfolders in the scan (remembered across sessions).
+
 ## Preferences
 
 Stored in `%APPDATA%\picasa-rs\config.toml` (created on first change):
@@ -98,6 +124,7 @@ Stored in `%APPDATA%\picasa-rs\config.toml` (created on first change):
 slideshow_interval_secs = 4   # 2–30
 scrim_opacity = 0.75          # 0.0 clear … 1.0 black
 confirm_delete = true
+map_include_subfolders = false  # map scan recurses into subfolders
 ```
 
 Unknown keys are ignored; a malformed file falls back to defaults (logged).
@@ -123,6 +150,17 @@ thread, then hands off to the GPU swapchain once it presents. The remaining
 file cannot be recycled (network share, removable drive, too large for the
 bin), Windows asks before destroying it permanently — the app never
 auto-confirms that prompt.
+
+**Map mode.** The map is built lazily on the first `M`/Map-button press —
+nothing map-related runs during normal photo viewing. A background scan
+reads GPS EXIF (and timestamps) for the folder, caching results in
+`%LOCALAPPDATA%\picasa-rs\gps_cache.bin` (entries revalidated by file size
+and mtime, so reopening a folder is fast). Map tiles cache under
+`%LOCALAPPDATA%\picasa-rs\tiles\`. Only tile x/y/z requests leave the
+machine, fetched from OpenStreetMap — no photo data or coordinates are
+uploaded, and GPS leaves the device only when you explicitly choose
+**Open in Google Maps**. Offline, dots, heatmap, timeline, and box
+selection still work over not-yet-loaded tiles.
 
 ## Packaging
 
@@ -153,7 +191,8 @@ cargo build --release
 ```
 
 Tests cover EXIF orientation (all 8), natural sorting, camera smoothing,
-cache eviction, loader queue behavior, and the single-instance protocol.
+cache eviction, loader queue behavior, the single-instance protocol, and
+the map (spatial index, GPS cache, heatmap math, timeline ranges).
 
 ```
 src/
@@ -161,6 +200,8 @@ src/
   app/               window state & frame loop (mod.rs), input, UI panels,
                      loader events, caches, filmstrip, slideshow, animation
   loader/            priority worker queue (mod.rs), decoder (decode/EXIF/thumbs)
+  map/               GPS scan cache, spatial index, scanner, wgpu heatmap,
+                     timeline logic, map UI (basemap, hover card, box select)
   renderer/          wgpu surface & draw calls (mod.rs), quad/mipmap pipelines, shaders/
   viewer/            camera (zoom/pan/rotate), navigation (scan/sort)
   preview.rs         native layered startup preview (Windows)
@@ -182,5 +223,9 @@ src/
 - Images are capped at the GPU's maximum texture size (typically 8192 or
   16384 px); larger ones are downscaled before upload.
 - Animations are capped at 600 frames / 256 MiB decoded.
-- Single-folder viewer by design: no recursive indexing, albums, or library
-  database (those were Picasa-the-manager features, not Photo Viewer ones).
+- Map tiles are fetched from OpenStreetMap on the first visit to an area
+  (then cached on disk); offline, the basemap stays blank while dots,
+  heatmap, timeline, and box selection keep working.
+- Single-folder viewer by design: no albums or library database (those were
+  Picasa-the-manager features, not Photo Viewer ones). Photo browsing stays
+  in one folder; the map scan alone can optionally include subfolders.
