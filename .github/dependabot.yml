@@ -1,0 +1,15 @@
+# Keep the SHA-pinned workflow actions and cargo dependencies moving so
+# pins do not silently rot. Cargo updates land as PRs against the
+# committed lockfile; the walkers=0.67.0 exact pin (see Cargo.toml)
+# needs a manual lockstep bump with egui if Dependabot proposes walkers.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

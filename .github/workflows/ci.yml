@@ -39,6 +39,32 @@ jobs:
       - name: Release build
         run: cargo build --release --locked
 
+      # Smoke: the shipped binary must at least start and answer --help
+      # (exercises entry/logging/arg parsing without needing a GPU session).
+      - name: Smoke test --help
+        run: .\target\release\picasa-rs.exe --help
+
+      # Smoke: reproduce the shipped release-zip layout (exe at root,
+      # scripts under installer\) and prove the installer can find,
+      # install, and uninstall from it. Catches layout drift between
+      # release.yml staging and install.ps1's search paths.
+      - name: Smoke test staged installer layout
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP ("picasa-stage-" + [guid]::NewGuid().ToString('N'))
+          $stage = Join-Path $tmp 'picasa-rs-ci-windows-x64'
+          $installerDir = Join-Path $stage 'installer'
+          $installDir = Join-Path $tmp 'install-target'
+          New-Item -ItemType Directory -Force $installerDir | Out-Null
+          Copy-Item target/release/picasa-rs.exe $stage/
+          Copy-Item packaging/windows/install.ps1, packaging/windows/uninstall.ps1 $installerDir/
+          & (Join-Path $installerDir 'install.ps1') -InstallDir $installDir
+          if (-not (Test-Path -LiteralPath (Join-Path $installDir 'picasa-rs.exe'))) {
+            throw 'installer did not copy picasa-rs.exe from the staged layout'
+          }
+          & (Join-Path $installerDir 'uninstall.ps1') -InstallDir $installDir
+          Remove-Item -Recurse -Force $tmp
+
   msrv:
     name: MSRV 1.95
     runs-on: windows-latest
