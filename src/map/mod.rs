@@ -115,6 +115,17 @@ pub struct ScanHandle {
     pub generation: u64,
     pub root: PathBuf,
     pub started: Instant,
+    /// Scanner thread; joined on explicit cancellation so a superseded
+    /// scan cannot keep walking/saving beside its replacement.
+    pub thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for ScanHandle {
+    fn drop(&mut self) {
+        // Cancel-on-drop (app exit): signal only — joining here could
+        // block teardown on a scanner stuck in a single slow file read.
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 /// All map-mode state. Constructed lazily on the first Photo→Map toggle;
@@ -180,6 +191,9 @@ pub struct MapState {
     /// Set when a scan completes; consumed by `App::poll_map_scan`.
     pub scan_completed: bool,
     pub tiles: Option<walkers::HttpTiles>,
+    /// One-shot tile-cache cleanup thread (owned so it is accounted for,
+    /// not fire-and-forget).
+    pub tile_cleanup: Option<std::thread::JoinHandle<()>>,
     pub memory: walkers::MapMemory,
     /// `(lat, lon)` the walkers widget follows until the user drags.
     pub my_position: Option<(f64, f64)>,
@@ -237,6 +251,7 @@ impl MapState {
             center_on_current: false,
             scan_completed: false,
             tiles: None,
+            tile_cleanup: None,
             memory,
             my_position: None,
             fallback_center: false,
@@ -284,7 +299,7 @@ impl MapState {
         self.pinned_stack = None;
         self.pinned_drawer_rect = None;
         let cancel = Arc::new(AtomicBool::new(false));
-        let rx = spawn_scan(ScanRequest {
+        let (rx, thread) = spawn_scan(ScanRequest {
             root: root.clone(),
             recursive,
             generation,
@@ -298,15 +313,21 @@ impl MapState {
             generation,
             root,
             started: Instant::now(),
+            thread,
         });
         self.status = MapStatus::Scanning { done: 0, total: 0 };
     }
 
     pub fn cancel_scan(&mut self) {
-        if let Some(handle) = &self.scan {
+        if let Some(mut handle) = self.scan.take() {
             handle.cancel.store(true, Ordering::Relaxed);
+            // Join so the old scan is fully stopped (collection and
+            // per-file loops both poll the cancel flag) before its
+            // replacement starts touching the same cache file.
+            if let Some(thread) = handle.thread.take() {
+                let _ = thread.join();
+            }
         }
-        self.scan = None;
         if matches!(self.status, MapStatus::Scanning { .. }) {
             self.status = MapStatus::Idle;
         }
@@ -408,7 +429,7 @@ impl MapState {
         }
         // One-shot bounded-cache pass (background thread; this runs
         // only on first Map render, never during Photo startup).
-        crate::map::cache::spawn_tile_cache_cleanup(tiles_dir.to_path_buf());
+        self.tile_cleanup = crate::map::cache::spawn_tile_cache_cleanup(tiles_dir.to_path_buf());
         let options = walkers::HttpOptions {
             cache: Some(tiles_dir.to_path_buf()),
             user_agent: Some(walkers::HeaderValue::from_static(concat!(
@@ -577,6 +598,7 @@ mod tests {
             generation: 1,
             root: PathBuf::from("photos"),
             started: std::time::Instant::now(),
+            thread: None,
         });
         tx.send(ScanMsg::Batch(vec![
             photo("a.jpg", 100),
@@ -613,6 +635,7 @@ mod tests {
             generation: 1,
             root: PathBuf::from("photos"),
             started: std::time::Instant::now(),
+            thread: None,
         });
         tx.send(ScanMsg::Batch(vec![
             photo("a.jpg", 100),
@@ -644,6 +667,7 @@ mod tests {
             generation: 1,
             root: PathBuf::from("photos"),
             started: std::time::Instant::now(),
+            thread: None,
         });
         state.status = super::MapStatus::Scanning { done: 0, total: 0 };
         let _ = state.poll_scan();

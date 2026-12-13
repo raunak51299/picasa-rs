@@ -148,31 +148,47 @@ fn process_one(
     )
 }
 
-fn collect_files(root: &Path, recursive: bool) -> Vec<PathBuf> {
+fn collect_files(root: &Path, recursive: bool, cancel: &AtomicBool) -> Vec<PathBuf> {
+    // Cancellation is checked per entry: a superseded scan walking a huge
+    // or network tree must stop promptly instead of running to completion
+    // (it previously ran unchecked before the first cancel test).
+    let mut paths = Vec::new();
     if recursive {
-        jwalk::WalkDir::new(root)
+        for entry in jwalk::WalkDir::new(root)
             .follow_links(false)
             .into_iter()
             .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file() && decoder::is_supported(path))
-            .collect()
+        {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let path = entry.path();
+            if path.is_file() && decoder::is_supported(&path) {
+                paths.push(path);
+            }
+        }
     } else {
         match std::fs::read_dir(root) {
-            Ok(entries) => entries
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.path())
-                .filter(|path| path.is_file() && decoder::is_supported(path))
-                .collect(),
+            Ok(entries) => {
+                for entry in entries.filter_map(|entry| entry.ok()) {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let path = entry.path();
+                    if path.is_file() && decoder::is_supported(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
             Err(error) => {
                 log::warn!(
                     "could not read folder {} for map scan: {error}",
                     root.display()
                 );
-                Vec::new()
             }
         }
     }
+    paths
 }
 
 fn wake(proxy: &Option<EventLoopProxy<UserEvent>>) {
@@ -183,7 +199,7 @@ fn wake(proxy: &Option<EventLoopProxy<UserEvent>>) {
 
 fn run(request: ScanRequest, tx: mpsc::Sender<ScanMsg>) {
     let _ = request.generation; // carried for the UI handle; scanner is generation-scoped by thread lifetime
-    let files = collect_files(&request.root, request.recursive);
+    let files = collect_files(&request.root, request.recursive, &request.cancel);
     if request.cancel.load(Ordering::Relaxed) {
         return;
     }
@@ -235,6 +251,11 @@ fn run(request: ScanRequest, tx: mpsc::Sender<ScanMsg>) {
     for entry in std::mem::take(&mut *lock(&updates)) {
         cache_map.insert(entry.path.clone(), entry);
     }
+    // A scan superseded while finishing must not overwrite the
+    // replacement scan's cache with its older merged map.
+    if request.cancel.load(Ordering::Relaxed) {
+        return;
+    }
     if let Some(cache_path) = &request.cache_path
         && let Err(error) = save_cache(cache_path, &cache_map)
     {
@@ -253,15 +274,20 @@ fn run(request: ScanRequest, tx: mpsc::Sender<ScanMsg>) {
 /// Spawn the scanner thread. The returned receiver closes when the scan
 /// finishes (Done sent) or is cancelled/panics — the UI treats disconnect
 /// as scan-finished.
-pub fn spawn_scan(request: ScanRequest) -> mpsc::Receiver<ScanMsg> {
+pub fn spawn_scan(
+    request: ScanRequest,
+) -> (mpsc::Receiver<ScanMsg>, Option<std::thread::JoinHandle<()>>) {
     let (tx, rx) = mpsc::channel();
     let spawn = std::thread::Builder::new()
         .name("picasa-map-scan".to_string())
         .spawn(move || run(request, tx));
-    if let Err(error) = spawn {
-        log::warn!("could not start map scanner thread: {error}");
+    match spawn {
+        Ok(handle) => (rx, Some(handle)),
+        Err(error) => {
+            log::warn!("could not start map scanner thread: {error}");
+            (rx, None)
+        }
     }
-    rx
 }
 
 #[cfg(test)]
@@ -269,10 +295,10 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    use super::{ScanMsg, ScanRequest, parse_header, process_one};
+    use super::{ScanMsg, ScanRequest, collect_files, parse_header, process_one};
     use crate::map::cache::{CacheEntry, GeoData};
 
     /// Minimal JPEG whose APP1 TIFF carries IFD0 (Orientation +
@@ -389,6 +415,20 @@ mod tests {
     }
 
     #[test]
+    fn collect_files_stops_when_cancelled() {
+        let dir = temp_dir("cancel-collect");
+        for name in ["a.jpg", "b.jpg", "c.jpg"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        assert_eq!(collect_files(&dir, false, &cancel).len(), 3);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(collect_files(&dir, false, &cancel).is_empty());
+        assert!(collect_files(&dir, true, &cancel).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn parse_header_extracts_gps_datetime_orientation() {
         let dir = temp_dir("parse");
         let path = dir.join("gps.jpg");
@@ -446,7 +486,7 @@ mod tests {
         cancelled: bool,
     ) -> Vec<ScanMsg> {
         let cancel = Arc::new(AtomicBool::new(cancelled));
-        let rx = super::spawn_scan(ScanRequest {
+        let (rx, _thread) = super::spawn_scan(ScanRequest {
             root: dir.to_path_buf(),
             recursive: false,
             generation: 1,

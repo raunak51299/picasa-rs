@@ -56,7 +56,7 @@ pub fn plan_tile_eviction(entries: &[(PathBuf, u64, SystemTime)], cap: u64) -> V
 /// `MAX_TILE_CACHE_BYTES` (oldest mtime evicted first, with a small
 /// sleep between deletions to stay off the user's disk/CPU). Called
 /// only from lazy map initialization — never during Photo startup.
-pub fn spawn_tile_cache_cleanup(dir: PathBuf) {
+pub fn spawn_tile_cache_cleanup(dir: PathBuf) -> Option<std::thread::JoinHandle<()>> {
     let spawned = std::thread::Builder::new()
         .name("tile-cache-cleanup".to_string())
         .spawn(move || {
@@ -65,6 +65,12 @@ pub fn spawn_tile_cache_cleanup(dir: PathBuf) {
                     return;
                 };
                 for entry in read_dir.flatten() {
+                    // Never follow symlinks/junctions out of the tile
+                    // cache: eviction deletes by path, so a planted link
+                    // must not aim deletions elsewhere on disk.
+                    if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                        continue;
+                    }
                     let path = entry.path();
                     if path.is_dir() {
                         collect(&path, out);
@@ -82,8 +88,12 @@ pub fn spawn_tile_cache_cleanup(dir: PathBuf) {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-    if let Err(error) = spawned {
-        log::warn!("could not spawn tile cache cleanup: {error}");
+    match spawned {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            log::warn!("could not spawn tile cache cleanup: {error}");
+            None
+        }
     }
 }
 
