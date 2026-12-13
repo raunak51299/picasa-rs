@@ -4,6 +4,12 @@
 //! zoom, smooth panning, EXIF-aware orientation, and instant arrow-key browsing.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// MSRV clippy (1.95, pinned for releases) flags the grouped
+// key/mouse match arms in `app::input`/`app::mod` with
+// `collapsible_match`; newer clippy accepts the grouping. Collapsing
+// each into a match guard would scatter the per-key handling the
+// grouping exists to keep together, so the lint is off crate-wide.
+#![allow(clippy::collapsible_match)]
 
 mod animation;
 mod app;
