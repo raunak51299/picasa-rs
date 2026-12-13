@@ -1461,7 +1461,7 @@ impl App {
                             );
                             if snap.stack_len > 1 {
                                 ui.label(
-                                    egui::RichText::new("← → cycle photos · click to expand")
+                                    egui::RichText::new("← → cycle · click to expand")
                                         .size(10.0)
                                         .color(egui::Color32::from_gray(185)),
                                 );
