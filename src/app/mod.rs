@@ -1019,17 +1019,27 @@ impl App {
     /// `UserEvent::JobDone`. A panicking job still reports back (as
     /// `Failed`) so `jobs_running` cannot leak and wedge later operations.
     fn spawn_job(&mut self, job: impl FnOnce() -> JobResult + Send + 'static) {
-        self.jobs_running += 1;
         let sender = self.jobs_tx.clone();
         let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
-                Ok(result) => result,
-                Err(payload) => JobResult::Failed(jobs_panic_message(payload)),
-            };
-            let _ = sender.send(result);
-            let _ = proxy.send_event(UserEvent::JobDone);
-        });
+        let spawned = std::thread::Builder::new()
+            .name("picasa-job".to_string())
+            .spawn(move || {
+                let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
+                    Ok(result) => result,
+                    Err(payload) => JobResult::Failed(jobs_panic_message(payload)),
+                };
+                let _ = sender.send(result);
+                let _ = proxy.send_event(UserEvent::JobDone);
+            });
+        match spawned {
+            Ok(_) => self.jobs_running += 1,
+            Err(error) => {
+                // Resource exhaustion must not panic the UI thread or leak
+                // the running-job count; surface it like a failed job.
+                log::warn!("could not start background job: {error}");
+                self.show_toast(format!("Background operation failed: {error}"));
+            }
+        }
     }
 
     fn drain_jobs(&mut self) {

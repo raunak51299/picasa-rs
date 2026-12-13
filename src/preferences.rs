@@ -6,7 +6,20 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// Serializes preference saves so concurrent writers cannot interleave
+/// their temp files/renames even with unique temp names.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Unique beside-the-target temp path for one save attempt.
+fn temporary_path(parent: &Path) -> PathBuf {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!("config.toml.tmp-{}-{counter}", std::process::id()))
+}
 
 use anyhow::{Context, Result};
 
@@ -77,6 +90,9 @@ impl Preferences {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
+        let _save_guard = SAVE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| {
                 format!(
@@ -91,7 +107,7 @@ impl Preferences {
         };
         // Write beside the target, sync, and rename so a crash or power
         // loss never leaves a truncated config file behind.
-        let temporary = parent.join("config.toml.tmp");
+        let temporary = temporary_path(parent);
         let write_result = (|temporary: &Path| -> Result<()> {
             let mut file = fs::File::create(temporary).with_context(|| {
                 format!("could not write preferences to {}", temporary.display())
@@ -216,7 +232,7 @@ pub fn config_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_SCRIM_OPACITY, Preferences};
+    use super::{DEFAULT_SCRIM_OPACITY, Preferences, temporary_path};
     use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -348,6 +364,34 @@ confirm_delete = false
         .unwrap();
         assert!(!preferences.map_include_subfolders);
         assert_eq!(preferences.scrim_opacity, 0.5);
+    }
+
+    #[test]
+    fn temporary_paths_are_unique_per_save() {
+        let parent = temp_path("unique").parent().unwrap().to_path_buf();
+        assert_ne!(temporary_path(&parent), temporary_path(&parent));
+    }
+
+    #[test]
+    fn concurrent_saves_do_not_clobber_each_other() {
+        let path = temp_path("concurrent");
+        let mut handles = Vec::new();
+        for index in 0..8u64 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let preferences = Preferences {
+                    slideshow_interval: Duration::from_secs(2 + index),
+                    ..Preferences::default()
+                };
+                preferences.save_to(&path)
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let loaded = Preferences::load_from(&path).unwrap();
+        assert!((2..=9).contains(&loaded.slideshow_interval.as_secs()));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
