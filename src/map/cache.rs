@@ -232,12 +232,18 @@ fn decode_cache(bytes: &[u8]) -> Result<HashMap<PathBuf, CacheEntry>> {
 }
 
 fn load_inner(path: &Path) -> Result<HashMap<PathBuf, CacheEntry>> {
+    load_inner_with_cap(path, MAX_CACHE_BYTES)
+}
+
+/// `load_inner` with an explicit cap, so tests can exercise the over-cap
+/// branch with a tiny cap instead of a real 128 MiB file.
+fn load_inner_with_cap(path: &Path, cap: u64) -> Result<HashMap<PathBuf, CacheEntry>> {
     let len = std::fs::metadata(path)
         .with_context(|| format!("could not stat GPS cache {}", path.display()))?
         .len();
-    if len > MAX_CACHE_BYTES {
+    if len > cap {
         bail!(
-            "GPS cache {} is {len} bytes, over the {MAX_CACHE_BYTES} byte cap",
+            "GPS cache {} is {len} bytes, over the {cap} byte cap",
             path.display()
         );
     }
@@ -302,7 +308,10 @@ mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
 
-    use super::{CacheEntry, GeoData, MAX_CACHE_BYTES, load_cache, plan_tile_eviction, save_cache};
+    use super::{
+        CacheEntry, GeoData, MAX_CACHE_BYTES, load_cache, load_inner_with_cap, plan_tile_eviction,
+        save_cache,
+    };
 
     #[test]
     fn tile_eviction_plan_evicts_oldest_until_under_cap() {
@@ -344,12 +353,40 @@ mod tests {
         assert_eq!(plan_tile_eviction(&small, 0).len(), 2);
     }
 
-    fn temp_path(name: &str) -> PathBuf {
-        let directory =
-            std::env::temp_dir().join(format!("picasa-rs-cache-{}-{name}", std::process::id()));
+    /// Test temp directory that removes itself on drop — including when a
+    /// test panics (unwinding drops locals) — so `cargo test` runs cannot
+    /// accumulate fixtures in `%TEMP%`. The previous `temp_path` returned a
+    /// bare path and only cleared it at the *next* run with the same PID
+    /// (PIDs differ per run), leaking every run's directory forever;
+    /// `over-cap` made each leak a real 128 MiB.
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Returns the guard (kept alive by the caller until end of scope) and
+    /// the `gps_cache.bin` path inside it. The counter keeps names unique
+    /// within a process even if a test calls this twice.
+    fn temp_path(name: &str) -> (TempDir, PathBuf) {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "picasa-rs-cache-{}-{counter}-{name}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
-        directory.join("gps_cache.bin")
+        (
+            TempDir {
+                path: directory.clone(),
+            },
+            directory.join("gps_cache.bin"),
+        )
     }
 
     fn sample_entries() -> HashMap<PathBuf, CacheEntry> {
@@ -408,7 +445,7 @@ mod tests {
 
     #[test]
     fn round_trip_including_negative_entries() {
-        let path = temp_path("roundtrip");
+        let (_temp_dir, path) = temp_path("roundtrip");
         let entries = sample_entries();
         save_cache(&path, &entries).unwrap();
         assert_eq!(load_cache(&path), entries);
@@ -424,7 +461,7 @@ mod tests {
 
     #[test]
     fn corrupt_and_wrong_version_load_empty() {
-        let path = temp_path("corrupt");
+        let (_temp_dir, path) = temp_path("corrupt");
         std::fs::write(&path, b"garbage-data").unwrap();
         assert!(load_cache(&path).is_empty());
 
@@ -437,7 +474,7 @@ mod tests {
 
     #[test]
     fn huge_length_prefix_loads_empty_not_abort() {
-        let path = temp_path("huge-len");
+        let (_temp_dir, path) = temp_path("huge-len");
         std::fs::write(&path, header_with_len(u64::MAX)).unwrap();
         assert!(load_cache(&path).is_empty());
 
@@ -447,15 +484,23 @@ mod tests {
 
     #[test]
     fn over_cap_file_loads_empty_without_decoding() {
-        let path = temp_path("over-cap");
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(MAX_CACHE_BYTES + 1).unwrap();
-        assert!(load_cache(&path).is_empty());
+        let (_temp_dir, path) = temp_path("over-cap");
+        // Pin the production cap, then exercise the over-cap branch with a
+        // tiny injected cap: a 16-byte file over an 8-byte cap is rejected
+        // by size alone (`load_cache` maps that error to empty), without
+        // materializing a real 128 MiB fixture in `%TEMP%`.
+        assert_eq!(MAX_CACHE_BYTES, 128 * 1024 * 1024);
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        let error = load_inner_with_cap(&path, 8).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("over the 8 byte cap"),
+            "unexpected error: {error:#}"
+        );
     }
 
     #[test]
     fn semantically_invalid_geo_entries_are_dropped_on_load() {
-        let path = temp_path("invalid-geo");
+        let (_temp_dir, path) = temp_path("invalid-geo");
         let valid = GeoData {
             lat: 12.97,
             lon: 77.59,
@@ -520,7 +565,27 @@ mod tests {
             .collect();
         keys.sort();
         assert_eq!(keys, ["negative.jpg", "valid.jpg"]);
-        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn temp_dir_is_removed_on_drop() {
+        let (temp_dir, _path) = temp_path("cleanup-on-drop");
+        let directory = temp_dir.path.clone();
+        assert!(directory.exists());
+        drop(temp_dir);
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn temp_dir_is_removed_when_test_panics() {
+        let (temp_dir, _path) = temp_path("cleanup-on-panic");
+        let directory = temp_dir.path.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _temp_dir = temp_dir;
+            panic!("simulated test failure");
+        }));
+        assert!(result.is_err());
+        assert!(!directory.exists());
     }
 
     #[test]
