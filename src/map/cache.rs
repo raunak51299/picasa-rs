@@ -16,7 +16,15 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 const MAGIC: &[u8; 8] = b"PCRSGPS1";
+/// Legacy format: a `Vec<CacheEntry>` payload. Still readable.
 const VERSION: u32 = 1;
+/// Current format: a `HashMap<PathBuf, CacheEntry>` payload, encoded by
+/// reference at save time (no full-map clone).
+const VERSION_CURRENT: u32 = 2;
+/// Plausible Unix-seconds bounds (years 0000..=9999) for photo timestamps
+/// and file mtimes; anything outside is treated as corrupt-on-decode.
+const MIN_PLAUSIBLE_TS: i64 = -62_167_219_200;
+const MAX_PLAUSIBLE_TS: i64 = 253_402_300_799;
 const HEADER_BYTES: usize = 12;
 /// Hard cap on entries: an order of magnitude above any plausible library.
 const MAX_ENTRIES: u64 = 1_000_000;
@@ -163,12 +171,32 @@ fn decode_varint_len(bytes: &[u8]) -> Result<(u64, usize)> {
     }
 }
 
+/// Semantic validation for one decoded geo record — the same ranges the
+/// EXIF path enforces (`info::gps_parts`). The framing checks above stop
+/// hostile allocations; this stops a planted/corrupt cache from feeding
+/// NaN coordinates or extreme timestamps into Mercator/R-tree/timeline
+/// math (where `hi - lo` on `i64::MIN/MAX` would overflow).
+fn geo_is_valid(geo: &GeoData) -> bool {
+    geo.lat.is_finite()
+        && (-90.0..=90.0).contains(&geo.lat)
+        && geo.lon.is_finite()
+        && (-180.0..=180.0).contains(&geo.lon)
+        && (1..=8).contains(&geo.orientation)
+        && (MIN_PLAUSIBLE_TS..=MAX_PLAUSIBLE_TS).contains(&geo.timestamp)
+}
+
+fn entry_is_valid(entry: &CacheEntry) -> bool {
+    !entry.path.as_os_str().is_empty()
+        && (MIN_PLAUSIBLE_TS..=MAX_PLAUSIBLE_TS).contains(&entry.mtime)
+        && entry.geo.as_ref().is_none_or(geo_is_valid)
+}
+
 fn decode_cache(bytes: &[u8]) -> Result<HashMap<PathBuf, CacheEntry>> {
     if bytes.len() < HEADER_BYTES || &bytes[..8] != MAGIC {
         bail!("not a picasa-rs GPS cache");
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if version != VERSION {
+    if version != VERSION && version != VERSION_CURRENT {
         bail!("unsupported GPS cache version {version}");
     }
     let payload = &bytes[HEADER_BYTES..];
@@ -178,12 +206,33 @@ fn decode_cache(bytes: &[u8]) -> Result<HashMap<PathBuf, CacheEntry>> {
         bail!("implausible GPS cache entry count {claimed}");
     }
     let config = bincode::config::standard().with_limit::<{ 128 * 1024 * 1024 }>();
-    let (entries, _read): (Vec<CacheEntry>, usize) =
-        bincode::serde::decode_from_slice(payload, config).context("could not decode GPS cache")?;
-    Ok(entries
+    let entries: HashMap<PathBuf, CacheEntry> = if version == VERSION {
+        let (entries, _read): (Vec<CacheEntry>, usize) =
+            bincode::serde::decode_from_slice(payload, config)
+                .context("could not decode GPS cache")?;
+        entries
+            .into_iter()
+            .map(|entry| (entry.path.clone(), entry))
+            .collect()
+    } else {
+        let (entries, _read): (HashMap<PathBuf, CacheEntry>, usize) =
+            bincode::serde::decode_from_slice(payload, config)
+                .context("could not decode GPS cache")?;
+        entries
+    };
+    let before = entries.len();
+    let entries: HashMap<PathBuf, CacheEntry> = entries
         .into_iter()
-        .map(|entry| (entry.path.clone(), entry))
-        .collect())
+        .filter(|(_, entry)| entry_is_valid(entry))
+        .map(|(_, entry)| (entry.path.clone(), entry))
+        .collect();
+    if entries.len() != before {
+        log::warn!(
+            "GPS cache: dropped {} semantically invalid entries",
+            before - entries.len()
+        );
+    }
+    Ok(entries)
 }
 
 fn load_inner(path: &Path) -> Result<HashMap<PathBuf, CacheEntry>> {
@@ -224,15 +273,17 @@ pub fn save_cache(path: &Path, entries: &HashMap<PathBuf, CacheEntry>) -> Result
         std::fs::create_dir_all(parent)
             .with_context(|| format!("could not create GPS cache folder {}", parent.display()))?;
     }
-    let values: Vec<CacheEntry> = entries.values().cloned().collect();
     let mut bytes = Vec::with_capacity(HEADER_BYTES);
     bytes.extend_from_slice(MAGIC);
-    bytes.extend_from_slice(&VERSION.to_le_bytes());
-    let payload = bincode::serde::encode_to_vec(&values, bincode::config::standard())
+    bytes.extend_from_slice(&VERSION_CURRENT.to_le_bytes());
+    // Encode the map by reference: no full-map clone on every save.
+    let payload = bincode::serde::encode_to_vec(entries, bincode::config::standard())
         .context("could not encode GPS cache")?;
     bytes.extend_from_slice(&payload);
 
-    let temporary = path.with_file_name(format!("gps_cache.tmp-{}", std::process::id()));
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let counter = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = path.with_file_name(format!("gps_cache.tmp-{}-{counter}", std::process::id()));
     let write_result = (|temporary: &Path| -> Result<()> {
         let mut file = std::fs::File::create(temporary)
             .with_context(|| format!("could not write GPS cache {}", temporary.display()))?;
@@ -406,6 +457,76 @@ mod tests {
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(MAX_CACHE_BYTES + 1).unwrap();
         assert!(load_cache(&path).is_empty());
+    }
+
+    #[test]
+    fn semantically_invalid_geo_entries_are_dropped_on_load() {
+        let path = temp_path("invalid-geo");
+        let valid = GeoData {
+            lat: 12.97,
+            lon: 77.59,
+            timestamp: 1_709_208_000,
+            orientation: 6,
+        };
+        let mut entries = HashMap::new();
+        let mut insert = |name: &str, geo: Option<GeoData>| {
+            entries.insert(
+                PathBuf::from(name),
+                CacheEntry {
+                    path: PathBuf::from(name),
+                    file_size: 10,
+                    mtime: 100,
+                    geo,
+                },
+            );
+        };
+        insert("valid.jpg", Some(valid.clone()));
+        insert("negative.jpg", None);
+        insert(
+            "nan.jpg",
+            Some(GeoData {
+                lat: f64::NAN,
+                ..valid.clone()
+            }),
+        );
+        insert(
+            "lat-out-of-range.jpg",
+            Some(GeoData {
+                lat: 91.0,
+                ..valid.clone()
+            }),
+        );
+        insert(
+            "lon-out-of-range.jpg",
+            Some(GeoData {
+                lon: -181.0,
+                ..valid.clone()
+            }),
+        );
+        insert(
+            "bad-orientation.jpg",
+            Some(GeoData {
+                orientation: 9,
+                ..valid.clone()
+            }),
+        );
+        insert(
+            "extreme-timestamp.jpg",
+            Some(GeoData {
+                timestamp: i64::MAX,
+                ..valid.clone()
+            }),
+        );
+        save_cache(&path, &entries).unwrap();
+
+        let loaded = load_cache(&path);
+        let mut keys: Vec<_> = loaded
+            .keys()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["negative.jpg", "valid.jpg"]);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

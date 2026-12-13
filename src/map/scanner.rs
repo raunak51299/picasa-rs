@@ -2,7 +2,7 @@
 //! from headers (never decode pixels), stream batches to the UI thread.
 #![allow(dead_code)] // consumed by MapState (map/mod.rs) from Task 8; remove then
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -251,6 +251,13 @@ fn run(request: ScanRequest, tx: mpsc::Sender<ScanMsg>) {
     for entry in std::mem::take(&mut *lock(&updates)) {
         cache_map.insert(entry.path.clone(), entry);
     }
+    // Prune to this scan's working set: entries for photos in other
+    // folders (or since deleted) would otherwise accumulate forever —
+    // precise GPS history of deleted photos included — until the load
+    // cap silently discards the whole cache. Scanning another folder
+    // simply re-parses its headers (header-only, fast).
+    let scanned_set: HashSet<PathBuf> = files.iter().cloned().collect();
+    cache_map.retain(|path, _| scanned_set.contains(path));
     // A scan superseded while finishing must not overwrite the
     // replacement scan's cache with its older merged map.
     if request.cancel.load(Ordering::Relaxed) {
@@ -543,6 +550,39 @@ mod tests {
         assert!(cache[&dir.join("a.jpg")].geo.is_some());
         assert!(cache[&dir.join("c.jpg")].geo.is_none());
         assert!(cache[&dir.join("d.jpg")].geo.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scan_prunes_cache_entries_outside_the_scanned_set() {
+        let dir = temp_dir("prune");
+        std::fs::write(dir.join("a.jpg"), gps_jpeg_bytes()).unwrap();
+        let cache_path = dir.join("gps_cache.bin");
+        // Stale entry for a photo in some other folder (or since deleted).
+        let mut seeded = HashMap::new();
+        seeded.insert(
+            dir.join("gone.jpg"),
+            CacheEntry {
+                path: dir.join("gone.jpg"),
+                file_size: 10,
+                mtime: 100,
+                geo: Some(GeoData {
+                    lat: 1.0,
+                    lon: 2.0,
+                    timestamp: 100,
+                    orientation: 1,
+                }),
+            },
+        );
+        crate::map::cache::save_cache(&cache_path, &seeded).unwrap();
+
+        let _messages = run_scan(&dir, Some(cache_path.clone()), false);
+        let cache = crate::map::cache::load_cache(&cache_path);
+        assert!(cache.contains_key(&dir.join("a.jpg")), "scanned entry kept");
+        assert!(
+            !cache.contains_key(&dir.join("gone.jpg")),
+            "stale entry pruned: {cache:?}"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
