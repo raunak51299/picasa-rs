@@ -47,6 +47,25 @@ pub struct PhotoDraw<'a> {
     pub alpha: f32,
 }
 
+fn photo_uniforms(
+    draw: &PhotoDraw<'_>,
+    gamma_target: bool,
+    screen_size: [f32; 2],
+) -> PhotoUniforms {
+    PhotoUniforms {
+        center: draw.center,
+        half_size: draw.half_size,
+        angle: draw.angle,
+        alpha: draw.alpha,
+        gamma: if gamma_target { 1.0 } else { 0.0 },
+        _pad: 0.0,
+        screen_size,
+        uv_row0: draw.photo.uv_row0,
+        uv_row1: draw.photo.uv_row1,
+        uv_offset: draw.photo.uv_offset,
+    }
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -437,6 +456,7 @@ impl Renderer {
     pub fn render(
         &mut self,
         photo: Option<PhotoDraw<'_>>,
+        underlay: Option<PhotoDraw<'_>>,
         paint_jobs: &[egui::ClippedPrimitive],
         mut textures_delta: egui::TexturesDelta,
         screen: ScreenDescriptor,
@@ -511,26 +531,23 @@ impl Renderer {
             None => Vec::new(),
         };
 
+        let screen_size = [
+            screen.size_in_pixels[0] as f32,
+            screen.size_in_pixels[1] as f32,
+        ];
+        if let Some(draw) = &underlay {
+            let uniforms = photo_uniforms(draw, self.gamma_target, screen_size);
+            self.quad.write_underlay(&self.queue, &uniforms);
+        }
         if let Some(draw) = &photo {
-            let uniforms = PhotoUniforms {
-                center: draw.center,
-                half_size: draw.half_size,
-                angle: draw.angle,
-                alpha: draw.alpha,
-                gamma: if self.gamma_target { 1.0 } else { 0.0 },
-                _pad: 0.0,
-                screen_size: [
-                    screen.size_in_pixels[0] as f32,
-                    screen.size_in_pixels[1] as f32,
-                ],
-                uv_row0: draw.photo.uv_row0,
-                uv_row1: draw.photo.uv_row1,
-                uv_offset: draw.photo.uv_offset,
-            };
+            let uniforms = photo_uniforms(draw, self.gamma_target, screen_size);
             self.quad.write_photo(&self.queue, &uniforms);
-
-            // A wide, low-alpha penumbra reads as a soft shadow rather than a
-            // dark halo around the photo.
+        }
+        // The shadow follows the topmost photo actually drawn: the
+        // main photo when present, otherwise the crossfade underlay.
+        // A wide, low-alpha penumbra reads as a soft shadow rather
+        // than a dark halo around the photo.
+        if let Some(draw) = photo.as_ref().or(underlay.as_ref()) {
             let expand = (draw.half_size[0].min(draw.half_size[1]) * 0.55).clamp(28.0, 72.0);
             let shadow = ShadowUniforms {
                 center: [draw.center[0], draw.center[1] + 14.0],
@@ -539,10 +556,7 @@ impl Renderer {
                 expand,
                 alpha: 0.38 * draw.alpha,
                 radius: 10.0,
-                screen_size: [
-                    screen.size_in_pixels[0] as f32,
-                    screen.size_in_pixels[1] as f32,
-                ],
+                screen_size,
                 _pad: [0.0; 2],
             };
             self.quad.write_shadow(&self.queue, &shadow);
@@ -584,11 +598,21 @@ impl Renderer {
                 })
                 .forget_lifetime();
 
-            if let Some(draw) = &photo {
+            if photo.is_some() || underlay.is_some() {
                 pass.set_pipeline(&self.quad.shadow_pipeline);
                 pass.set_bind_group(0, self.quad.shadow_bind_group(), &[]);
                 pass.draw(0..6, 0..1);
-
+            }
+            // The previous photo (underlay, opaque) is drawn first,
+            // beneath the main photo, so the translucent scrim never
+            // shows through the photo area while loading.
+            if let Some(draw) = &underlay {
+                pass.set_pipeline(&self.quad.photo_pipeline);
+                pass.set_bind_group(0, self.quad.underlay_bind_group(), &[]);
+                pass.set_bind_group(1, &draw.photo.bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            }
+            if let Some(draw) = &photo {
                 pass.set_pipeline(&self.quad.photo_pipeline);
                 pass.set_bind_group(0, self.quad.photo_bind_group(), &[]);
                 pass.set_bind_group(1, &draw.photo.bind_group, &[]);

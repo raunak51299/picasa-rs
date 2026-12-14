@@ -7,6 +7,10 @@ const FIT_HEIGHT_FRACTION: f32 = 0.80;
 const ZOOM_SMOOTHING: f32 = 14.0;
 const ROTATION_SMOOTHING: f32 = 11.0;
 const MAX_SCALE: f32 = 16.0;
+/// Smallest strip of a fitted image that free dragging may leave on
+/// screen, so the photo always stays grabbable (double-click, `0`, and
+/// Fit also recentre it).
+const FREE_DRAG_VISIBLE_PX: f32 = 64.0;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Vec2 {
@@ -134,12 +138,19 @@ impl Camera {
 
     /// Scale at which the rotated image fits comfortably inside the viewport.
     pub fn fit_scale(&self, angle: f32) -> f32 {
-        if !self.has_image() {
+        self.fit_scale_for_size(self.image_size, angle)
+    }
+
+    /// [`Camera::fit_scale`] for an explicit image size rather than the
+    /// current one (used to fit the previous photo as a loading
+    /// placeholder while its larger successor is still decoding).
+    pub fn fit_scale_for_size(&self, image_size: Vec2, angle: f32) -> f32 {
+        if image_size.x <= 0.0 || image_size.y <= 0.0 {
             return 1.0;
         }
         let (sin, cos) = angle.sin_cos();
-        let rotated_w = self.image_size.x * cos.abs() + self.image_size.y * sin.abs();
-        let rotated_h = self.image_size.x * sin.abs() + self.image_size.y * cos.abs();
+        let rotated_w = image_size.x * cos.abs() + image_size.y * sin.abs();
+        let rotated_h = image_size.x * sin.abs() + image_size.y * cos.abs();
 
         let available_w = self.viewport.x * FIT_WIDTH_FRACTION;
         let available_h = self.viewport.y * FIT_HEIGHT_FRACTION;
@@ -286,10 +297,27 @@ impl Camera {
         )
     }
 
+    /// Largest offset magnitude allowed along one axis. A fitted image
+    /// may be dragged anywhere Picasa style, stopping only when
+    /// `FREE_DRAG_VISIBLE_PX` of it would remain on screen. Past the
+    /// viewport the limit decays linearly from that fit limit toward
+    /// the tight edge clamp (and meets it once the overshoot is large
+    /// enough), so the limit is continuous across the fit boundary:
+    /// zooming in from a free-dragged photo never teleports it.
+    fn axis_drag_limit(extent: f32, viewport: f32) -> f32 {
+        if extent > viewport {
+            let edge = (extent - viewport) * 0.5;
+            let decaying = (viewport - FREE_DRAG_VISIBLE_PX) - (extent - viewport);
+            edge.max(decaying).max(0.0)
+        } else {
+            ((extent + viewport) * 0.5 - FREE_DRAG_VISIBLE_PX).max(0.0)
+        }
+    }
+
     fn clamp_offset_value(&self, offset: Vec2, angle: f32, scale: f32) -> Vec2 {
         let extents = self.rotated_extents(angle, scale);
-        let max_x = ((extents.x - self.viewport.x) * 0.5).max(0.0);
-        let max_y = ((extents.y - self.viewport.y) * 0.5).max(0.0);
+        let max_x = Self::axis_drag_limit(extents.x, self.viewport.x);
+        let max_y = Self::axis_drag_limit(extents.y, self.viewport.y);
         Vec2::new(offset.x.clamp(-max_x, max_x), offset.y.clamp(-max_y, max_y))
     }
 
@@ -363,6 +391,113 @@ mod tests {
             }
         }
         panic!("camera did not settle");
+    }
+
+    #[test]
+    fn pan_at_fit_size_moves_the_image() {
+        // Picasa-style: a fitted photo can be dragged anywhere, not only
+        // once it is zoomed in past the viewport size.
+        let mut camera = camera();
+        assert!(camera.fit_mode);
+
+        camera.pan_by(Vec2::new(120.0, 60.0));
+
+        assert!(
+            (camera.offset.x - 120.0).abs() < 0.01,
+            "{:?}",
+            camera.offset
+        );
+        assert!((camera.offset.y - 60.0).abs() < 0.01, "{:?}", camera.offset);
+        assert!((camera.target_offset.x - 120.0).abs() < 0.01);
+        assert!((camera.target_offset.y - 60.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn free_pan_at_fit_keeps_a_grabbable_strip_on_screen() {
+        let mut camera = camera();
+        let extents = camera.rotated_extents(0.0, camera.scale);
+
+        camera.pan_by(Vec2::new(100_000.0, -100_000.0));
+
+        // Each fitted axis stops with FREE_DRAG_VISIBLE_PX of the image
+        // still on screen, so the photo can never be lost off-edge.
+        let max_x = (extents.x + camera.viewport.x) * 0.5 - FREE_DRAG_VISIBLE_PX;
+        let max_y = (extents.y + camera.viewport.y) * 0.5 - FREE_DRAG_VISIBLE_PX;
+        assert!(
+            (camera.offset.x - max_x).abs() < 0.01,
+            "{:?}",
+            camera.offset
+        );
+        assert!(
+            (camera.offset.y + max_y).abs() < 0.01,
+            "{:?}",
+            camera.offset
+        );
+    }
+
+    #[test]
+    fn axis_drag_limit_is_continuous_across_the_fit_boundary() {
+        // Zooming in animates the extent through the viewport size; a
+        // discontinuous limit there teleports a free-dragged photo.
+        let viewport = 1200.0;
+        let below = Camera::axis_drag_limit(viewport - 1.0, viewport);
+        let at = Camera::axis_drag_limit(viewport, viewport);
+        let above = Camera::axis_drag_limit(viewport + 1.0, viewport);
+        assert!((below - at).abs() <= 1.0, "{below} vs {at}");
+        assert!((above - at).abs() <= 1.0, "{above} vs {at}");
+    }
+
+    #[test]
+    fn zooming_in_from_a_free_dragged_photo_does_not_snap() {
+        let mut camera = camera();
+        // Drag the fitted photo far right (fit limit is 986 on this axis).
+        camera.pan_by(Vec2::new(900.0, 0.0));
+        assert!((camera.offset.x - 900.0).abs() < 0.01);
+
+        camera.set_target_scale_at(camera.target_scale * 2.0, Vec2::new(600.0, 450.0));
+        settle(&mut camera);
+
+        // Extents are now 1800x1440. The continuous limit decays from
+        // the fit limit (1136) by the overshoot (600) but not below the
+        // edge clamp (300): 1136 - 600 = 536. The old discontinuous
+        // clamp snapped the offset straight to 300.
+        assert!(
+            (camera.offset.x - 536.0).abs() < 0.01,
+            "{:?}",
+            camera.offset
+        );
+    }
+
+    #[test]
+    fn zoomed_pan_still_clamps_at_the_image_edge() {
+        // At 4x fit the decayed free limit has fallen below the edge
+        // clamp, so zoomed panning keeps the tight edge behaviour.
+        let mut camera = camera();
+        camera.set_target_scale_at(camera.target_scale * 4.0, Vec2::new(600.0, 450.0));
+        settle(&mut camera);
+        let extents = camera.rotated_extents(camera.angle, camera.scale);
+        assert!(extents.x > camera.viewport.x && extents.y > camera.viewport.y);
+
+        camera.pan_by(Vec2::new(100_000.0, 100_000.0));
+
+        assert!((camera.offset.x - (extents.x - camera.viewport.x) * 0.5).abs() < 0.01);
+        assert!((camera.offset.y - (extents.y - camera.viewport.y) * 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn fit_scale_for_size_matches_fit_scale_and_handles_rotation() {
+        let camera = camera();
+        // Same size/angle as the current image: identical result.
+        assert!(
+            (camera.fit_scale_for_size(camera.image_size, 0.0) - camera.fit_scale(0.0)).abs()
+                < 1e-6
+        );
+        // Quarter-turned 1000x800 in 1200x900: swapped extents fit at
+        // min(1200*0.88/800, 900*0.80/1000) = 0.72.
+        let swapped = camera.fit_scale_for_size(Vec2::new(1000.0, 800.0), FRAC_PI_2);
+        assert!((swapped - 0.72).abs() < 1e-6, "{swapped}");
+        // Degenerate sizes fall back to 1.0 like `fit_scale` with no image.
+        assert_eq!(camera.fit_scale_for_size(Vec2::default(), 0.0), 1.0);
     }
 
     #[test]

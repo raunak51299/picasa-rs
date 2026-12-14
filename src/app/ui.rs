@@ -3,11 +3,15 @@
 use std::time::Instant;
 
 use super::filmstrip::{THUMB_SPACING, THUMB_STRIDE, THUMB_TILE, filmstrip_width, visible_range};
-use super::{App, UiAction, truncate};
+use super::{
+    ARROW_CLICK_PAD, ARROW_EDGE_OFFSET, ARROW_HIT_MARGIN, ARROW_SIZE, App, UiAction, truncate,
+};
 
 /// Fixed widths for the control bar's dynamic readouts, so photos with
-/// different names, sizes, or angles cannot resize the bar.
-const NAME_READOUT_WIDTH: f32 = 180.0;
+/// different names, sizes, or angles cannot resize the bar. The name
+/// slot is kept modest (long names truncate, with the full text on
+/// hover) so the left end doesn't outweigh the rest of the pill.
+const NAME_READOUT_WIDTH: f32 = 150.0;
 const DIMENSIONS_READOUT_WIDTH: f32 = 96.0;
 const INDEX_READOUT_WIDTH: f32 = 76.0;
 const ZOOM_READOUT_WIDTH: f32 = 64.0;
@@ -90,7 +94,7 @@ impl App {
                             egui::Color32::from_white_alpha((22.0 * alpha) as u8),
                         ))
                         .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
+                        .inner_margin(egui::Margin::symmetric(10, 7))
                         .show(ui, |ui| {
                             ui.set_opacity(alpha);
                             // In a photo-sized window the single HUD row can be
@@ -121,15 +125,6 @@ impl App {
                                 );
                                 readout(
                                     ui,
-                                    ZOOM_READOUT_WIDTH,
-                                    Some(
-                                        egui::RichText::new(zoom)
-                                            .size(12.0)
-                                            .color(egui::Color32::from_gray(185)),
-                                    ),
-                                );
-                                readout(
-                                    ui,
                                     ROTATION_READOUT_WIDTH,
                                     (rotation != 0).then(|| {
                                         egui::RichText::new(format!("{rotation}°"))
@@ -139,29 +134,10 @@ impl App {
                                 );
                                 ui.separator();
 
-                                let playing = self.slideshow.is_some();
-                                if small_button(ui, if playing { "Pause" } else { "Play" })
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::ToggleSlideshow);
-                                }
-                                if small_button(ui, "−s").clicked() {
-                                    actions.push(UiAction::SlideshowSlower);
-                                }
-                                readout(
-                                    ui,
-                                    INTERVAL_READOUT_WIDTH,
-                                    Some(
-                                        egui::RichText::new(format!(
-                                            "{}s",
-                                            self.slideshow_interval.as_secs()
-                                        ))
-                                        .size(12.0)
-                                        .color(egui::Color32::from_gray(185)),
-                                    ),
-                                );
-                                if small_button(ui, "+s").clicked() {
-                                    actions.push(UiAction::SlideshowFaster);
+                                // Playback and interval controls live in the
+                                // panel this button opens, not on the bar.
+                                if small_button(ui, "Slideshow").clicked() {
+                                    actions.push(UiAction::ToggleSlideshowPanel);
                                 }
                                 ui.separator();
 
@@ -194,6 +170,17 @@ impl App {
                                 if small_button(ui, "+").clicked() {
                                     actions.push(UiAction::ZoomIn);
                                 }
+                                // Zoom feedback lives with the zoom
+                                // controls, not next to the photo index.
+                                readout(
+                                    ui,
+                                    ZOOM_READOUT_WIDTH,
+                                    Some(
+                                        egui::RichText::new(zoom)
+                                            .size(12.0)
+                                            .color(egui::Color32::from_gray(185)),
+                                    ),
+                                );
 
                                 if small_button(ui, "Fit").clicked() {
                                     actions.push(UiAction::Fit);
@@ -213,6 +200,7 @@ impl App {
                                 {
                                     actions.push(UiAction::RotateView(true));
                                 }
+                                ui.separator();
                                 if let Some(scope) = &self.map_scope {
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -236,7 +224,8 @@ impl App {
                                 if small_button(ui, "Info").clicked() {
                                     actions.push(UiAction::ToggleInfo);
                                 }
-                                if small_button(ui, "Delete").clicked() {
+                                ui.separator();
+                                if delete_button(ui).clicked() {
                                     actions.push(UiAction::Delete);
                                 }
                             });
@@ -445,58 +434,169 @@ impl App {
             }
         }
 
+        // Previous/next edge arrows: the on-screen equivalent of browsing
+        // with the arrow keys. They fade on their own 2s timer
+        // (`arrow_alpha`). The allocated rect carries an invisible
+        // absorption margin around the circle: egui consuming presses
+        // anywhere in it keeps near-misses in the dimmed margin from
+        // starting a pan or dropping fullscreen into windowed mode,
+        // while only clicks within the tight circle (+4px pad) page.
+        if nav_arrows_visible(self.nav.len(), self.arrow_alpha) {
+            let alpha = self.arrow_alpha;
+            // The offset positions the *expanded* rect so the visible
+            // circle keeps its original inset from the screen edge.
+            let inset = ARROW_EDGE_OFFSET - ARROW_HIT_MARGIN;
+            for (id, anchor, offset, points_left, hover, action) in [
+                (
+                    "viewer-previous",
+                    egui::Align2::LEFT_CENTER,
+                    egui::vec2(inset, 0.0),
+                    true,
+                    "Previous photo (Left arrow)",
+                    UiAction::Previous,
+                ),
+                (
+                    "viewer-next",
+                    egui::Align2::RIGHT_CENTER,
+                    egui::vec2(-inset, 0.0),
+                    false,
+                    "Next photo (Right arrow)",
+                    UiAction::Next,
+                ),
+            ] {
+                egui::Area::new(egui::Id::unique(id))
+                    .anchor(anchor, offset)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        let outer = ARROW_SIZE + ARROW_HIT_MARGIN * 2.0;
+                        let (rect, response) =
+                            ui.allocate_exact_size(egui::vec2(outer, outer), egui::Sense::click());
+                        let center = rect.center();
+                        let click_radius = ARROW_SIZE * 0.5 + ARROW_CLICK_PAD;
+                        let inner_hovered = response
+                            .hover_pos()
+                            .is_some_and(|pos| (pos - center).length() <= click_radius);
+                        let fill_alpha = if inner_hovered { 205.0 } else { 160.0 };
+                        let painter = ui.painter().with_clip_rect(rect);
+                        painter.circle_filled(
+                            center,
+                            ARROW_SIZE / 2.0,
+                            egui::Color32::from_black_alpha((fill_alpha * alpha) as u8),
+                        );
+                        painter.circle_stroke(
+                            center,
+                            ARROW_SIZE / 2.0 - 0.5,
+                            egui::Stroke::new(
+                                1.0,
+                                egui::Color32::from_white_alpha((40.0 * alpha) as u8),
+                            ),
+                        );
+                        // The chevron is drawn as strokes (like the corner
+                        // ×) so it never depends on a font having ‹/› glyphs.
+                        let dir = if points_left { -1.0 } else { 1.0 };
+                        let tip = center + egui::vec2(dir * 7.0, 0.0);
+                        let top = center + egui::vec2(-dir * 4.0, -13.0);
+                        let bottom = center + egui::vec2(-dir * 4.0, 13.0);
+                        let stroke = egui::Stroke::new(
+                            3.0,
+                            egui::Color32::from_white_alpha((235.0 * alpha) as u8),
+                        );
+                        painter.line_segment([top, tip], stroke);
+                        painter.line_segment([tip, bottom], stroke);
+
+                        // Tooltip and pointer cursor only over the tight
+                        // target; the surrounding margin swallows silently.
+                        let mut response = response;
+                        if inner_hovered {
+                            response = response
+                                .on_hover_text(hover)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                        let clicked_inside = response.clicked()
+                            && response
+                                .interact_pointer_pos()
+                                .is_some_and(|pos| (pos - center).length() <= click_radius);
+                        if clicked_inside {
+                            actions.push(action);
+                        }
+                    });
+            }
+        }
+
         if loading {
             let file_name = current_path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let thumb = self.thumbs.get(&current_path);
-            egui::Area::new(egui::Id::unique("loading"))
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_black_alpha(150))
-                        .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::same(18))
-                        .show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                if let Some(texture) = thumb {
-                                    let texture_size = texture.size_vec2();
-                                    let max_width = screen_size.x * 0.36;
-                                    let max_height = screen_size.y * 0.36;
-                                    let scale = (max_width / texture_size.x.max(1.0))
-                                        .min(max_height / texture_size.y.max(1.0))
-                                        .min(1.0);
-                                    let draw_size = texture_size * scale;
-                                    let (rect, _) =
-                                        ui.allocate_exact_size(draw_size, egui::Sense::hover());
-                                    ui.painter().image(
-                                        texture.id(),
-                                        rect,
-                                        egui::Rect::from_min_max(
-                                            egui::pos2(0.0, 0.0),
-                                            egui::pos2(1.0, 1.0),
-                                        ),
-                                        egui::Color32::from_white_alpha(190),
+            if let Some(texture) = self.thumbs.get(&current_path) {
+                // Skeleton: the incoming photo's thumbnail — already
+                // decoded for the filmstrip — shown at photo size until
+                // the full image lands, instead of a blank translucent
+                // scrim. A compact pill carries the spinner.
+                let draw_size = loading_thumb_draw_size(texture.size_vec2(), screen_size);
+                let rect = egui::Rect::from_center_size(screen.center(), draw_size);
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::unique("loading-skeleton"),
+                ));
+                painter.image(
+                    texture.id(),
+                    rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    // Fully opaque: any transparency here lets the
+                    // scrim/desktop bleed through the skeleton.
+                    egui::Color32::WHITE,
+                );
+                egui::Area::new(egui::Id::unique("loading-pill"))
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -168.0))
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_black_alpha(190))
+                            .corner_radius(egui::CornerRadius::same(99))
+                            .inner_margin(egui::Margin::symmetric(14, 7))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Spinner::new()
+                                            .size(14.0)
+                                            .color(egui::Color32::from_rgb(118, 186, 255)),
                                     );
-                                    ui.add_space(10.0);
-                                }
-                                ui.add(
-                                    egui::Spinner::new()
-                                        .size(22.0)
-                                        .color(egui::Color32::from_rgb(118, 186, 255)),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(format!("Loading {file_name}…"))
-                                        .size(12.0)
-                                        .color(egui::Color32::from_gray(200)),
-                                );
+                                    ui.label(
+                                        egui::RichText::new(format!("Loading {file_name}…"))
+                                            .size(12.0)
+                                            .color(egui::Color32::from_gray(215)),
+                                    );
+                                });
                             });
-                        });
-                });
+                    });
+            } else {
+                egui::Area::new(egui::Id::unique("loading"))
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .order(egui::Order::Foreground)
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(egui::Color32::from_black_alpha(150))
+                            .corner_radius(egui::CornerRadius::same(16))
+                            .inner_margin(egui::Margin::same(18))
+                            .show(ui, |ui| {
+                                ui.vertical_centered(|ui| {
+                                    ui.add(
+                                        egui::Spinner::new()
+                                            .size(22.0)
+                                            .color(egui::Color32::from_rgb(118, 186, 255)),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("Loading {file_name}…"))
+                                            .size(12.0)
+                                            .color(egui::Color32::from_gray(200)),
+                                    );
+                                });
+                            });
+                    });
+            }
         }
 
         if let Some(message) = error {
@@ -608,12 +708,74 @@ impl App {
                 });
         }
 
+        if self.show_slideshow_panel {
+            egui::Area::new(egui::Id::unique("slideshow-panel"))
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -152.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_black_alpha(205))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(24)))
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .inner_margin(egui::Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_max_width(300.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Slideshow").size(14.0).strong());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if small_button(ui, "Close").clicked() {
+                                            actions.push(UiAction::ToggleSlideshowPanel);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                let playing = self.slideshow.is_some();
+                                if small_button(ui, if playing { "Pause" } else { "Play" })
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::ToggleSlideshow);
+                                }
+                                if small_button(ui, "−s").clicked() {
+                                    actions.push(UiAction::SlideshowSlower);
+                                }
+                                readout(
+                                    ui,
+                                    INTERVAL_READOUT_WIDTH,
+                                    Some(
+                                        egui::RichText::new(format!(
+                                            "{}s",
+                                            self.slideshow_interval.as_secs()
+                                        ))
+                                        .size(12.0)
+                                        .color(egui::Color32::from_gray(185)),
+                                    ),
+                                );
+                                if small_button(ui, "+s").clicked() {
+                                    actions.push(UiAction::SlideshowFaster);
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Space or S: play / pause · [ / ]: interval · Esc stops without closing",
+                                )
+                                .size(10.0)
+                                .color(egui::Color32::from_gray(145)),
+                            );
+                        });
+                });
+        }
+
         if self.show_info {
             egui::Area::new(egui::Id::unique("info-panel"))
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 64.0))
                 // Give the first sizing pass enough height for the scroll area;
                 // otherwise the area freezes at egui's default 400-point height.
-                .default_height((screen_size.y - 114.0).max(160.0))
+                .default_height(info_panel_height(screen_size.y))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
@@ -637,7 +799,7 @@ impl App {
                             ui.add_space(6.0);
 
                             if let Some(info) = &self.photo_info {
-                                let max_height = (screen_size.y - 176.0).max(80.0);
+                                let max_height = info_panel_scroll_height(screen_size.y);
                                 egui::ScrollArea::vertical()
                                     .id_salt("photo-info-scroll")
                                     .max_height(max_height)
@@ -745,6 +907,9 @@ impl App {
                                                     });
                                             }
                                         }
+                                        // Keep the last row off the panel
+                                        // border when scrolled to the end.
+                                        ui.add_space(6.0);
                                     });
                             } else {
                                 ui.label(
@@ -928,6 +1093,80 @@ fn readout(ui: &mut egui::Ui, width: f32, text: Option<egui::RichText>) {
     );
 }
 
+/// Edge navigation arrows are pointless for a single photo and fade on
+/// their own shorter idle timer (`arrow_alpha`, see `App::arrow_target`).
+fn nav_arrows_visible(photo_count: usize, arrow_alpha: f32) -> bool {
+    photo_count > 1 && arrow_alpha > 0.01
+}
+
+/// Size at which the loading skeleton (the incoming photo's thumbnail)
+/// is drawn: fitted to most of the screen at photo size — upscaling a
+/// 128px thumbnail included, since a soft preview of the right image
+/// beats a blank scrim — and capped by the HUD area at the bottom.
+fn loading_thumb_draw_size(texture_size: egui::Vec2, screen_size: egui::Vec2) -> egui::Vec2 {
+    let max_width = (screen_size.x * 0.94).max(1.0);
+    let max_height = (screen_size.y * 0.78).max(1.0);
+    let scale = (max_width / texture_size.x.max(1.0)).min(max_height / texture_size.y.max(1.0));
+    texture_size * scale
+}
+
+/// Top offset of the photo-info panel (see its `Area` anchor).
+const INFO_PANEL_TOP: f32 = 64.0;
+/// Space kept below the info panel so its border is never flush with the
+/// window edge. The panel temporarily overlays the filmstrip/control bar
+/// rather than reserving height for them.
+const INFO_PANEL_BOTTOM: f32 = 18.0;
+
+/// Total height of the photo-info panel for a viewport of this height:
+/// everything between its top offset and the bottom margin.
+fn info_panel_height(screen_height: f32) -> f32 {
+    (screen_height - INFO_PANEL_TOP - INFO_PANEL_BOTTOM).max(160.0)
+}
+
+/// Height available to the info scroll area inside the panel: the frame's
+/// vertical margins plus the header row and its spacing.
+fn info_panel_scroll_height(screen_height: f32) -> f32 {
+    (info_panel_height(screen_height) - 32.0 - 30.0).max(80.0)
+}
+
+/// The bar's Delete button: like `small_button`, but with a muted-red
+/// hover fill so it stays visually separate from Info while remaining
+/// quiet at rest. Painted by hand because `egui::Button` cannot switch
+/// its fill on hover.
+fn delete_button(ui: &mut egui::Ui) -> egui::Response {
+    let label = "Delete";
+    let font = egui::FontId::proportional(12.0);
+    let text_width = ui
+        .painter()
+        .layout_no_wrap(label.into(), font.clone(), egui::Color32::WHITE)
+        .rect
+        .width();
+    // Same metrics as `small_button`: text plus button padding, 24px tall.
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(text_width + 16.0, 24.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered {
+        egui::Color32::from_rgba_unmultiplied(190, 52, 52, 160)
+    } else {
+        egui::Color32::from_white_alpha(14)
+    };
+    let text_color = if hovered {
+        egui::Color32::from_rgb(255, 232, 232)
+    } else {
+        egui::Color32::from_rgb(232, 234, 240)
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, egui::CornerRadius::same(9), fill);
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        text_color,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn small_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
         egui::Button::new(egui::RichText::new(label).size(12.0))
@@ -947,7 +1186,6 @@ mod tests {
         index: &'a str,
         zoom: &'a str,
         rotation: i32,
-        seconds: u64,
     }
 
     /// Width of a control row built from the same fixed-width readouts as the
@@ -979,20 +1217,17 @@ mod tests {
                     );
                     readout(
                         ui,
-                        ZOOM_READOUT_WIDTH,
-                        Some(egui::RichText::new(row.zoom).size(12.0)),
-                    );
-                    readout(
-                        ui,
                         ROTATION_READOUT_WIDTH,
                         (row.rotation != 0)
                             .then(|| egui::RichText::new(format!("{}°", row.rotation)).size(12.0)),
                     );
                     ui.separator();
+                    // Zoom readout sits with the zoom controls on the
+                    // real bar (the slider itself is not replicated here).
                     readout(
                         ui,
-                        INTERVAL_READOUT_WIDTH,
-                        Some(egui::RichText::new(format!("{}s", row.seconds)).size(12.0)),
+                        ZOOM_READOUT_WIDTH,
+                        Some(egui::RichText::new(row.zoom).size(12.0)),
                     );
                     ui.min_rect().width()
                 })
@@ -1010,7 +1245,6 @@ mod tests {
             index: "1 / 400",
             zoom: "Fit 72%",
             rotation: 0,
-            seconds: 4,
         };
         let long = Row {
             name: "a-very-long-photo-name-that-must-be-truncated.jpg",
@@ -1018,8 +1252,63 @@ mod tests {
             index: "99999 / 99999",
             zoom: "Fit 1600%",
             rotation: 359,
-            seconds: 60,
         };
         assert_eq!(row_width(&short), row_width(&long));
+    }
+
+    #[test]
+    fn nav_arrows_hide_without_a_second_photo() {
+        assert!(!nav_arrows_visible(0, 1.0));
+        assert!(!nav_arrows_visible(1, 1.0));
+    }
+
+    #[test]
+    fn nav_arrows_hide_when_the_hud_has_faded() {
+        assert!(!nav_arrows_visible(5, 0.0));
+        assert!(!nav_arrows_visible(5, 0.01));
+    }
+
+    #[test]
+    fn nav_arrows_show_for_multiple_photos_with_a_visible_hud() {
+        assert!(nav_arrows_visible(2, 1.0));
+        assert!(nav_arrows_visible(400, 0.5));
+    }
+
+    #[test]
+    fn loading_skeleton_upscales_the_thumbnail_to_photo_size() {
+        // A 128px filmstrip thumbnail on a 1600x900 screen is upscaled
+        // until the height cap (0.78 of the screen, so the HUD area at
+        // the bottom stays clear) binds, keeping its aspect ratio
+        // instead of sitting at native size.
+        let draw = loading_thumb_draw_size(egui::vec2(128.0, 96.0), egui::vec2(1600.0, 900.0));
+        assert!((draw.y - 900.0 * 0.78).abs() < 0.01, "{draw}");
+        assert!((draw.x - draw.y * (4.0 / 3.0)).abs() < 0.01, "{draw}");
+        assert!(draw.x > 128.0, "{draw}");
+    }
+
+    #[test]
+    fn loading_skeleton_never_exceeds_the_screen_caps() {
+        let draw = loading_thumb_draw_size(egui::vec2(4000.0, 3000.0), egui::vec2(800.0, 600.0));
+        assert!(draw.x <= 800.0 * 0.94 + 0.01, "{draw}");
+        assert!(draw.y <= 600.0 * 0.78 + 0.01, "{draw}");
+        assert!((draw.x / draw.y - 4.0 / 3.0).abs() < 0.01, "{draw}");
+    }
+
+    #[test]
+    fn info_panel_uses_the_full_height_between_its_margins() {
+        // 800pt viewport: top offset 64 + bottom margin 18.
+        assert_eq!(info_panel_height(800.0), 718.0);
+        // Panel height minus frame margins (32) and header row (30).
+        assert_eq!(info_panel_scroll_height(800.0), 656.0);
+    }
+
+    #[test]
+    fn info_panel_keeps_a_usable_minimum_on_tiny_viewports() {
+        assert_eq!(info_panel_height(150.0), 160.0);
+        assert_eq!(info_panel_scroll_height(150.0), 98.0);
+        // The scroll area always fits inside the panel height.
+        for screen_height in [200.0, 300.0, 480.0, 1080.0] {
+            assert!(info_panel_scroll_height(screen_height) < info_panel_height(screen_height));
+        }
     }
 }

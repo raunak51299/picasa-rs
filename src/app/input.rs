@@ -613,6 +613,8 @@ impl App {
         }
         match action {
             UiAction::Navigate(index) => self.navigate_to(index),
+            UiAction::Previous => self.navigate_by(-1),
+            UiAction::Next => self.navigate_by(1),
             UiAction::Fit => self.camera.reset_fit(),
             UiAction::ActualSize => self.camera.toggle_actual_size(self.viewport_center()),
             UiAction::RotateView(clockwise) => self.rotate_view(clockwise),
@@ -638,6 +640,9 @@ impl App {
                 .camera
                 .set_target_scale_at(scale, self.viewport_center()),
             UiAction::ToggleSlideshow => self.toggle_slideshow(),
+            UiAction::ToggleSlideshowPanel => {
+                self.show_slideshow_panel = !self.show_slideshow_panel;
+            }
             UiAction::SlideshowSlower => self.adjust_slideshow(-2),
             UiAction::SlideshowFaster => self.adjust_slideshow(2),
             UiAction::ToggleMap => self.toggle_map(),

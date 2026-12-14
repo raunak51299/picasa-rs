@@ -5,6 +5,53 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- On-screen previous/next arrows at the left and right screen edges
+  (fade with the HUD; hidden for single-photo folders). They step
+  exactly like `Left`/`Right`: wrap-around and Map-filter scope aware.
+- Loading skeleton: navigating to an uncached photo (e.g. clicking a
+  filmstrip thumbnail) now shows its thumbnail at photo size instantly
+  instead of a blank translucent scrim, until the full decode lands.
+
+### Changed
+
+- Slideshow play/pause and interval controls moved off the control bar
+  into a panel opened by the bar's new **Slideshow** button.
+- Photo info panel now fills the window height between its top offset
+  and a small bottom margin (previously reserved space for the
+  filmstrip/control bar, making it short in small windows).
+- Fitted (not zoomed) photos can now be dragged freely, like in the
+  original Picasa viewer; dragging stops with a grabbable strip still
+  on screen, and `0`/Fit recentres. Zoomed-in panning still clamps at
+  the image edges.
+- Side navigation arrows now fade out after 2s idle (ahead of the HUD),
+  stay visible while the pointer is in a side edge zone or over an
+  arrow, and carry an 18px invisible absorption margin so near-miss
+  clicks don't drop fullscreen into windowed mode. Once faded, the
+  idle loop sleeps with no repaint spin.
+- Bottom control bar regrouped: the zoom percentage now sits with the
+  zoom controls (`- slider + % Fit 1:1 ↺ ↻`), right-side `|` dividers
+  separate Tools (`Map Share Info`) from a muted-red-on-hover
+  `Delete`, and the filename slot/pill padding are trimmed for balance.
+
+### Fixed
+
+- Zooming in from a free-dragged fitted photo no longer snaps the
+  image across the screen: the drag limit now decays continuously
+  from the fit limit to the zoomed edge clamp instead of jumping.
+- Navigation no longer flashes the blank translucent scrim: while the
+  incoming photo loads and no thumbnail skeleton is up yet (including
+  the frame the click applies in), the previous photo stays drawn
+  at fit size underneath the loading pill.
+- Fixed the same scrim flash after load: the incoming photo's fade-in
+  let the desktop show through (including a near-black frame when the
+  skeleton handed off to the full image). Photos now switch instantly
+  at full opacity with no fade (Picasa-style), the previous photo is
+  tracked correctly for the loading placeholder, and the skeleton is
+  fully opaque — so the background never shows through the photo
+  area during navigation.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

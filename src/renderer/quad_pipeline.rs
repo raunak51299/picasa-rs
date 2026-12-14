@@ -38,6 +38,10 @@ pub struct QuadPipelines {
     pub sampler: wgpu::Sampler,
     photo_uniform_buffer: wgpu::Buffer,
     photo_uniform_bind_group: wgpu::BindGroup,
+    /// Second uniform buffer for the underlay (previous photo),
+    /// drawn in the same pass beneath the main photo.
+    underlay_uniform_buffer: wgpu::Buffer,
+    underlay_uniform_bind_group: wgpu::BindGroup,
     shadow_uniform_buffer: wgpu::Buffer,
     shadow_uniform_bind_group: wgpu::BindGroup,
 }
@@ -122,6 +126,21 @@ impl QuadPipelines {
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: photo_uniform_buffer.as_entire_binding(),
+            }],
+        });
+
+        let underlay_uniform_buffer =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("underlay_uniforms"),
+                contents: bytemuck::bytes_of(&PhotoUniforms::zeroed()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let underlay_uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("underlay_uniform_bind_group"),
+            layout: &photo_uniform_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: underlay_uniform_buffer.as_entire_binding(),
             }],
         });
 
@@ -247,6 +266,8 @@ impl QuadPipelines {
             sampler,
             photo_uniform_buffer,
             photo_uniform_bind_group,
+            underlay_uniform_buffer,
+            underlay_uniform_bind_group,
             shadow_uniform_buffer,
             shadow_uniform_bind_group,
         }
@@ -256,12 +277,24 @@ impl QuadPipelines {
         queue.write_buffer(&self.photo_uniform_buffer, 0, bytemuck::bytes_of(uniforms));
     }
 
+    pub fn write_underlay(&self, queue: &wgpu::Queue, uniforms: &PhotoUniforms) {
+        queue.write_buffer(
+            &self.underlay_uniform_buffer,
+            0,
+            bytemuck::bytes_of(uniforms),
+        );
+    }
+
     pub fn write_shadow(&self, queue: &wgpu::Queue, uniforms: &ShadowUniforms) {
         queue.write_buffer(&self.shadow_uniform_buffer, 0, bytemuck::bytes_of(uniforms));
     }
 
     pub fn photo_bind_group(&self) -> &wgpu::BindGroup {
         &self.photo_uniform_bind_group
+    }
+
+    pub fn underlay_bind_group(&self) -> &wgpu::BindGroup {
+        &self.underlay_uniform_bind_group
     }
 
     pub fn shadow_bind_group(&self) -> &wgpu::BindGroup {

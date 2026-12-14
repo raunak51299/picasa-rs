@@ -42,10 +42,20 @@ const PHOTO_CACHE_BYTE_BUDGET: u64 = 1 << 30;
 const THUMB_RADIUS: usize = 16;
 const THUMB_CACHE_LIMIT: usize = 320;
 const HUD_IDLE: Duration = Duration::from_millis(3000);
+/// Side arrows fade out sooner than the HUD (2s vs 3s), leaving the
+/// control bar and filmstrip behind.
+const ARROW_IDLE: Duration = Duration::from_millis(2000);
+/// Side navigation arrow geometry, in egui points (used by `ui.rs`).
+/// The hit-absorption margin extends the consumed press area well past
+/// the circle so near-misses don't drop fullscreen into windowed mode;
+/// the click target itself stays tight (circle + `ARROW_CLICK_PAD`).
+const ARROW_SIZE: f32 = 52.0;
+const ARROW_EDGE_OFFSET: f32 = 14.0;
+const ARROW_HIT_MARGIN: f32 = 18.0;
+const ARROW_CLICK_PAD: f32 = 4.0;
 /// Physical pixels the pointer must travel to wake the idle HUD. Smaller
 /// jitter must not bring the control bar back.
 const HUD_WAKE_DISTANCE: f64 = 12.0;
-const PHOTO_FADE_SECONDS: f32 = 0.18;
 const HELP_DURATION: Duration = Duration::from_secs(7);
 const TOAST_DURATION: Duration = Duration::from_secs(6);
 /// Duration of the help banner's fade-out at the end of its display time;
@@ -132,6 +142,10 @@ pub(crate) enum ScanMode {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum UiAction {
     Navigate(usize),
+    /// Step to the previous photo (same path as the Left arrow key).
+    Previous,
+    /// Step to the next photo (same path as the Right arrow key).
+    Next,
     Fit,
     ActualSize,
     RotateView(bool),
@@ -150,6 +164,9 @@ pub(crate) enum UiAction {
     ZoomOut,
     SetZoom(f32),
     ToggleSlideshow,
+    /// Open/close the small slideshow panel holding the play and
+    /// interval controls (kept off the main bar).
+    ToggleSlideshowPanel,
     SlideshowSlower,
     SlideshowFaster,
     ToggleMap,
@@ -214,6 +231,9 @@ pub struct App {
     last_activity: Instant,
     last_frame: Instant,
     hud_alpha: f32,
+    /// Side-arrow opacity, faded on its own shorter idle timer
+    /// (`ARROW_IDLE`) toward `arrow_target`.
+    arrow_alpha: f32,
     /// False until the first egui frame has been presented; that frame is
     /// slow, so the HUD fade only starts afterwards.
     hud_warmed: bool,
@@ -229,8 +249,21 @@ pub struct App {
     scroll_filmstrip: bool,
     /// Expanded range of filmstrip indices whose thumbnails are wanted.
     thumb_viewport: Option<Range<usize>>,
-    photo_fade: f32,
-    photo_fade_start: Instant,
+    /// Photo that was on screen just before the current one (path +
+    /// view angle), drawn at fit size as the placeholder while the
+    /// current photo is still loading and no thumbnail skeleton is up
+    /// yet — so navigation never flashes the blank scrim. Set from
+    /// `presented` at navigation time (never rewritten by the
+    /// incoming photo itself).
+    last_shown: Option<(PathBuf, f32)>,
+    /// Photo most recently presented (path + view angle), updated
+    /// every render while a photo is on screen.
+    presented: Option<(PathBuf, f32)>,
+    /// Set when navigation lands on an uncached photo; cleared at the
+    /// end of the render that first presents the new state. Covers the
+    /// one frame where a click's navigation applies after that frame's
+    /// egui pass, so no skeleton shapes exist yet.
+    just_navigated: bool,
     /// Help banner is visible while now < this; starts expired and is
     /// only shown by pressing H.
     show_help_until: Instant,
@@ -247,6 +280,9 @@ pub struct App {
     show_info: bool,
     photo_info: Option<PhotoInfo>,
     show_share: bool,
+    /// Slideshow controls panel (opened by the bar's Slideshow button);
+    /// playback itself lives in `slideshow`.
+    show_slideshow_panel: bool,
     slideshow: Option<Slideshow>,
     /// Remembered between slideshow runs.
     slideshow_interval: Duration,
@@ -453,6 +489,7 @@ impl App {
             last_activity: now,
             last_frame: now,
             hud_alpha: 0.0,
+            arrow_alpha: 0.0,
             hud_warmed: false,
             hud_intro_done: false,
             hud_anchor: None,
@@ -460,8 +497,9 @@ impl App {
             resize_cursor: None,
             scroll_filmstrip: true,
             thumb_viewport: None,
-            photo_fade: 1.0,
-            photo_fade_start: now,
+            last_shown: None,
+            presented: None,
+            just_navigated: false,
             show_help_until: Self::initial_show_help_until(now),
             help_visible: false,
             toast: None,
@@ -471,6 +509,7 @@ impl App {
             show_info: false,
             photo_info: None,
             show_share: false,
+            show_slideshow_panel: false,
             slideshow: None,
             slideshow_interval: preferences.slideshow_interval,
             preferences,
@@ -645,14 +684,22 @@ impl App {
             loader.request_full(path, index, priority);
         }
 
-        for index in self.nav.indices_by_distance(THUMB_RADIUS) {
+        for (rank, index) in self
+            .nav
+            .indices_by_distance(THUMB_RADIUS)
+            .into_iter()
+            .enumerate()
+        {
             let Some(path) = self.nav.path(index) else {
                 continue;
             };
             if self.thumbs.contains_key(path) || self.failed_thumb.contains(path) {
                 continue;
             }
-            loader.request_thumb(path, index, 0);
+            // The current photo's thumbnail doubles as the loading
+            // skeleton, so it jumps ahead of mere filmstrip thumbnails.
+            let priority = if rank == 0 { 2 } else { 0 };
+            loader.request_thumb(path, index, priority);
         }
     }
 
@@ -686,6 +733,14 @@ impl App {
             self.camera.clear_image();
             return;
         };
+        // The outgoing photo becomes the loading placeholder. Taken
+        // from `presented` (updated only in render) so the incoming
+        // photo can never overwrite its own placeholder.
+        if let Some(prev) = self.presented.clone()
+            && prev.0 != path
+        {
+            self.last_shown = Some(prev);
+        }
         if self.show_info {
             self.request_photo_info();
         }
@@ -693,11 +748,10 @@ impl App {
         if let Some(photo) = self.photos.get(&path) {
             self.camera
                 .set_image(photo.display_width as f32, photo.display_height as f32);
-            self.photo_fade = 0.0;
-            self.photo_fade_start = Instant::now();
+            self.just_navigated = false;
         } else {
             self.camera.clear_image();
-            self.photo_fade = 1.0;
+            self.just_navigated = true;
         }
 
         self.apply_session_rotation();
@@ -1247,6 +1301,65 @@ impl App {
         }
     }
 
+    /// Opacity the side arrows are fading toward: visible shortly
+    /// after real pointer activity (`last_activity` is only stamped
+    /// past the jitter threshold, see `cursor_wakes_hud`), and kept
+    /// visible while the pointer rests in a side edge zone or on an
+    /// arrow. Hidden in Map mode and for single-photo folders.
+    fn arrow_target(&self) -> f32 {
+        if self.view_mode == ViewMode::Map || self.nav.len() <= 1 {
+            return 0.0;
+        }
+        if self.last_activity.elapsed() < ARROW_IDLE {
+            return 1.0;
+        }
+        if Self::arrow_kept_visible_by_hover(
+            self.cursor,
+            self.camera.viewport.x,
+            self.camera.viewport.y,
+            self.egui_ctx.pixels_per_point(),
+        ) {
+            return 1.0;
+        }
+        0.0
+    }
+
+    /// Whether a physical-pixel cursor position is in a side edge zone
+    /// (outer 12% of the width, any height) or over an arrow button
+    /// including its absorption margin. Kept free of window types so
+    /// it can be tested without a GPU or an event loop.
+    fn arrow_kept_visible_by_hover(
+        cursor: Option<PhysicalPosition<f64>>,
+        viewport_w: f32,
+        viewport_h: f32,
+        pixels_per_point: f32,
+    ) -> bool {
+        let Some(cursor) = cursor else {
+            return false;
+        };
+        if viewport_w <= 0.0 || viewport_h <= 0.0 {
+            return false;
+        }
+        let x = cursor.x as f32;
+        let y = cursor.y as f32;
+        if x < viewport_w * 0.12 || x > viewport_w * 0.88 {
+            return true;
+        }
+        let ppp = pixels_per_point.max(0.01);
+        let size = ARROW_SIZE * ppp;
+        let offset = ARROW_EDGE_OFFSET * ppp;
+        let margin = ARROW_HIT_MARGIN * ppp;
+        let half_h = size * 0.5 + margin;
+        let cy = viewport_h * 0.5;
+        if y < cy - half_h || y > cy + half_h {
+            return false;
+        }
+        let in_left = x >= offset - margin && x <= offset + size + margin;
+        let in_right =
+            x >= viewport_w - offset - size - margin && x <= viewport_w - offset + margin;
+        in_left || in_right
+    }
+
     fn viewport_center(&self) -> Vec2 {
         Vec2::new(self.camera.viewport.x * 0.5, self.camera.viewport.y * 0.5)
     }
@@ -1255,6 +1368,35 @@ impl App {
         self.cursor
             .map(|position| Vec2::new(position.x as f32, position.y as f32))
     }
+}
+
+/// The previous photo at fit size, drawn fully opaque while the
+/// incoming photo is still loading without a skeleton, so the
+/// translucent scrim never shows through the photo area during
+/// navigation. Free function over disjoint fields so the returned
+/// borrow can coexist with `renderer.as_mut()`.
+fn previous_photo_draw<'a>(
+    current_path: &Path,
+    last_shown: &Option<(PathBuf, f32)>,
+    photos: &'a HashMap<PathBuf, GpuPhoto>,
+    camera: &Camera,
+) -> Option<PhotoDraw<'a>> {
+    let (prev_path, prev_angle) = last_shown.as_ref()?;
+    if prev_path == current_path {
+        return None;
+    }
+    let photo = photos.get(prev_path)?;
+    let size = Vec2::new(photo.display_width as f32, photo.display_height as f32);
+    let scale = camera.fit_scale_for_size(size, *prev_angle);
+    let half_size = size * (scale * 0.5);
+    let center = camera.viewport * 0.5;
+    Some(PhotoDraw {
+        photo,
+        center: [center.x, center.y],
+        half_size: [half_size.x, half_size.y],
+        angle: *prev_angle,
+        alpha: 1.0,
+    })
 }
 
 impl App {
@@ -1297,13 +1439,19 @@ impl App {
             self.hud_alpha = hud_target;
         }
 
-        if self.current_photo().is_some() {
-            let elapsed = now.duration_since(self.photo_fade_start).as_secs_f32();
-            let linear = (elapsed / PHOTO_FADE_SECONDS).clamp(0.0, 1.0);
-            self.photo_fade = 1.0 - (1.0 - linear).powi(3);
-        } else {
-            self.photo_fade = 1.0;
+        // Side arrows fade on their own shorter timer, same smoothing.
+        // Snapping to the exact target lets `about_to_wait` stop
+        // polling once faded (alpha == target == 0.0 at idle).
+        let arrow_target = self.arrow_target();
+        self.arrow_alpha += (arrow_target - self.arrow_alpha) * hud_t;
+        if (self.arrow_alpha - arrow_target).abs() < 0.002 {
+            self.arrow_alpha = arrow_target;
         }
+
+        // No fade-in on navigation: fading a photo in over the
+        // transparent scrim lets the desktop show through it for the
+        // whole fade. Photos switch instantly at full opacity;
+        // loading states are covered by the skeleton/placeholder.
 
         // On the first frame with a photo, skip egui entirely. That lets the
         // image appear before the HUD's shader pipeline and font atlas are
@@ -1371,8 +1519,18 @@ impl App {
         let center = self.camera.screen_center();
         let half_size = self.camera.image_half_size();
         let angle = self.camera.angle;
-        let alpha = self.photo_fade;
         let current_path = self.nav.current_path();
+
+        // Remember the presented photo; `on_current_changed` turns it
+        // into the outgoing placeholder when navigation happens.
+        let shown = current_path
+            .filter(|path| self.photos.contains_key(*path))
+            .map(|path| (path.to_path_buf(), self.camera.angle));
+        if let Some(shown) = shown
+            && self.presented.as_ref() != Some(&shown)
+        {
+            self.presented = Some(shown);
+        }
 
         let render_result = {
             let photo = if self.view_mode == ViewMode::Map {
@@ -1385,15 +1543,36 @@ impl App {
                         center: [center.x, center.y],
                         half_size: [half_size.x, half_size.y],
                         angle,
-                        alpha,
+                        // Always opaque: any fade-in would let the
+                        // desktop show through the transparent scrim.
+                        alpha: 1.0,
                     })
+            };
+            // Previous photo underneath while the current photo is
+            // still loading with no thumbnail skeleton up yet —
+            // including the very frame navigation was applied in,
+            // before the skeleton's egui shapes exist. The translucent
+            // scrim is only ever visible in the fit margins, as it is
+            // for a settled photo.
+            let underlay = if self.view_mode != ViewMode::Map
+                && photo.is_none()
+                && let Some(cur) = current_path
+                && !self.failed_full.contains_key(cur)
+                && (!self.thumbs.contains_key(cur) || self.just_navigated)
+            {
+                previous_photo_draw(cur, &self.last_shown, &self.photos, &self.camera)
+            } else {
+                None
             };
 
             self.renderer
                 .as_mut()
                 .expect("renderer was checked above")
-                .render(photo, &paint_jobs, textures_delta, screen)
+                .render(photo, underlay, &paint_jobs, textures_delta, screen)
         };
+        // The navigating frame has presented (with the placeholder if
+        // needed); later frames get fresh egui shapes, skeleton included.
+        self.just_navigated = false;
         let (render_ok, presented) = match render_result {
             Ok(presented) => (true, presented),
             Err(error) => {
@@ -1428,11 +1607,7 @@ impl App {
             self.hud_intro_done = true;
         }
 
-        if presented
-            && !self.startup_photo_presented
-            && alpha > 0.0
-            && self.current_photo().is_some()
-        {
+        if presented && !self.startup_photo_presented && self.current_photo().is_some() {
             self.startup_photo_presented = true;
             log::info!("startup[{:.1}ms]: photo presented", crate::startup_ms());
             self.preview_until = Some(Instant::now() + Duration::from_millis(120));
@@ -1834,7 +2009,7 @@ impl ApplicationHandler<UserEvent> for App {
         let animating = self.camera.is_animating()
             || animation_advanced
             || (self.hud_alpha - self.hud_target()).abs() > 0.002
-            || (self.current_photo().is_some() && self.photo_fade < 0.999)
+            || (self.arrow_alpha - self.arrow_target()).abs() > 0.002
             || (self.help_visible
                 && self.show_help_until.saturating_duration_since(now) < HELP_FADE)
             || self.egui_repaint_delay == Duration::ZERO;
@@ -1881,6 +2056,16 @@ impl ApplicationHandler<UserEvent> for App {
             next_deadline = Some(match next_deadline {
                 Some(existing) => existing.min(hud_deadline),
                 None => hud_deadline,
+            });
+        }
+        // Wake when the side arrows' shorter idle timer expires so
+        // their fade starts on time; once faded (alpha snapped to the
+        // 0.0 target) no deadline remains and the loop sleeps.
+        let arrow_deadline = self.last_activity + ARROW_IDLE;
+        if self.arrow_alpha > 0.001 && arrow_deadline > now {
+            next_deadline = Some(match next_deadline {
+                Some(existing) => existing.min(arrow_deadline),
+                None => arrow_deadline,
             });
         }
         if now < help_deadline {
@@ -2038,6 +2223,43 @@ mod tests {
             Some(anchor),
             at(HUD_WAKE_DISTANCE - 0.1, 0.0)
         ));
+    }
+
+    #[test]
+    fn arrows_stay_visible_over_the_edge_zones() {
+        let kept =
+            |x: f64, y: f64| App::arrow_kept_visible_by_hover(Some(at(x, y)), 400.0, 900.0, 1.0);
+        // Left/right 12% strips, at any height.
+        assert!(kept(30.0, 100.0));
+        assert!(kept(390.0, 100.0));
+        // Screen centre is neither zone nor arrow.
+        assert!(!kept(200.0, 450.0));
+    }
+
+    #[test]
+    fn arrows_stay_visible_on_and_around_the_buttons() {
+        let kept =
+            |x: f64, y: f64| App::arrow_kept_visible_by_hover(Some(at(x, y)), 400.0, 900.0, 1.0);
+        // Left arrow rect incl. its absorption margin is x -4..84,
+        // y 406..494 — point (80, 450) is outside the 12% zone (< 48)
+        // but on the button's margin.
+        assert!(kept(80.0, 450.0));
+        // Right arrow mirrored: x 316..404.
+        assert!(kept(320.0, 450.0));
+        // Same x as the left arrow but far above it: not kept.
+        assert!(!kept(80.0, 100.0));
+        // No cursor reported: not kept.
+        assert!(!App::arrow_kept_visible_by_hover(None, 400.0, 900.0, 1.0));
+    }
+
+    #[test]
+    fn arrow_hover_accounts_for_pixels_per_point() {
+        // Physical 800x1800 at 200% scaling: logical arrow geometry
+        // doubles. The expanded left rect is x -8..168, y 812..988.
+        let kept =
+            |x: f64, y: f64| App::arrow_kept_visible_by_hover(Some(at(x, y)), 800.0, 1800.0, 2.0);
+        assert!(kept(150.0, 900.0));
+        assert!(!kept(170.0, 900.0));
     }
 
     #[test]

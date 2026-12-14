@@ -28,7 +28,7 @@ Built with Rust, [`winit`](https://crates.io/crates/winit),
   hover previews, box selection by region, and click-to-open hand-off into
   the viewer. Lazily initialized on first use, so photo startup is
   unaffected.
-- **Slideshow** — `Space`/`S`, 2–30 s interval (`[`/`]`), fade-in per photo;
+- **Slideshow** — `Space`/`S`, 2–30 s interval (`[`/`]`);
   `Esc` stops without closing.
 - **Animated photos** — GIF/WebP play with their frame delays, looping;
   files over 600 frames or 256 MiB fall back to the first frame.

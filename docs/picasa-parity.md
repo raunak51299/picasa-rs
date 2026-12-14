@@ -29,7 +29,7 @@ adds.
 | :--- | :--- | :--- |
 | Rotation | Rotate buttons wrote the rotation to the file. | Done: `R`/`L`, `Ctrl+Left/Right`, and the HUD arrows rotate the view by 90°. Rotation is session-only and never rewrites the file. |
 | Fit / 1:1 | Fit, actual size, and a zoom percentage. | Already present; the existing controls were kept. |
-| Slideshow | Play/pause, interval, full-screen advance. | Done: play/pause button, `Space`/`S`, 2-30 second interval with `[`/`]`, fade-in per photo, and `Esc` stops without closing. |
+| Slideshow | Play/pause, interval, full-screen advance. | Done: play/pause button, `Space`/`S`, 2-30 second interval with `[`/`]`, `Esc` stops without closing. |
 | Delete | `Delete` moved the photo to the Recycle Bin and advanced. | Done: confirmation (disable with `confirm_delete = false`), Recycle Bin via the Windows shell, and advance to the next image. |
 | Info panel | `I` showed file and camera metadata. | Done: overlay with filename, dimensions, size, date, camera, exposure, ISO, focal length, and GPS, plus every EXIF field grouped by IFD in a scrollable list. Photos with GPS coordinates also get an Open in Google Maps button. |
 | Open and share | Reveal in Explorer, open in an editor, copy. | Done: share panel (`C`) with Copy image, Copy path, Open, Show in folder, and Print, plus the `Ctrl+C`, `Ctrl+Shift+C`, `Ctrl+E`, `Ctrl+Enter`, and `Ctrl+P` shortcuts. |

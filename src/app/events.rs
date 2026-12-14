@@ -205,14 +205,11 @@ impl App {
                 if is_current {
                     self.camera.set_image(display_width, display_height);
                     self.apply_session_rotation();
-                    if self.startup_photo_ready {
-                        self.photo_fade = 0.0;
-                        self.photo_fade_start = Instant::now();
-                    } else {
-                        // The native preview already shows this photo. Present
-                        // the GPU version at full opacity so the hand-off is
-                        // seamless instead of fading in from the backdrop.
-                        self.photo_fade = 1.0;
+                    if !self.startup_photo_ready {
+                        // The native preview already shows this photo; the
+                        // GPU version takes over at full opacity (photos
+                        // never fade in — over the transparent scrim that
+                        // would show the desktop through the photo).
                         self.startup_photo_ready = true;
                         log::info!(
                             "startup[{:.1}ms]: current photo uploaded",
