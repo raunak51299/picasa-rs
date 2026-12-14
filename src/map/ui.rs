@@ -175,7 +175,8 @@ impl App {
     /// Floating top-left timeline panel (gpspix-style): histogram over
     /// the axis window, wheel zooms the axis around the cursor, green
     /// handles on the axis select the date range, dragging the
-    /// histogram background pans the axis window.
+    /// histogram background pans the axis window. While a map hover
+    /// preview is shown, its photo's date is marked on the axis.
     fn render_timeline_panel(&mut self, ctx: &egui::Context) {
         if let Some(state) = &mut self.map_state {
             state.timeline_panel_rect = None;
@@ -337,6 +338,25 @@ impl App {
                                 ),
                                 0.0,
                                 dim,
+                            );
+                        }
+                        // Hovered-photo highlight: while the map shows
+                        // a hover preview, mark that photo's exact date
+                        // on the axis with a marker line. Uses the
+                        // previous frame's hover (the panel renders
+                        // before the map widget), which is invisible in
+                        // practice. Dates outside a zoomed axis window
+                        // draw nothing rather than clamping to an edge.
+                        if let Some((_, frac)) = state.hover_timestamp().and_then(|ts| {
+                            crate::map::timeline::hover_highlight(ts, view, bins.len())
+                        }) {
+                            let mx = rect.min.x + frac as f32 * rect.width();
+                            painter.line_segment(
+                                [egui::pos2(mx, rect.top() + 2.0), egui::pos2(mx, axis_y)],
+                                egui::Stroke::new(
+                                    2.0,
+                                    egui::Color32::from_rgba_unmultiplied(255, 190, 60, 235),
+                                ),
                             );
                         }
                         // Axis line + tick marks.

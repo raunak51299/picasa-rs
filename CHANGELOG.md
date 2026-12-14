@@ -7,6 +7,11 @@ Notable changes to picasa-rs. Format follows
 
 ### Added
 
+- While a photo preview is shown on the map (hovering a dot or heat
+  blob), the timeline now marks that photo's date with an amber
+  marker line on the axis, following the previewed photo when
+  arrow-cycling a stack. Dates outside a zoomed axis window draw
+  no marker rather than clamping to an edge.
 - Map mode now centers on the current photo every time it is opened
   and marks its location with a red pin (visible over the heatmap at
   any zoom), so the photo being viewed is unmistakable. Photos

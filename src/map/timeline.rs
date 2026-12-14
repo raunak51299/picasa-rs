@@ -77,6 +77,27 @@ pub fn timeline_drag_at(
     }
 }
 
+/// Map a hovered photo's timestamp to its timeline highlight:
+/// `(bin index, fraction across the axis)`, or `None` when the date
+/// falls outside the visible axis window. The bin uses the same
+/// integer math as [`histogram_range`], so the marker line always
+/// agrees with the painted bars.
+/// Outside dates are never clamped to an edge (that would falsely
+/// imply the photo sits there); a degenerate single-point window
+/// highlights its only instant.
+pub fn hover_highlight(ts: i64, view: (i64, i64), bins_len: usize) -> Option<(usize, f64)> {
+    if bins_len == 0 || ts < view.0 || ts > view.1 {
+        return None;
+    }
+    let span = view.1 - view.0;
+    if span <= 0 {
+        return Some((0, 0.0));
+    }
+    let bin = (((ts - view.0) as i128 * bins_len as i128) / span as i128).min(bins_len as i128 - 1)
+        as usize;
+    Some((bin, (ts - view.0) as f64 / span as f64))
+}
+
 /// Full `(min, max)` timestamp range over the index; `(0, 0)` if empty.
 pub fn full_range(index: &SpatialIndex) -> (i64, i64) {
     index
@@ -219,6 +240,23 @@ pub fn clamp_time_range(range: (i64, i64), full: (i64, i64)) -> (i64, i64) {
 }
 
 impl crate::map::MapState {
+    /// Timestamp of the photo currently displayed in the hover
+    /// preview (the stack entry at the hover index, so arrow-cycling
+    /// a stack retargets it), resolved the same way the preview card
+    /// resolves it: by the stack's photo index when the path still
+    /// matches, else by path lookup. `None` when no preview is up.
+    pub fn hover_timestamp(&self) -> Option<i64> {
+        let hover = self.hover.as_ref()?;
+        let path = hover.stack.get(hover.index)?;
+        let photo = hover
+            .photo_indices
+            .get(hover.index)
+            .and_then(|&i| self.index.photos().get(i as usize))
+            .filter(|p| &p.path == path)
+            .or_else(|| self.index.photos().iter().find(|p| &p.path == path))?;
+        Some(photo.timestamp)
+    }
+
     /// Bins over the axis `view` + full range, cached by photo
     /// generation and view.
     pub fn timeline_data(&mut self, view: (i64, i64)) -> (Arc<Vec<u32>>, (i64, i64)) {
@@ -243,8 +281,11 @@ mod tests {
 
     use super::{
         HANDLE_GRAB_TOLERANCE, HISTOGRAM_BINS, TimelineDrag, clamp_time_range, full_range,
-        histogram_range, pan_axis, selection_outside, timeline_drag_at, wheel_factor, zoom_axis,
+        histogram_range, hover_highlight, pan_axis, selection_outside, timeline_drag_at,
+        wheel_factor, zoom_axis,
     };
+    use crate::map::HoverState;
+    use crate::map::MapState;
 
     fn photo(timestamp: i64) -> GeoPhoto {
         GeoPhoto {
@@ -263,6 +304,60 @@ mod tests {
             index.push(photo(ts));
         }
         index
+    }
+
+    fn state_with_timestamps(timestamps: &[i64]) -> MapState {
+        let mut state = MapState::new(false);
+        for (i, &ts) in timestamps.iter().enumerate() {
+            let mut photo = photo(ts);
+            photo.path = PathBuf::from(format!("p{i}.jpg"));
+            state.index.push(photo);
+        }
+        state
+    }
+
+    #[test]
+    fn hover_timestamp_resolves_displayed_photo() {
+        let mut state = state_with_timestamps(&[100, 200, 300]);
+        assert_eq!(state.hover_timestamp(), None, "no hover, no timestamp");
+        state.hover = Some(HoverState {
+            stack: vec![PathBuf::from("p0.jpg"), PathBuf::from("p1.jpg")],
+            index: 1,
+            bucket_anchor: [0.0, 0.0],
+            photo_indices: vec![0, 1],
+        });
+        assert_eq!(state.hover_timestamp(), Some(200));
+        // Arrow-cycling the stack moves the highlight to the new photo.
+        state.hover.as_mut().unwrap().index = 0;
+        assert_eq!(state.hover_timestamp(), Some(100));
+        // A stale photo index falls back to the stack path lookup.
+        state.hover.as_mut().unwrap().photo_indices = vec![2, 2];
+        assert_eq!(state.hover_timestamp(), Some(100));
+        // Unknown path resolves to nothing.
+        state.hover.as_mut().unwrap().stack = vec![PathBuf::from("gone.jpg")];
+        state.hover.as_mut().unwrap().index = 0;
+        assert_eq!(state.hover_timestamp(), None);
+    }
+
+    #[test]
+    fn hover_highlight_maps_timestamp_to_bin_and_fraction() {
+        let view = (0, 1200);
+        assert_eq!(hover_highlight(600, view, 120), Some((60, 0.5)));
+        assert_eq!(hover_highlight(0, view, 120), Some((0, 0.0)));
+        // The far edge lands in the last bin at fraction 1.
+        assert_eq!(hover_highlight(1200, view, 120), Some((119, 1.0)));
+        // One second before the end still maps inside the last bin.
+        let (bin, frac) = hover_highlight(1199, view, 120).unwrap();
+        assert_eq!(bin, 119);
+        assert!((frac - 1199.0 / 1200.0).abs() < 1e-9);
+        // Outside the zoomed axis view: no marker (never clamped to
+        // an edge, which would imply the date sits there).
+        assert_eq!(hover_highlight(-1, view, 120), None);
+        assert_eq!(hover_highlight(1201, view, 120), None);
+        // Degenerate inputs never highlight.
+        assert_eq!(hover_highlight(600, view, 0), None);
+        assert_eq!(hover_highlight(600, (600, 600), 120), Some((0, 0.0)));
+        assert_eq!(hover_highlight(601, (600, 600), 120), None);
     }
 
     #[test]
