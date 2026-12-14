@@ -779,7 +779,9 @@ impl App {
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_black_alpha(205))
+                        // Near-opaque: at 205 the photo and its drop
+                        // shadow bleed through as a shifting inner band.
+                        .fill(egui::Color32::from_black_alpha(242))
                         .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(24)))
                         .corner_radius(egui::CornerRadius::same(16))
                         .inner_margin(egui::Margin::same(16))
@@ -800,117 +802,133 @@ impl App {
 
                             if let Some(info) = &self.photo_info {
                                 let max_height = info_panel_scroll_height(screen_size.y);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("photo-info-scroll")
-                                    .max_height(max_height)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        egui::Grid::new("photo-info-grid")
-                                            .num_columns(2)
-                                            .spacing([12.0, 5.0])
-                                            .show(ui, |ui| {
-                                                info_row(ui, "File", &info.file_name);
-                                                if let Some((width, height)) = info.dimensions {
-                                                    info_row(
-                                                        ui,
-                                                        "Dimensions",
-                                                        &format!("{width} × {height}"),
-                                                    );
-                                                }
-                                                if let Some(size) = info.file_size {
-                                                    info_row(
-                                                        ui,
-                                                        "Size",
-                                                        &crate::info::format_file_size(size),
-                                                    );
-                                                }
-                                                if let Some(date) = &info.date {
-                                                    info_row(ui, "Date", date);
-                                                }
-                                                if let Some(camera) = &info.camera {
-                                                    info_row(ui, "Camera", camera);
-                                                }
-                                                if let Some(lens) = &info.lens {
-                                                    info_row(ui, "Lens", lens);
-                                                }
-                                                if let Some(exposure) = &info.exposure {
-                                                    info_row(ui, "Exposure", exposure);
-                                                }
-                                                if let Some(aperture) = &info.aperture {
-                                                    info_row(ui, "Aperture", aperture);
-                                                }
-                                                if let Some(iso) = info.iso {
-                                                    info_row(ui, "ISO", &iso.to_string());
-                                                }
-                                                if let Some(focal) = &info.focal_length {
-                                                    info_row(ui, "Focal length", focal);
-                                                }
-                                                if let Some(gps) = &info.gps {
-                                                    info_row(ui, "GPS", gps);
-                                                }
-                                                if info.gps_map_url.is_some() {
-                                                    ui.label(
-                                                        egui::RichText::new("Map")
-                                                            .size(10.0)
-                                                            .color(egui::Color32::from_gray(135)),
-                                                    );
-                                                    if small_button(ui, "Open in Google Maps")
-                                                        .clicked()
-                                                    {
-                                                        actions.push(UiAction::OpenGpsMap);
+                                // Force the scroll viewport height rather
+                                // than relying on the Area's stored size:
+                                // egui Areas persist the previous frame's
+                                // content size, and the first frame here
+                                // (still loading) is one label tall, which
+                                // would freeze the panel at that height.
+                                ui.scope(|ui| {
+                                    ui.set_height(max_height);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("photo-info-scroll")
+                                        .max_height(max_height)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            egui::Grid::new("photo-info-grid")
+                                                .num_columns(2)
+                                                .spacing([12.0, 5.0])
+                                                .show(ui, |ui| {
+                                                    info_row(ui, "File", &info.file_name);
+                                                    if let Some((width, height)) = info.dimensions {
+                                                        info_row(
+                                                            ui,
+                                                            "Dimensions",
+                                                            &format!("{width} × {height}"),
+                                                        );
                                                     }
-                                                    ui.end_row();
-                                                }
-                                            });
+                                                    if let Some(size) = info.file_size {
+                                                        info_row(
+                                                            ui,
+                                                            "Size",
+                                                            &crate::info::format_file_size(size),
+                                                        );
+                                                    }
+                                                    if let Some(date) = &info.date {
+                                                        info_row(ui, "Date", date);
+                                                    }
+                                                    if let Some(camera) = &info.camera {
+                                                        info_row(ui, "Camera", camera);
+                                                    }
+                                                    if let Some(lens) = &info.lens {
+                                                        info_row(ui, "Lens", lens);
+                                                    }
+                                                    if let Some(exposure) = &info.exposure {
+                                                        info_row(ui, "Exposure", exposure);
+                                                    }
+                                                    if let Some(aperture) = &info.aperture {
+                                                        info_row(ui, "Aperture", aperture);
+                                                    }
+                                                    if let Some(iso) = info.iso {
+                                                        info_row(ui, "ISO", &iso.to_string());
+                                                    }
+                                                    if let Some(focal) = &info.focal_length {
+                                                        info_row(ui, "Focal length", focal);
+                                                    }
+                                                    if let Some(gps) = &info.gps {
+                                                        info_row(ui, "GPS", gps);
+                                                    }
+                                                    if info.gps_map_url.is_some() {
+                                                        ui.label(
+                                                            egui::RichText::new("Map")
+                                                                .size(10.0)
+                                                                .color(egui::Color32::from_gray(
+                                                                    135,
+                                                                )),
+                                                        );
+                                                        if small_button(ui, "Open in Google Maps")
+                                                            .clicked()
+                                                        {
+                                                            actions.push(UiAction::OpenGpsMap);
+                                                        }
+                                                        ui.end_row();
+                                                    }
+                                                });
 
-                                        if info.metadata.is_empty() {
-                                            ui.add_space(8.0);
-                                            ui.label(
-                                                egui::RichText::new("No EXIF metadata")
-                                                    .size(10.0)
-                                                    .color(egui::Color32::from_gray(145)),
-                                            );
-                                        } else {
-                                            let count = info
-                                                .metadata
-                                                .iter()
-                                                .map(|section| section.entries.len())
-                                                .sum::<usize>();
-                                            ui.add_space(10.0);
-                                            ui.separator();
-                                            ui.add_space(6.0);
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "All metadata ({count})"
-                                                ))
-                                                .size(11.0)
-                                                .strong()
-                                                .color(egui::Color32::from_gray(190)),
-                                            );
-                                            for (index, section) in info.metadata.iter().enumerate()
-                                            {
+                                            if info.metadata.is_empty() {
+                                                ui.add_space(8.0);
+                                                ui.label(
+                                                    egui::RichText::new("No EXIF metadata")
+                                                        .size(10.0)
+                                                        .color(egui::Color32::from_gray(145)),
+                                                );
+                                            } else {
+                                                let count = info
+                                                    .metadata
+                                                    .iter()
+                                                    .map(|section| section.entries.len())
+                                                    .sum::<usize>();
+                                                ui.add_space(10.0);
+                                                ui.separator();
                                                 ui.add_space(6.0);
                                                 ui.label(
-                                                    egui::RichText::new(&section.label)
-                                                        .size(10.0)
-                                                        .strong()
-                                                        .color(egui::Color32::from_gray(165)),
+                                                    egui::RichText::new(format!(
+                                                        "All metadata ({count})"
+                                                    ))
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(egui::Color32::from_gray(190)),
                                                 );
-                                                ui.add_space(2.0);
-                                                egui::Grid::new(("photo-info-section", index))
-                                                    .num_columns(2)
-                                                    .spacing([12.0, 4.0])
-                                                    .show(ui, |ui| {
-                                                        for entry in &section.entries {
-                                                            info_row(ui, &entry.tag, &entry.value);
-                                                        }
-                                                    });
+                                                for (index, section) in
+                                                    info.metadata.iter().enumerate()
+                                                {
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        egui::RichText::new(&section.label)
+                                                            .size(10.0)
+                                                            .strong()
+                                                            .color(egui::Color32::from_gray(165)),
+                                                    );
+                                                    ui.add_space(2.0);
+                                                    egui::Grid::new(("photo-info-section", index))
+                                                        .num_columns(2)
+                                                        .spacing([12.0, 4.0])
+                                                        .show(ui, |ui| {
+                                                            for entry in &section.entries {
+                                                                info_row(
+                                                                    ui,
+                                                                    &entry.tag,
+                                                                    &entry.value,
+                                                                );
+                                                            }
+                                                        });
+                                                }
                                             }
-                                        }
-                                        // Keep the last row off the panel
-                                        // border when scrolled to the end.
-                                        ui.add_space(6.0);
-                                    });
+                                            // Keep the last row off the panel
+                                            // border when scrolled to the end.
+                                            ui.add_space(6.0);
+                                        });
+                                });
                             } else {
                                 ui.label(
                                     egui::RichText::new("Reading metadata…")
