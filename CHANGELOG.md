@@ -15,6 +15,13 @@ Notable changes to picasa-rs. Format follows
 
 ### Fixed
 
+- The map timeline's green range handles are far easier to grab: the
+  press tolerance around each handle widened from ±8pt to ±14pt, the
+  painted pills grew from 6×12pt to 10×16pt, and the histogram widget
+  gained invisible side padding so a handle flush at the edge (the
+  default full-range selection) can be pressed on its outer half —
+  that half used to be painted outside the widget rect and dead.
+  Hovering a handle now also shows the horizontal-resize cursor.
 - The map right-click menu (Open in Google Maps / Copy coordinates /
   View stack) no longer vanishes as soon as the cursor moves off the
   photo dot toward a menu item. The snapshotted target bucket was

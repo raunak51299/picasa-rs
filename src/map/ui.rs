@@ -275,8 +275,15 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(panel_w - 20.0);
                         let bars_w = ui.available_width();
-                        let (rect, response) =
+                        // The allocated rect is the painted histogram
+                        // plus invisible side padding (HANDLE_GRAB_PAD
+                        // each side): a bound flush at the edge paints
+                        // its handle half outside the histogram, and
+                        // that half must still be pressable.
+                        let (alloc_rect, response) =
                             ui.allocate_exact_size(egui::vec2(bars_w, 44.0), egui::Sense::drag());
+                        let rect = alloc_rect
+                            .shrink2(egui::vec2(crate::map::timeline::HANDLE_GRAB_PAD, 0.0));
                         hist_rect = rect;
                         let painter = ui.painter();
                         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(30, 30, 36));
@@ -382,10 +389,10 @@ impl App {
                         } else {
                             painter.rect_filled(
                                 egui::Rect::from_min_size(
-                                    egui::pos2(start_x - 3.0, axis_y - 6.0),
-                                    egui::vec2(6.0, 12.0),
+                                    egui::pos2(start_x - 5.0, axis_y - 8.0),
+                                    egui::vec2(10.0, 16.0),
                                 ),
-                                2.0,
+                                3.0,
                                 handle_color,
                             );
                         }
@@ -415,10 +422,10 @@ impl App {
                         } else {
                             painter.rect_filled(
                                 egui::Rect::from_min_size(
-                                    egui::pos2(end_x - 3.0, axis_y - 6.0),
-                                    egui::vec2(6.0, 12.0),
+                                    egui::pos2(end_x - 5.0, axis_y - 8.0),
+                                    egui::vec2(10.0, 16.0),
                                 ),
-                                2.0,
+                                3.0,
                                 handle_color,
                             );
                         }
@@ -426,27 +433,15 @@ impl App {
                         if response.drag_started()
                             && let Some(pos) = response.interact_pointer_pos()
                         {
-                            let near_start = (pos.x - start_x).abs() <= 8.0;
-                            let near_end = (pos.x - end_x).abs() <= 8.0;
-                            // Grabbing an off-view edge (chevron side) starts
-                            // setting that bound directly.
-                            let near_left_edge = start_out && pos.x - rect.min.x <= 8.0;
-                            let near_right_edge = end_out && rect.right() - pos.x <= 8.0;
-                            state.timeline_drag = Some(if near_left_edge {
-                                crate::map::timeline::TimelineDrag::Start
-                            } else if near_right_edge {
-                                crate::map::timeline::TimelineDrag::End
-                            } else if near_start
-                                && (!near_end || (pos.x - start_x).abs() <= (pos.x - end_x).abs())
-                            {
-                                crate::map::timeline::TimelineDrag::Start
-                            } else if near_end {
-                                crate::map::timeline::TimelineDrag::End
-                            } else {
-                                crate::map::timeline::TimelineDrag::Pan {
-                                    grab_ts: ts_at(pos),
-                                }
-                            });
+                            state.timeline_drag = Some(crate::map::timeline::timeline_drag_at(
+                                pos,
+                                rect,
+                                start_x,
+                                end_x,
+                                start_out,
+                                end_out,
+                                ts_at(pos),
+                            ));
                         }
                         if response.dragged()
                             && let Some(pos) = response.interact_pointer_pos()
@@ -479,6 +474,44 @@ impl App {
                         }
                         if response.drag_stopped() {
                             state.timeline_drag = None;
+                        }
+
+                        // Cursor affordance for the (invisible) grab
+                        // zones: horizontal-resize over a handle, grab
+                        // over the histogram background, grabbing while
+                        // a pan drag is in flight.
+                        let cursor_icon = if response.dragged() {
+                            match state.timeline_drag {
+                                Some(crate::map::timeline::TimelineDrag::Start)
+                                | Some(crate::map::timeline::TimelineDrag::End) => {
+                                    Some(egui::CursorIcon::ResizeHorizontal)
+                                }
+                                Some(crate::map::timeline::TimelineDrag::Pan { .. }) => {
+                                    Some(egui::CursorIcon::Grabbing)
+                                }
+                                None => None,
+                            }
+                        } else if let Some(pos) = ui.input(|input| input.pointer.latest_pos())
+                            && alloc_rect.contains(pos)
+                        {
+                            Some(
+                                match crate::map::timeline::timeline_drag_at(
+                                    pos, rect, start_x, end_x, start_out, end_out, 0,
+                                ) {
+                                    crate::map::timeline::TimelineDrag::Start
+                                    | crate::map::timeline::TimelineDrag::End => {
+                                        egui::CursorIcon::ResizeHorizontal
+                                    }
+                                    crate::map::timeline::TimelineDrag::Pan { .. } => {
+                                        egui::CursorIcon::Grab
+                                    }
+                                },
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(icon) = cursor_icon {
+                            ui.ctx().set_cursor_icon(icon);
                         }
 
                         // Axis-window end dates.

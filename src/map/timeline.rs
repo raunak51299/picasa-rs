@@ -27,6 +27,56 @@ pub enum TimelineDrag {
     Pan { grab_ts: i64 },
 }
 
+/// Invisible grab half-width (points) around a selection handle. The
+/// painted pill is only 10pt wide, so this tolerance is what users
+/// actually aim at; 14pt each side keeps a press that is visibly
+/// "on the handle" from falling through to an axis pan (which at
+/// full view is a no-op, i.e. reads as the handle being dead).
+pub const HANDLE_GRAB_TOLERANCE: f32 = 14.0;
+
+/// Invisible grab padding (points) added on both sides of the
+/// painted histogram inside the panel widget's allocated rect. A
+/// selection bound at the edge (the default full-range selection)
+/// paints its handle flush with the histogram edge, half outside
+/// it; without this padding that outer half is unpressable.
+pub const HANDLE_GRAB_PAD: f32 = 10.0;
+
+/// Classify a timeline press at `pos` (points; may sit in the grab
+/// padding outside `rect`). Off-view bounds
+/// (`start_out` / `end_out`) grab from their edge zone; otherwise
+/// the nearer handle within [`HANDLE_GRAB_TOLERANCE`] wins (ties go
+/// to Start, preserving the previous behaviour for narrow
+/// selections whose zones overlap); anything else pans the axis
+/// from `grab_ts`.
+pub fn timeline_drag_at(
+    pos: egui::Pos2,
+    rect: egui::Rect,
+    start_x: f32,
+    end_x: f32,
+    start_out: bool,
+    end_out: bool,
+    grab_ts: i64,
+) -> TimelineDrag {
+    let tol = HANDLE_GRAB_TOLERANCE;
+    let near_start = (pos.x - start_x).abs() <= tol;
+    let near_end = (pos.x - end_x).abs() <= tol;
+    // Grabbing an off-view edge (chevron side) sets that bound
+    // directly; the zone extends into the side padding.
+    let near_left_edge = start_out && pos.x - rect.min.x <= tol;
+    let near_right_edge = end_out && rect.right() - pos.x <= tol;
+    if near_left_edge {
+        TimelineDrag::Start
+    } else if near_right_edge {
+        TimelineDrag::End
+    } else if near_start && (!near_end || (pos.x - start_x).abs() <= (pos.x - end_x).abs()) {
+        TimelineDrag::Start
+    } else if near_end {
+        TimelineDrag::End
+    } else {
+        TimelineDrag::Pan { grab_ts }
+    }
+}
+
 /// Full `(min, max)` timestamp range over the index; `(0, 0)` if empty.
 pub fn full_range(index: &SpatialIndex) -> (i64, i64) {
     index
@@ -192,8 +242,8 @@ mod tests {
     use crate::map::spatial::{GeoPhoto, SpatialIndex, latlon_to_mercator};
 
     use super::{
-        HISTOGRAM_BINS, clamp_time_range, full_range, histogram_range, pan_axis, selection_outside,
-        wheel_factor, zoom_axis,
+        HANDLE_GRAB_TOLERANCE, HISTOGRAM_BINS, TimelineDrag, clamp_time_range, full_range,
+        histogram_range, pan_axis, selection_outside, timeline_drag_at, wheel_factor, zoom_axis,
     };
 
     fn photo(timestamp: i64) -> GeoPhoto {
@@ -313,6 +363,61 @@ mod tests {
         assert!((wheel_factor(-100.0) - 1.6487).abs() < 1e-3);
         assert!(wheel_factor(10_000.0).is_finite());
         assert!(wheel_factor(-10_000.0).is_finite());
+    }
+
+    #[test]
+    fn timeline_drag_at_grabs_handles_within_tolerance() {
+        let at = |x: f32| egui::pos2(x, 0.0);
+        // Rect 0..100, handles at 20 and 80, both bounds in view.
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 10.0));
+        let classify = |x: f32| timeline_drag_at(at(x), rect, 20.0, 80.0, false, false, 42);
+        assert_eq!(classify(20.0), TimelineDrag::Start);
+        assert_eq!(classify(80.0), TimelineDrag::End);
+        // Just inside the tolerance still grabs (the painted pill is
+        // far narrower than the zone users aim at).
+        assert_eq!(
+            classify(20.0 + HANDLE_GRAB_TOLERANCE - 0.5),
+            TimelineDrag::Start
+        );
+        assert_eq!(
+            classify(80.0 - HANDLE_GRAB_TOLERANCE + 0.5),
+            TimelineDrag::End
+        );
+        // Just outside both zones pans the axis instead.
+        assert_eq!(
+            classify(20.0 + HANDLE_GRAB_TOLERANCE + 0.5),
+            TimelineDrag::Pan { grab_ts: 42 }
+        );
+        assert_eq!(classify(50.0), TimelineDrag::Pan { grab_ts: 42 });
+    }
+
+    #[test]
+    fn timeline_drag_at_nearest_handle_wins_when_zones_overlap() {
+        let at = |x: f32| egui::pos2(x, 0.0);
+        // Narrow selection: handles 48 and 52, zones overlap.
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 10.0));
+        let classify = |x: f32| timeline_drag_at(at(x), rect, 48.0, 52.0, false, false, 7);
+        assert_eq!(classify(49.0), TimelineDrag::Start);
+        assert_eq!(classify(51.0), TimelineDrag::End);
+        // Exact tie goes to Start (previous behaviour).
+        assert_eq!(classify(50.0), TimelineDrag::Start);
+    }
+
+    #[test]
+    fn timeline_drag_at_off_view_edges_grab_from_padding() {
+        let at = |x: f32| egui::pos2(x, 0.0);
+        // Both bounds off-view (axis zoomed inside the selection):
+        // handle xs clamp to the rect edges.
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 10.0));
+        let classify = |x: f32| timeline_drag_at(at(x), rect, 0.0, 100.0, true, true, 9);
+        // In the left grab padding, outside the painted rect.
+        assert_eq!(classify(-5.0), TimelineDrag::Start);
+        assert_eq!(classify(105.0), TimelineDrag::End);
+        // Inside the edge zones.
+        assert_eq!(classify(3.0), TimelineDrag::Start);
+        assert_eq!(classify(97.0), TimelineDrag::End);
+        // Middle still pans.
+        assert_eq!(classify(50.0), TimelineDrag::Pan { grab_ts: 9 });
     }
 
     #[test]
