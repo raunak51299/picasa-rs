@@ -10,9 +10,13 @@ Notable changes to picasa-rs. Format follows
 - Photo info panel no longer freezes at a tiny height: egui Areas
   persist their previous frame's size, and the panel's first frame
   (still loading) is one label tall, which capped the scroll area
-  forever. The scroll viewport height is now forced explicitly.
-  The panel fill is also near-opaque so the photo and its drop
-  shadow no longer bleed through as an inner band.
+  forever. The scroll viewport height is now forced explicitly,
+  ending just above the bottom control bar. The panel fill is also
+  near-opaque so the photo and its drop shadow no longer bleed
+  through as an inner band.
+- Closing in windowed mode no longer shows the inner UI vanishing
+  first and the empty window frame lingering: the window is hidden
+  the moment quit is initiated, so teardown happens invisibly.
 
 ## [0.3.0] - 2026-12-14
 

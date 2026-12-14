@@ -1130,10 +1130,10 @@ fn loading_thumb_draw_size(texture_size: egui::Vec2, screen_size: egui::Vec2) ->
 
 /// Top offset of the photo-info panel (see its `Area` anchor).
 const INFO_PANEL_TOP: f32 = 64.0;
-/// Space kept below the info panel so its border is never flush with the
-/// window edge. The panel temporarily overlays the filmstrip/control bar
-/// rather than reserving height for them.
-const INFO_PANEL_BOTTOM: f32 = 18.0;
+/// Space kept below the info panel: the panel ends just above the
+/// bottom control bar (anchored 96px from the bottom, ~38px tall)
+/// plus a small gap, so it never overlaps the bar or filmstrip.
+const INFO_PANEL_BOTTOM: f32 = 144.0;
 
 /// Total height of the photo-info panel for a viewport of this height:
 /// everything between its top offset and the bottom margin.
@@ -1314,10 +1314,11 @@ mod tests {
 
     #[test]
     fn info_panel_uses_the_full_height_between_its_margins() {
-        // 800pt viewport: top offset 64 + bottom margin 18.
-        assert_eq!(info_panel_height(800.0), 718.0);
+        // 800pt viewport: top offset 64, bottom reserve 144 (ends just
+        // above the bottom control bar).
+        assert_eq!(info_panel_height(800.0), 592.0);
         // Panel height minus frame margins (32) and header row (30).
-        assert_eq!(info_panel_scroll_height(800.0), 656.0);
+        assert_eq!(info_panel_scroll_height(800.0), 530.0);
     }
 
     #[test]
