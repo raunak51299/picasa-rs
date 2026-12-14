@@ -2,7 +2,8 @@
 
 A fast, Picasa-inspired photo viewer for Windows: a borderless fullscreen
 overlay that dims the desktop behind the photo so you can scrub through a
-folder with the arrow keys. Clicking the dimmed desktop drops into a
+folder with the arrow keys or the on-screen side arrows. Clicking the
+dimmed desktop drops into a
 photo-sized window with a native title bar.
 
 Built with Rust, [`winit`](https://crates.io/crates/winit),
@@ -15,21 +16,27 @@ Built with Rust, [`winit`](https://crates.io/crates/winit),
 - **Instant startup** — a native Win32 preview paints the scrim in ~20 ms and
   the first photo in ~0.1 s while the GPU initializes (~1 s of DX12 setup).
 - **Smooth viewing** — cursor-anchored zoom (stays put under the pointer),
-  drag panning, critically damped motion, GPU mipmaps for clean downscaling.
+  drag panning (also at fit size, Picasa-style: drag a fitted photo
+  anywhere; `0`/Fit recentres), critically damped motion, GPU mipmaps
+  for clean downscaling.
 - **EXIF-aware** — all 8 orientations applied (GPU for full-size, CPU for
   thumbnails); `I` opens a panel with camera data, every EXIF field by IFD,
   and a Google Maps link when GPS coordinates exist.
-- **Folder browsing** — `Left`/`Right` with wrap-around, natural filename
-  sort, neighbor prefetch, virtualized filmstrip (scroll the whole folder,
-  thumbnails load lazily). Drag-and-drop a file or folder to open it.
+- **Folder browsing** — `Left`/`Right` with wrap-around, on-screen `‹`/`›`
+  edge arrows, natural filename sort, neighbor prefetch, virtualized
+  filmstrip (scroll the whole folder, thumbnails load lazily). The
+  incoming photo appears instantly (thumbnail skeleton, then the full
+  image) instead of flashing the blank backdrop. Drag-and-drop a file
+  or folder to open it.
 - **GPS density map** (`M` or the HUD **Map** button) — every geotagged
   photo in the folder plotted on a standard OpenStreetMap basemap (light
   tiles only), with a GPU density heatmap, a time-filterable histogram,
   hover previews, box selection by region, and click-to-open hand-off into
   the viewer. Lazily initialized on first use, so photo startup is
   unaffected.
-- **Slideshow** — `Space`/`S`, 2–30 s interval (`[`/`]`);
-  `Esc` stops without closing.
+- **Slideshow** — `Space`/`S`, 2–30 s interval (`[`/`]`), or the HUD
+  **Slideshow** button, which opens a panel with the play/pause and
+  interval controls; `Esc` stops without closing.
 - **Animated photos** — GIF/WebP play with their frame delays, looping;
   files over 600 frames or 256 MiB fall back to the first frame.
 - **Everyday actions** — Recycle Bin delete (`Delete`, with confirmation),
@@ -76,9 +83,10 @@ have no console window; debug builds keep one.
 | Input | Action |
 | :--- | :--- |
 | `Left` / `Right`, `Home` / `End` | Previous / next (wraps), first / last |
+| Click the `‹` / `›` side arrows | Previous / next photo |
 | Mouse wheel | Zoom around the cursor |
 | `Up` / `Down` | Zoom in / out around the centre |
-| Drag | Pan (drag the filmstrip to scroll it) |
+| Drag | Pan — also at fit size (drag the photo anywhere); drag the filmstrip to scroll it |
 | Double-click / `1`, `0` | Toggle fit ↔ 1:1, reset view |
 | Drop a file or folder | Open it, rebuild the listing |
 | `Space` / `S`, `[` / `]` | Slideshow play/pause, interval −/+ |
@@ -95,7 +103,9 @@ have no console window; debug builds keep one.
 | Click outside the photo | Fullscreen → photo-sized window (inert when windowed) |
 | Drag window edge/corner | Resize (windowed) |
 
-HUD and filmstrip appear on real mouse movement and fade after 3 s idle.
+HUD and filmstrip appear on real mouse movement and fade after 3 s idle;
+the side arrows fade after 2 s, and stay while the pointer is in a side
+edge zone or over an arrow.
 
 **In Map mode** (`M`, `Esc`, or the top-right **Back to Photo** button
 returns to the photo):
