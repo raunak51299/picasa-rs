@@ -182,6 +182,42 @@ pub fn smooth_scale(current: f32, target: f32) -> f32 {
     }
 }
 
+/// egui scroll units per wheel notch: a 120-unit OS notch arrives
+/// as `smooth_scroll_delta` pieces summing to 40.0 (measured).
+pub const WHEEL_STEP_DELTA: f32 = 40.0;
+
+/// Plan discrete axis-zoom steps from accumulated wheel delta:
+/// returns `(new accumulator, signed steps)` where +1 step is one
+/// wheel notch zooming in (see [`wheel_factor`]). egui's smooth
+/// scroll spreads a notch over many frames; applying those
+/// micro-deltas directly mutates the span every frame, so bucket
+/// counts/heights repaint chaotically while settling. Accumulating
+/// to whole notches keeps the span constant between steps. A step
+/// fires once the accumulator passes half a notch (the smoothed
+/// pieces of one notch sum to ~[`WHEEL_STEP_DELTA`] with float
+/// noise, so firing at exactly the full amount can miss a notch
+/// entirely; firing at half keeps latency at ~2 frames and the
+/// long-run rate at one step per notch). At most 4 steps per
+/// frame; excess delta is dropped (remainder clamped below one
+/// notch). Non-finite input resets the accumulator.
+pub fn timeline_wheel_steps(accum: f32, delta_y: f32) -> (f32, i32) {
+    let mut a = accum + delta_y;
+    if !a.is_finite() {
+        return (0.0, 0);
+    }
+    let fire = WHEEL_STEP_DELTA / 2.0;
+    let mut steps: i32 = 0;
+    while a > fire && steps < 4 {
+        a -= WHEEL_STEP_DELTA;
+        steps += 1;
+    }
+    while a < -fire && steps > -4 {
+        a += WHEEL_STEP_DELTA;
+        steps -= 1;
+    }
+    (a.clamp(-39.0, 39.0), steps)
+}
+
 /// Normalize a range into `full` (swap ends, clamp inside).
 fn clamp_into(range: (i64, i64), full: (i64, i64)) -> (i64, i64) {
     let (mut start, mut end) = range;
@@ -251,9 +287,10 @@ pub fn pan_axis(view: (i64, i64), full: (i64, i64), delta: i64) -> (i64, i64) {
     (start, start + span)
 }
 
-/// Span multiplier for one wheel event. egui reports wheel-up (away
-/// from the user, zoom in) as positive `delta_y` (~100 per notch), so
-/// positive deltas shrink the span: one notch ≈ 0.61×.
+/// Span multiplier for a wheel delta. egui reports wheel-up (away
+/// from the user, zoom in) as positive `delta_y`, so positive deltas
+/// shrink the span. The timeline applies this per discrete step of
+/// [`WHEEL_STEP_DELTA`] units (≈0.82× per notch).
 pub fn wheel_factor(delta_y: f32) -> f64 {
     (-delta_y as f64 * 0.005).exp()
 }
@@ -341,8 +378,8 @@ mod tests {
 
     use super::{
         HANDLE_GRAB_TOLERANCE, TimelineDrag, clamp_time_range, full_range, histogram_window,
-        hover_bucket, pan_axis, selection_outside, smooth_scale, timeline_drag_at, wheel_factor,
-        zoom_axis,
+        hover_bucket, pan_axis, selection_outside, smooth_scale, timeline_drag_at,
+        timeline_wheel_steps, wheel_factor, zoom_axis,
     };
     use crate::map::HoverState;
     use crate::map::MapState;
@@ -621,6 +658,28 @@ mod tests {
             s = n;
         }
         assert_eq!(s, 100.0);
+    }
+
+    #[test]
+    fn timeline_wheel_steps_accumulate_to_whole_notches() {
+        // Steps fire past half a notch (20 units), subtract a whole
+        // notch (40); remainder may sit negative as delta credit.
+        assert_eq!(timeline_wheel_steps(0.0, 100.0), (20.0, 2));
+        assert_eq!(timeline_wheel_steps(0.0, 20.0), (20.0, 0));
+        assert_eq!(timeline_wheel_steps(20.0, 12.0), (-8.0, 1));
+        assert_eq!(timeline_wheel_steps(32.0, 12.0), (4.0, 1));
+        // Steady state: a full notch from the leftover credit fires
+        // exactly one step and returns to it.
+        assert_eq!(timeline_wheel_steps(-15.0, 40.0), (-15.0, 1));
+        assert_eq!(timeline_wheel_steps(0.0, -60.0), (-20.0, -1));
+        // Opposite deltas cancel in the accumulator.
+        assert_eq!(timeline_wheel_steps(36.0, -80.0), (-4.0, -1));
+        // One frame applies at most 4 steps; excess is dropped.
+        let (remainder, steps) = timeline_wheel_steps(0.0, 4000.0);
+        assert_eq!(steps, 4);
+        assert!(remainder.abs() < 40.0, "remainder clamped: {remainder}");
+        // Non-finite input resets to a clean accumulator.
+        assert_eq!(timeline_wheel_steps(0.0, f32::NAN), (0.0, 0));
     }
 
     #[test]

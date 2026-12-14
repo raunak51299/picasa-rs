@@ -302,15 +302,57 @@ impl App {
                         // the eased scale keeps the one remaining
                         // rescale (max bucket entering/leaving, zoom
                         // settling) from reading as jiggle.
+                        // Max over drawable buckets only, using the
+                        // same clamp test as the draw loop below: a
+                        // partial edge bucket can be counted here yet
+                        // have a sub-pixel sliver in view (skipped when
+                        // drawn), and must not inflate the scale —
+                        // that halved every bar at some zoom levels.
                         let target_max = buckets
                             .iter()
+                            .filter(|(id, _)| {
+                                let start_ts = full.0
+                                    + ((*id as i128 * view_span as i128)
+                                        / crate::map::timeline::HISTOGRAM_BINS as i128)
+                                        as i64;
+                                let x0 = rect.min.x
+                                    + ((start_ts - view.0) as f32 / view_span as f32)
+                                        * rect.width();
+                                let bin_w =
+                                    rect.width() / crate::map::timeline::HISTOGRAM_BINS as f32;
+                                // ≥1px actually drawn: a sub-pixel
+                                // sliver passes a `> 0` test but
+                                // renders invisibly while still
+                                // inflating the scale.
+                                (x0 + bin_w - 1.0).min(rect.right()) - x0.max(rect.min.x) >= 1.0
+                            })
                             .map(|(_, count)| *count)
                             .max()
                             .unwrap_or(1)
                             .max(1) as f32;
-                        state.histogram_scale =
-                            crate::map::timeline::smooth_scale(state.histogram_scale, target_max);
+                        let raw_span = view.1 - view.0;
+                        let span_changed = state.histogram_span != Some(raw_span);
+                        let generation_changed =
+                            state.histogram_generation != state.photos_generation;
+                        // Zoom steps are discrete (see the wheel
+                        // handler below), so on a step frame span,
+                        // buckets, scale, and heights all change once
+                        // together — no per-frame churn, no lag dip.
+                        // On pan frames (span constant) the scale
+                        // eases so a max bucket entering/leaving
+                        // doesn't rescale every bar in one frame. A
+                        // generation change snaps the scale too.
+                        if generation_changed || span_changed {
+                            state.histogram_scale = target_max;
+                        } else {
+                            state.histogram_scale = crate::map::timeline::smooth_scale(
+                                state.histogram_scale,
+                                target_max,
+                            );
+                        }
                         let scale = state.histogram_scale.max(1.0);
+                        state.histogram_span = Some(raw_span);
+                        state.histogram_generation = state.photos_generation;
                         let bin_w = rect.width() / crate::map::timeline::HISTOGRAM_BINS as f32;
                         let axis_y = rect.bottom() - 8.0;
                         let bar_avail = axis_y - rect.top() - 2.0;
@@ -329,19 +371,19 @@ impl App {
                             if count == 0 {
                                 continue;
                             }
+                            let h = (bar_avail * count as f32 / scale).min(bar_avail);
                             let bin_start_ts = full.0
                                 + ((id as i128 * view_span as i128)
                                     / crate::map::timeline::HISTOGRAM_BINS as i128)
                                     as i64;
                             let inside = bin_start_ts >= range.0 && bin_start_ts <= range.1;
-                            let color = if Some(id) == hover_id {
+                            let color = if count > 0 && Some(id) == hover_id {
                                 egui::Color32::from_rgb(255, 190, 60)
                             } else if inside {
                                 egui::Color32::from_rgb(110, 165, 225)
                             } else {
                                 egui::Color32::from_rgb(95, 100, 110)
                             };
-                            let h = (bar_avail * count as f32 / scale).min(bar_avail);
                             // Absolute bucket: x from its start time,
                             // clamped to the histogram rect (edge
                             // buckets are partial while panning).
@@ -609,6 +651,11 @@ impl App {
                 state.timeline_panel_rect = Some(ui.min_rect());
                 // Wheel over the whole panel zooms the axis (consumed
                 // here, before the map widget renders and sees it).
+                // Delta accumulates into whole-notch steps so the span
+                // only ever changes discretely — applying egui's
+                // per-frame smooth-scroll micro-deltas directly made
+                // bucket widths (hence every bar) churn each frame
+                // while the wheel settled.
                 if ui.rect_contains_pointer(ui.min_rect()) {
                     let delta =
                         ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
@@ -616,15 +663,32 @@ impl App {
                         && let Some(pos) = ui.input(|input| input.pointer.latest_pos())
                         && hist_rect != egui::Rect::NOTHING
                     {
-                        let f = ((pos.x - hist_rect.min.x) / hist_rect.width()).clamp(0.0, 1.0);
-                        let center_ts = view.0 + (f * view_span as f32) as i64;
-                        state.timeline_view = crate::map::timeline::zoom_axis(
-                            view,
-                            full,
-                            center_ts,
-                            crate::map::timeline::wheel_factor(delta.y),
+                        let (accum, steps) = crate::map::timeline::timeline_wheel_steps(
+                            state.timeline_wheel_accum,
+                            delta.y,
                         );
-                        state.hover = None;
+                        state.timeline_wheel_accum = accum;
+                        if steps != 0 {
+                            let factor = crate::map::timeline::wheel_factor(if steps > 0 {
+                                crate::map::timeline::WHEEL_STEP_DELTA
+                            } else {
+                                -crate::map::timeline::WHEEL_STEP_DELTA
+                            });
+                            for _ in 0..steps.unsigned_abs() {
+                                let current_view = state.timeline_view;
+                                let current_span = (current_view.1 - current_view.0).max(1);
+                                let f =
+                                    ((pos.x - hist_rect.min.x) / hist_rect.width()).clamp(0.0, 1.0);
+                                let center_ts = current_view.0 + (f * current_span as f32) as i64;
+                                state.timeline_view = crate::map::timeline::zoom_axis(
+                                    current_view,
+                                    full,
+                                    center_ts,
+                                    factor,
+                                );
+                            }
+                            state.hover = None;
+                        }
                     }
                 }
             });

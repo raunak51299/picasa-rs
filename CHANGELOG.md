@@ -26,7 +26,14 @@ Notable changes to picasa-rs. Format follows
   count never changes while panning (bars slide sideways instead of
   being repartitioned every frame), and the height scale eases
   toward each view's max bucket instead of snapping to it when the
-  tallest bucket splits, merges, or leaves the view.
+  tallest bucket splits, merges, or leaves the view. Wheel zoom is
+  also discrete now: egui's smoothed per-frame scroll deltas
+  accumulate into whole-notch steps (one OS notch measures 40
+  smoothed units) applied at once, so the span — and with it every
+  bucket count — no longer changes on every frame while a notch
+  settles. The normalization max ignores edge buckets whose visible
+  sliver is under a pixel, which previously halved every bar at
+  some zoom levels.
 - The map timeline's green range handles are far easier to grab: the
   press tolerance around each handle widened from ±8pt to ±14pt, the
   painted pills grew from 6×12pt to 10×16pt, and the histogram widget

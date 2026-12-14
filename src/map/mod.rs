@@ -268,6 +268,13 @@ pub struct MapState {
     /// Eased histogram normalization scale (see
     /// `timeline::smooth_scale`); 0 = unset, snaps to the max bucket.
     pub histogram_scale: f32,
+    /// Axis span / photo generation the histogram scale was last
+    /// snapped at (`u64::MAX` generation = never, forces a snap).
+    pub histogram_span: Option<i64>,
+    pub histogram_generation: u64,
+    /// Accumulated wheel delta toward the next whole axis-zoom step
+    /// (see `timeline::timeline_wheel_steps`).
+    pub timeline_wheel_accum: f32,
     /// Memoized "View filtered (N)" count for the timeline panel, keyed
     /// by photo generation + filter range + listing identity, so a
     /// stationary frame does not recount the whole library every frame.
@@ -325,6 +332,9 @@ impl MapState {
             heatmap_points: Arc::new(Vec::new()),
             timeline_cache: None,
             histogram_scale: 0.0,
+            histogram_span: None,
+            histogram_generation: u64::MAX,
+            timeline_wheel_accum: 0.0,
             timeline_scope_cache: None,
             timeline_drag: None,
         }
