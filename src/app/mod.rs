@@ -891,6 +891,7 @@ impl App {
                     // Every entry to Map mode centers on the photo being
                     // viewed (its pin marks the spot on the heatmap).
                     state.center_on_current = true;
+                    state.show_current_pin = true;
                 }
                 self.view_mode = ViewMode::Map;
                 self.start_map_scan_if_needed();

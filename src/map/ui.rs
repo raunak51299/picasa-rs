@@ -87,35 +87,38 @@ fn draw_current_photo_pin(painter: &egui::Painter, tip: egui::Pos2) {
     // Soft ground shadow under the tip.
     painter.add(egui::Shape::ellipse_filled(
         tip + egui::vec2(0.0, 1.5),
-        egui::vec2(10.0, 3.5),
+        egui::vec2(8.0, 2.8),
         egui::Color32::from_rgba_unmultiplied(0, 0, 0, 70),
     ));
-    let head = tip + egui::vec2(0.0, -26.0);
+    let head = tip + egui::vec2(0.0, -19.0);
     // Teardrop body tapering from the head's sides to the tip; the
     // base corners sit just inside the head circle so the union
     // reads as one smooth pin silhouette.
     painter.add(egui::Shape::convex_polygon(
         vec![
-            head + egui::vec2(-13.0, 7.0),
-            head + egui::vec2(13.0, 7.0),
+            head + egui::vec2(-9.0, 5.0),
+            head + egui::vec2(9.0, 5.0),
             tip,
         ],
         red,
         egui::Stroke::NONE,
     ));
-    painter.circle_filled(head, 15.0, red);
+    painter.circle_filled(head, 11.0, red);
     painter.circle_stroke(
         head,
-        15.0,
-        egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(120, 10, 10, 160)),
+        11.0,
+        egui::Stroke::new(
+            1.25,
+            egui::Color32::from_rgba_unmultiplied(120, 10, 10, 160),
+        ),
     );
     // Gloss highlight + the white centre hole of a classic map pin.
     painter.circle_filled(
-        head + egui::vec2(-6.0, -7.0),
-        3.5,
+        head + egui::vec2(-4.5, -5.0),
+        2.6,
         egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
     );
-    painter.circle_filled(head, 6.5, egui::Color32::WHITE);
+    painter.circle_filled(head, 5.0, egui::Color32::WHITE);
 }
 
 /// `YYYY-MM-DD HH:MM` for hover-card timestamps (naive, as-if-UTC).
@@ -1282,6 +1285,9 @@ impl App {
                 && rect.contains(release)
                 && !over_overlay(origin)
             {
+                // Any click on the map dismisses the current-photo pin
+                // (pan drags and wheel zoom never reach this branch).
+                state.show_current_pin = false;
                 match hit_bucket(release) {
                     Some(bi) if buckets[bi].photo_indices.len() >= 2 => {
                         if crate::map::should_drill_down(projector.zoom(), state.layer_mode) {
@@ -1479,7 +1485,9 @@ impl App {
             // Current-photo location pin, over heatmap and markers at
             // every zoom and regardless of the timeline filter: the
             // photo being viewed stays unmistakable on the density map.
-            if let Some(cur) = current_path.as_deref()
+            // Hidden after the first map click (see the click branch).
+            if state.show_current_pin
+                && let Some(cur) = current_path.as_deref()
                 && let Some(photo) = state.index.photos().iter().find(|p| p.path == cur)
             {
                 let tip = projector.project(lon_lat(photo.lon, photo.lat)).to_pos2();

@@ -204,6 +204,10 @@ pub struct MapState {
     pub pending_center: Option<(f64, f64)>,
     /// When true, the next completed scan centers on the current photo.
     pub center_on_current: bool,
+    /// Whether the red pin marking the current photo is shown.
+    /// Reset to true on every entry to Map mode; cleared by a click
+    /// on the map (pan drags and zoom gestures leave it alone).
+    pub show_current_pin: bool,
     /// Set when a scan completes; consumed by `App::poll_map_scan`.
     pub scan_completed: bool,
     pub tiles: Option<walkers::HttpTiles>,
@@ -269,6 +273,7 @@ impl MapState {
             status: MapStatus::Idle,
             pending_center: None,
             center_on_current: false,
+            show_current_pin: true,
             scan_completed: false,
             tiles: None,
             tile_cleanup: None,
