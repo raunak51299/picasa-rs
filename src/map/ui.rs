@@ -299,38 +299,28 @@ impl App {
                         let bin_w = rect.width() / bins.len() as f32;
                         let axis_y = rect.bottom() - 8.0;
                         // Hovered-photo highlight: while the map shows
-                        // a hover preview, mark that photo's date on
-                        // the axis with a marker line snapped to the
-                        // centre of its histogram bar (the exact
-                        // intra-bin position is sub-pixel at this scale
-                        // and reads as misaligned with the bars).
-                        // Painted *before* the bars below so the photo's
-                        // own bar draws over the line's base — the line
-                        // visibly grows out of its bar. Uses the previous
-                        // frame's hover (the panel renders before the
-                        // map widget), invisible in practice. Dates
-                        // outside a zoomed axis window draw nothing
-                        // rather than clamping to an edge.
-                        if let Some((bin, _)) = state.hover_timestamp().and_then(|ts| {
-                            crate::map::timeline::hover_highlight(ts, view, bins.len())
-                        }) {
-                            let mx =
-                                rect.min.x + bin as f32 * bin_w + ((bin_w - 1.0).max(1.0) / 2.0);
-                            painter.line_segment(
-                                [egui::pos2(mx, rect.top() + 2.0), egui::pos2(mx, axis_y)],
-                                egui::Stroke::new(
-                                    2.0,
-                                    egui::Color32::from_rgba_unmultiplied(255, 190, 60, 235),
-                                ),
-                            );
-                        }
+                        // a hover preview, that photo's own histogram
+                        // bar is recolored amber in the loop below (no
+                        // overlay marker). Uses the previous frame's
+                        // hover (the panel renders before the map
+                        // widget), invisible in practice. Dates outside
+                        // a zoomed axis window highlight nothing rather
+                        // than clamping to an edge bin.
+                        let hover_bin = state
+                            .hover_timestamp()
+                            .and_then(|ts| {
+                                crate::map::timeline::hover_highlight(ts, view, bins.len())
+                            })
+                            .map(|(bin, _)| bin);
                         for (i, &count) in bins.iter().enumerate() {
                             if count == 0 {
                                 continue;
                             }
                             let bin_start_ts = view.0 + (i as i64 * view_span) / bins.len() as i64;
                             let inside = bin_start_ts >= range.0 && bin_start_ts <= range.1;
-                            let color = if inside {
+                            let color = if Some(i) == hover_bin {
+                                egui::Color32::from_rgb(255, 190, 60)
+                            } else if inside {
                                 egui::Color32::from_rgb(110, 165, 225)
                             } else {
                                 egui::Color32::from_rgb(95, 100, 110)
