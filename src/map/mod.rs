@@ -91,6 +91,39 @@ pub fn map_esc_action(box_drag: bool, menu_open: bool, pinned: bool) -> MapEscAc
     }
 }
 
+/// Whether the map context menu should be rendered this frame.
+///
+/// egui only opens its popup on the right-button *release*
+/// (`secondary_clicked`), and drops the popup at end of frame if
+/// `context_menu` was not called that frame to keep it open. So the
+/// menu must be rendered on the release frame and on every frame egui
+/// reports it open — including frames where the pointer has left the
+/// bucket and is travelling toward a menu item (that is what feeds
+/// `keep_popup_open`). Before release (press still in flight) there is
+/// nothing to render yet.
+pub fn context_menu_should_show(
+    suppressed: bool,
+    has_target: bool,
+    egui_open: bool,
+    secondary_clicked: bool,
+) -> bool {
+    !suppressed && has_target && (egui_open || secondary_clicked)
+}
+
+/// Whether the snapshotted context-menu target should be dropped after
+/// syncing with egui's popup state this frame.
+///
+/// The snapshot is taken on right-*press*, but egui's popup opens only
+/// on release, so `is_open` is still false on the press frame: the
+/// target must survive that frame (and any redraw while the button is
+/// held, `secondary_down`). It expires when an open popup closes
+/// (item click / click outside) or when the button was released
+/// without opening (released outside the widget), so a stale target
+/// can never resurrect a menu later.
+pub fn context_menu_target_expired(was_open: bool, is_open: bool, secondary_down: bool) -> bool {
+    !is_open && (was_open || !secondary_down)
+}
+
 /// In-progress Shift+drag box selection (screen points are logical egui
 /// points; endpoints are converted through the frame's Projector).
 #[derive(Clone, Copy, Debug)]
@@ -573,8 +606,9 @@ mod tests {
     use std::sync::mpsc;
 
     use super::{
-        MapEscAction, MapLayerMode, MapState, ScanHandle, cycle_index, map_esc_action, scope_count,
-        scope_intersection, scope_open_target, scope_step, should_drill_down,
+        MapEscAction, MapLayerMode, MapState, ScanHandle, context_menu_should_show,
+        context_menu_target_expired, cycle_index, map_esc_action, scope_count, scope_intersection,
+        scope_open_target, scope_step, should_drill_down,
     };
     use crate::map::spatial::{GeoPhoto, latlon_to_mercator};
 
@@ -753,6 +787,40 @@ mod tests {
             map_esc_action(false, false, false),
             MapEscAction::ExitToPhoto
         );
+    }
+
+    #[test]
+    fn context_menu_rendered_on_release_and_while_open_only() {
+        // Press in flight (snapshot taken, popup not open yet): nothing
+        // to render until the release.
+        assert!(!context_menu_should_show(false, true, false, false));
+        // Release frame: egui opens the popup now.
+        assert!(context_menu_should_show(false, true, false, true));
+        // Cursor has left the bucket, travelling to a menu item, but
+        // egui still reports the popup open: must keep rendering or
+        // egui purges it at end of frame.
+        assert!(context_menu_should_show(false, true, true, false));
+        // No target bucket (right-click on empty map), Esc-suppressed,
+        // or popup closed again: never render.
+        assert!(!context_menu_should_show(false, false, true, true));
+        assert!(!context_menu_should_show(true, true, true, true));
+        assert!(!context_menu_should_show(false, true, false, false));
+    }
+
+    #[test]
+    fn context_menu_target_survives_press_frame_expires_on_close() {
+        // Right-press frame: egui popup not open yet (opens on
+        // release), button still down — the snapshot must survive or
+        // the menu can never outlive the pointer leaving the bucket.
+        assert!(!context_menu_target_expired(false, false, true));
+        // Open (release frame and every frame after, cursor anywhere).
+        assert!(!context_menu_target_expired(false, true, false));
+        assert!(!context_menu_target_expired(true, true, false));
+        // Popup closed by an item click / click outside: drop it.
+        assert!(context_menu_target_expired(true, false, false));
+        // Released without opening (outside the widget): drop the
+        // stale snapshot instead of leaking it into a later frame.
+        assert!(context_menu_target_expired(false, false, false));
     }
 
     #[test]

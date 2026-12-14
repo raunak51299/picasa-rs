@@ -15,6 +15,13 @@ Notable changes to picasa-rs. Format follows
 
 ### Fixed
 
+- The map right-click menu (Open in Google Maps / Copy coordinates /
+  View stack) no longer vanishes as soon as the cursor moves off the
+  photo dot toward a menu item. The snapshotted target bucket was
+  being discarded on the right-press frame — egui's popup only opens
+  on release — after which the menu survived only while the pointer
+  stayed over the bucket. The snapshot now lives for the menu's whole
+  life and the popup is rendered every frame egui reports it open.
 - Photo info panel no longer freezes at a tiny height: egui Areas
   persist their previous frame's size, and the panel's first frame
   (still loading) is one label tall, which capped the scroll area

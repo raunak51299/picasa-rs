@@ -1510,21 +1510,27 @@ impl App {
             let hit_now = pointer_pos
                 .filter(|pos| rect.contains(*pos))
                 .and_then(hit_bucket);
-            let menu_target = if state.context_menu_open {
-                state
-                    .context_menu_target
-                    .clone()
-                    .or_else(|| hit_now.map(|bi| buckets[bi].clone()))
-            } else {
-                state
-                    .context_menu_target
-                    .clone()
-                    .filter(|_| hit_now.is_some())
-                    .or_else(|| hit_now.map(|bi| buckets[bi].clone()))
-            };
-            if !state.context_menu_suppressed
-                && let Some(bucket) = menu_target
-            {
+            // The snapshot is the menu's bucket for its whole life; the
+            // hit-under-cursor is only a fallback for the opening frame
+            // (adopted into the snapshot below, so the menu does not
+            // depend on the pointer staying over the bucket — reaching
+            // for a menu item always leaves it). egui keeps its popup
+            // only while `context_menu` is called every frame, so while
+            // egui reports it open we must render it unconditionally.
+            let menu_target = state
+                .context_menu_target
+                .clone()
+                .or_else(|| hit_now.map(|bi| buckets[bi].clone()));
+            let show_menu = crate::map::context_menu_should_show(
+                state.context_menu_suppressed,
+                menu_target.is_some(),
+                response.context_menu_opened(),
+                response.secondary_clicked(),
+            );
+            if show_menu && state.context_menu_target.is_none() {
+                state.context_menu_target = menu_target.clone();
+            }
+            if show_menu && let Some(bucket) = menu_target {
                 response.context_menu(|ui| {
                     let header = if bucket.photo_indices.len() == 1 {
                         state.index.photos()[bucket.photo_indices[0] as usize]
@@ -1577,10 +1583,22 @@ impl App {
             if state.context_menu_suppressed {
                 state.context_menu_open = false;
             } else {
-                state.context_menu_open = response.context_menu_opened();
-                if !state.context_menu_open {
+                // Sync with egui, but do not drop the snapshot just
+                // because the popup is not open *yet*: on the
+                // right-press frame egui has not opened it (that
+                // happens on release), and clearing the target there
+                // left the menu bound to the bucket under the cursor —
+                // gone as soon as the pointer headed for an item.
+                let is_open = response.context_menu_opened();
+                let secondary_down = ui.input(|input| input.pointer.secondary_down());
+                if crate::map::context_menu_target_expired(
+                    state.context_menu_open,
+                    is_open,
+                    secondary_down,
+                ) {
                     state.context_menu_target = None;
                 }
+                state.context_menu_open = is_open;
             }
         });
 
@@ -1717,12 +1735,15 @@ impl App {
             }
         }
 
+        // The hover card's rect dies with the hover stack, but the
+        // context menu's lifetime is governed by egui's popup state
+        // (synced in the map widget above), not by hover: tying the
+        // two together also killed the menu mid-reach whenever the
+        // hover snapshot happened to be absent.
         if hover_snapshot.is_none()
             && let Some(mstate) = &mut self.map_state
         {
             mstate.hover_card_rect = None;
-            mstate.context_menu_open = false;
-            mstate.context_menu_target = None;
         }
 
         // Hover preview card, fixed top-right (gpspix-style): hovering
