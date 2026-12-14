@@ -80,8 +80,9 @@ pub fn timeline_drag_at(
 /// Map a hovered photo's timestamp to its timeline highlight:
 /// `(bin index, fraction across the axis)`, or `None` when the date
 /// falls outside the visible axis window. The bin uses the same
-/// integer math as [`histogram_range`], so the marker line always
-/// agrees with the painted bars.
+/// integer math as [`histogram_range`], so the marker line (snapped
+/// to that bin's bar by the caller) always agrees with the painted
+/// bars.
 /// Outside dates are never clamped to an edge (that would falsely
 /// imply the photo sits there); a degenerate single-point window
 /// highlights its only instant.
