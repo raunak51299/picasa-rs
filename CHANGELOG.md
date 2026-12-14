@@ -5,6 +5,8 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Added
 
 - On-screen previous/next arrows at the left and right screen edges
