@@ -12,8 +12,18 @@ use crate::map::spatial::SpatialIndex;
 
 pub const HISTOGRAM_BINS: usize = 120;
 
-/// `(photo generation, axis window, bins, full range)` cache entry.
-pub type TimelineCache = (u64, (i64, i64), Arc<Vec<u32>>, (i64, i64));
+/// `(absolute bucket id, count)` pairs from [`histogram_window`].
+pub type TimelineBuckets = Arc<Vec<(i64, u32)>>;
+
+/// Cache entry for [`histogram_window`], keyed by photo generation,
+/// axis span, and first visible bucket id.
+pub struct TimelineCache {
+    pub generation: u64,
+    pub span: i64,
+    pub first_id: i64,
+    pub buckets: TimelineBuckets,
+    pub full: (i64, i64),
+}
 
 /// What the user is dragging on the timeline panel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,25 +87,27 @@ pub fn timeline_drag_at(
     }
 }
 
-/// Map a hovered photo's timestamp to its timeline highlight:
-/// `(bin index, fraction across the axis)`, or `None` when the date
-/// falls outside the visible axis window. The bin uses the same
-/// integer math as [`histogram_range`], so the caller recolors
-/// exactly the painted bar that contains the timestamp.
-/// Outside dates are never clamped to an edge (that would falsely
-/// imply the photo sits there); a degenerate single-point window
-/// highlights its only instant.
-pub fn hover_highlight(ts: i64, view: (i64, i64), bins_len: usize) -> Option<(usize, f64)> {
-    if bins_len == 0 || ts < view.0 || ts > view.1 {
-        return None;
-    }
+/// Absolute bucket index of `ts` on a grid of [`HISTOGRAM_BINS`]
+/// buckets per `span` seconds anchored at `anchor`. Floored for any
+/// argument order. Callers guarantee `span > 0`.
+fn bucket_id(ts: i64, anchor: i64, span: i64) -> i64 {
+    (((ts - anchor) as i128 * HISTOGRAM_BINS as i128).div_euclid(span as i128)) as i64
+}
+
+/// Map a hovered photo's timestamp to its absolute timeline bucket
+/// (see [`bucket_id`]), or `None` when the date falls outside the
+/// visible axis window. Outside dates are never clamped to an edge
+/// (that would falsely imply the photo sits there); a degenerate
+/// single-point window highlights its only instant as bucket 0.
+pub fn hover_bucket(ts: i64, view: (i64, i64), anchor: i64) -> Option<i64> {
     let span = view.1 - view.0;
     if span <= 0 {
-        return Some((0, 0.0));
+        return (ts == view.0).then_some(0);
     }
-    let bin = (((ts - view.0) as i128 * bins_len as i128) / span as i128).min(bins_len as i128 - 1)
-        as usize;
-    Some((bin, (ts - view.0) as f64 / span as f64))
+    if ts < view.0 || ts > view.1 {
+        return None;
+    }
+    Some(bucket_id(ts, anchor, span))
 }
 
 /// Full `(min, max)` timestamp range over the index; `(0, 0)` if empty.
@@ -113,28 +125,61 @@ pub fn full_range(index: &SpatialIndex) -> (i64, i64) {
         .unwrap_or((0, 0))
 }
 
-/// 120-bin histogram over `[lo, hi]` only. A zero-span window puts
-/// photos exactly at `lo` in bin 0; out-of-window photos are skipped.
-pub fn histogram_range(index: &SpatialIndex, lo: i64, hi: i64) -> Vec<u32> {
-    let mut bins = vec![0u32; HISTOGRAM_BINS];
-    let span = hi - lo;
-    for photo in index.photos() {
-        let ts = photo.timestamp;
-        let bin = if span <= 0 {
-            if ts != lo {
-                continue;
-            }
-            0
-        } else {
-            if ts < lo || ts > hi {
-                continue;
-            }
-            (((ts - lo) as i128 * HISTOGRAM_BINS as i128) / span as i128)
-                .min(HISTOGRAM_BINS as i128 - 1) as usize
-        };
-        bins[bin] += 1;
+/// Buckets overlapping the axis `view`, as `(absolute bucket id,
+/// count)` pairs in ascending id order. Bucket width is
+/// `view_span / HISTOGRAM_BINS` on a grid anchored at `full.0`, so at
+/// a fixed span a bucket's count never changes while panning — bars
+/// slide instead of being repartitioned (and visibly jiggling) every
+/// frame. Edge buckets are partial: they also count photos just
+/// outside the view that share their bucket. A zero-span view yields
+/// the single bucket 0 holding photos exactly at `view.0`.
+pub fn histogram_window(
+    index: &SpatialIndex,
+    full: (i64, i64),
+    view: (i64, i64),
+) -> Vec<(i64, u32)> {
+    let span = view.1 - view.0;
+    if span <= 0 {
+        let count = index
+            .photos()
+            .iter()
+            .filter(|photo| photo.timestamp == view.0)
+            .count() as u32;
+        return vec![(0, count)];
     }
-    bins
+    let anchor = full.0;
+    let first = bucket_id(view.0, anchor, span);
+    let last = bucket_id(view.1, anchor, span);
+    let mut buckets: Vec<(i64, u32)> = (first..=last).map(|id| (id, 0)).collect();
+    for photo in index.photos() {
+        let id = bucket_id(photo.timestamp, anchor, span);
+        if id >= first && id <= last {
+            buckets[(id - first) as usize].1 += 1;
+        }
+    }
+    buckets
+}
+
+/// One easing step for the histogram's normalization scale toward
+/// `target`: `current` snaps to `target` on the first frame (0 =
+/// unset) and when within 0.05 of it, otherwise moves 35% of the way
+/// — monotonic, no overshoot. Easing the scale (rather than snapping
+/// to each view's max bin) keeps bar heights from jumping in sync
+/// when the tallest bucket splits, merges, or leaves the view
+/// during a pan/zoom.
+pub fn smooth_scale(current: f32, target: f32) -> f32 {
+    if !current.is_finite() || current <= 0.0 {
+        return target;
+    }
+    if !target.is_finite() || target <= 0.0 {
+        return current;
+    }
+    let next = current + (target - current) * 0.35;
+    if (next - target).abs() < 0.05 {
+        target
+    } else {
+        next
+    }
 }
 
 /// Normalize a range into `full` (swap ends, clamp inside).
@@ -257,19 +302,34 @@ impl crate::map::MapState {
         Some(photo.timestamp)
     }
 
-    /// Bins over the axis `view` + full range, cached by photo
-    /// generation and view.
-    pub fn timeline_data(&mut self, view: (i64, i64)) -> (Arc<Vec<u32>>, (i64, i64)) {
-        if let Some((generation, cached_view, bins, full)) = &self.timeline_cache
-            && *generation == self.photos_generation
-            && *cached_view == view
-        {
-            return (Arc::clone(bins), *full);
-        }
+    /// Absolute buckets over the axis `view` + full range, cached by
+    /// photo generation, span, and first bucket — panning at a fixed
+    /// span still rebuilds the bucket list (different buckets are in
+    /// view), but the counts come from the anchored grid.
+    pub fn timeline_data(&mut self, view: (i64, i64)) -> (TimelineBuckets, (i64, i64)) {
         let full = full_range(&self.index);
-        let bins = Arc::new(histogram_range(&self.index, view.0, view.1));
-        self.timeline_cache = Some((self.photos_generation, view, Arc::clone(&bins), full));
-        (bins, full)
+        let span = (view.1 - view.0).max(0);
+        let first_id = if span > 0 {
+            bucket_id(view.0, full.0, span)
+        } else {
+            0
+        };
+        if let Some(cache) = &self.timeline_cache
+            && cache.generation == self.photos_generation
+            && cache.span == span
+            && cache.first_id == first_id
+        {
+            return (Arc::clone(&cache.buckets), cache.full);
+        }
+        let buckets = Arc::new(histogram_window(&self.index, full, view));
+        self.timeline_cache = Some(TimelineCache {
+            generation: self.photos_generation,
+            span,
+            first_id,
+            buckets: Arc::clone(&buckets),
+            full,
+        });
+        (buckets, full)
     }
 }
 
@@ -280,9 +340,9 @@ mod tests {
     use crate::map::spatial::{GeoPhoto, SpatialIndex, latlon_to_mercator};
 
     use super::{
-        HANDLE_GRAB_TOLERANCE, HISTOGRAM_BINS, TimelineDrag, clamp_time_range, full_range,
-        histogram_range, hover_highlight, pan_axis, selection_outside, timeline_drag_at,
-        wheel_factor, zoom_axis,
+        HANDLE_GRAB_TOLERANCE, TimelineDrag, clamp_time_range, full_range, histogram_window,
+        hover_bucket, pan_axis, selection_outside, smooth_scale, timeline_drag_at, wheel_factor,
+        zoom_axis,
     };
     use crate::map::HoverState;
     use crate::map::MapState;
@@ -340,59 +400,32 @@ mod tests {
     }
 
     #[test]
-    fn hover_highlight_maps_timestamp_to_bin_and_fraction() {
+    fn hover_bucket_maps_edges_without_clamping() {
         let view = (0, 1200);
-        assert_eq!(hover_highlight(600, view, 120), Some((60, 0.5)));
-        assert_eq!(hover_highlight(0, view, 120), Some((0, 0.0)));
-        // The far edge lands in the last bin at fraction 1.
-        assert_eq!(hover_highlight(1200, view, 120), Some((119, 1.0)));
-        // One second before the end still maps inside the last bin.
-        let (bin, frac) = hover_highlight(1199, view, 120).unwrap();
-        assert_eq!(bin, 119);
-        assert!((frac - 1199.0 / 1200.0).abs() < 1e-9);
-        // Outside the zoomed axis view: no marker (never clamped to
-        // an edge, which would imply the date sits there).
-        assert_eq!(hover_highlight(-1, view, 120), None);
-        assert_eq!(hover_highlight(1201, view, 120), None);
-        // Degenerate inputs never highlight.
-        assert_eq!(hover_highlight(600, view, 0), None);
-        assert_eq!(hover_highlight(600, (600, 600), 120), Some((0, 0.0)));
-        assert_eq!(hover_highlight(601, (600, 600), 120), None);
+        assert_eq!(hover_bucket(600, view, 0), Some(60));
+        assert_eq!(hover_bucket(0, view, 0), Some(0));
+        // The far edge lands in the last absolute bucket.
+        assert_eq!(hover_bucket(1200, view, 0), Some(120));
+        assert_eq!(hover_bucket(1199, view, 0), Some(119));
+        // Outside the zoomed axis view: no highlight (never clamped
+        // to an edge, which would imply the date sits there).
+        assert_eq!(hover_bucket(-1, view, 0), None);
+        assert_eq!(hover_bucket(1201, view, 0), None);
     }
 
     #[test]
-    fn histogram_empty_is_zero_bins_and_origin_range() {
+    fn histogram_window_empty_is_single_zero_bucket() {
         let index = SpatialIndex::new();
-        let full = full_range(&index);
-        let bins = histogram_range(&index, full.0, full.1);
-        assert_eq!(bins.len(), HISTOGRAM_BINS);
-        assert!(bins.iter().all(|&n| n == 0));
-        assert_eq!(full, (0, 0));
+        assert_eq!(full_range(&index), (0, 0));
+        assert_eq!(histogram_window(&index, (0, 0), (0, 0)), vec![(0, 0)]);
     }
 
     #[test]
-    fn histogram_bins_min_max_and_middle() {
-        let index = index_with(&[0, 60, 119, 120, 240]);
-        let full = full_range(&index);
-        let bins = histogram_range(&index, full.0, full.1);
-        assert_eq!(full, (0, 240));
-        // span 240 over 120 bins = 2s per bin
-        assert_eq!(bins[0], 1, "ts=0 in first bin");
-        assert_eq!(bins[30], 1, "ts=60 in bin 30");
-        assert_eq!(bins[59], 1, "ts=119 in bin 59");
-        assert_eq!(bins[60], 1, "ts=120 in bin 60");
-        assert_eq!(bins[119], 1, "max ts lands in last bin");
-        assert_eq!(bins.iter().sum::<u32>(), 5);
-    }
-
-    #[test]
-    fn histogram_single_photo() {
+    fn histogram_window_single_photo_degenerate_span() {
         let index = index_with(&[42]);
         let full = full_range(&index);
-        let bins = histogram_range(&index, full.0, full.1);
         assert_eq!(full, (42, 42));
-        assert_eq!(bins.iter().sum::<u32>(), 1);
-        assert_eq!(bins[0], 1);
+        assert_eq!(histogram_window(&index, full, full), vec![(0, 1)]);
     }
 
     #[test]
@@ -516,14 +549,97 @@ mod tests {
     }
 
     #[test]
-    fn histogram_range_counts_only_inside_window() {
+    fn histogram_window_counts_follow_absolute_buckets_when_panning() {
+        // Span 1200s over 120 buckets = 10s buckets anchored at full.0.
+        // A cluster at 700..703s is bucket 70 in every view with this
+        // span, so panning cannot split/merge it between frames.
+        let index = index_with(&[700, 701, 702, 703]);
+        let full = (0, 2400);
+        let a = histogram_window(&index, full, (0, 1200));
+        let b = histogram_window(&index, full, (600, 1800));
+        let count = |w: &Vec<(i64, u32)>, id: i64| {
+            w.iter().find(|(bucket, _)| *bucket == id).map(|(_, c)| *c)
+        };
+        assert_eq!(count(&a, 70), Some(4));
+        assert_eq!(
+            count(&b, 70),
+            Some(4),
+            "same absolute bucket keeps its count while panning"
+        );
+        assert_eq!(b.iter().map(|(_, c)| *c).sum::<u32>(), 4);
+    }
+
+    #[test]
+    fn histogram_window_full_view_matches_bucket_math() {
         let index = index_with(&[0, 60, 119, 120, 240]);
-        let bins = histogram_range(&index, 120, 240);
-        assert_eq!(bins.len(), HISTOGRAM_BINS);
-        assert_eq!(bins[0], 1, "ts=120 in first window bin");
-        assert_eq!(bins[HISTOGRAM_BINS - 1], 1, "ts=240 in last window bin");
-        assert_eq!(bins.iter().sum::<u32>(), 2);
-        let empty = histogram_range(&index, 1000, 2000);
-        assert!(empty.iter().all(|&n| n == 0));
+        let full = (0, 240);
+        let window = histogram_window(&index, full, full);
+        let count = |id: i64| {
+            window
+                .iter()
+                .find(|(bucket, _)| *bucket == id)
+                .map(|(_, c)| *c)
+        };
+        assert_eq!(count(0), Some(1), "ts=0 in bucket 0");
+        assert_eq!(count(30), Some(1), "ts=60 in bucket 30");
+        assert_eq!(count(59), Some(1), "ts=119 in bucket 59");
+        assert_eq!(count(60), Some(1), "ts=120 in bucket 60");
+        assert_eq!(count(120), Some(1), "max ts in last bucket");
+        assert_eq!(window.iter().map(|(_, c)| *c).sum::<u32>(), 5);
+    }
+
+    #[test]
+    fn hover_bucket_uses_the_absolute_grid() {
+        assert_eq!(hover_bucket(700, (0, 1200), 0), Some(70));
+        assert_eq!(hover_bucket(700, (600, 1800), 0), Some(70));
+        assert_eq!(hover_bucket(599, (600, 1800), 0), None);
+        assert_eq!(hover_bucket(1800, (600, 1800), 0), Some(180));
+        assert_eq!(hover_bucket(600, (600, 600), 0), Some(0));
+        assert_eq!(hover_bucket(601, (600, 600), 0), None);
+    }
+
+    #[test]
+    fn smooth_scale_snaps_first_frame_and_eases_without_overshoot() {
+        assert_eq!(smooth_scale(0.0, 42.0), 42.0);
+        let mut s = 100.0;
+        for _ in 0..30 {
+            if s == 10.0 {
+                break;
+            }
+            let n = smooth_scale(s, 10.0);
+            assert!(n >= 10.0 && n < s, "shrinking easing: {s} -> {n}");
+            s = n;
+        }
+        assert_eq!(s, 10.0);
+        let mut s = 10.0;
+        for _ in 0..30 {
+            if s == 100.0 {
+                break;
+            }
+            let n = smooth_scale(s, 100.0);
+            assert!(n <= 100.0 && n > s, "growing easing: {s} -> {n}");
+            s = n;
+        }
+        assert_eq!(s, 100.0);
+    }
+
+    #[test]
+    fn histogram_window_counts_only_buckets_overlapping_view() {
+        let index = index_with(&[0, 60, 119, 120, 240]);
+        let full = (0, 240);
+        // Span 120s = 1s buckets: window (120, 240) covers ids 120..=240.
+        let window = histogram_window(&index, full, (120, 240));
+        let count = |id: i64| {
+            window
+                .iter()
+                .find(|(bucket, _)| *bucket == id)
+                .map(|(_, c)| *c)
+        };
+        assert_eq!(count(120), Some(1), "ts=120 in first window bucket");
+        assert_eq!(count(240), Some(1), "ts=240 in last window bucket");
+        assert_eq!(count(119), None, "ts=119's bucket is outside the view");
+        assert_eq!(window.iter().map(|(_, c)| *c).sum::<u32>(), 2);
+        let empty = histogram_window(&index, (0, 2400), (1000, 2000));
+        assert!(empty.iter().all(|&(_, n)| n == 0));
     }
 }

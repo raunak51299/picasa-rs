@@ -262,8 +262,12 @@ pub struct MapState {
     pub photos_generation: u64,
     heatmap_key: Option<crate::map::heatmap::HeatmapCacheKey>,
     heatmap_points: Arc<Vec<crate::map::heatmap::PointInstance>>,
-    /// `(generation, bins, full range)`; rebuilt when photos change.
+    /// `(generation, span, first bucket, buckets, full range)`;
+    /// rebuilt when photos, zoom span, or panned-to buckets change.
     pub timeline_cache: Option<crate::map::timeline::TimelineCache>,
+    /// Eased histogram normalization scale (see
+    /// `timeline::smooth_scale`); 0 = unset, snaps to the max bucket.
+    pub histogram_scale: f32,
     /// Memoized "View filtered (N)" count for the timeline panel, keyed
     /// by photo generation + filter range + listing identity, so a
     /// stationary frame does not recount the whole library every frame.
@@ -320,6 +324,7 @@ impl MapState {
             heatmap_key: None,
             heatmap_points: Arc::new(Vec::new()),
             timeline_cache: None,
+            histogram_scale: 0.0,
             timeline_scope_cache: None,
             timeline_drag: None,
         }

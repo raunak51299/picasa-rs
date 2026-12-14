@@ -20,6 +20,13 @@ Notable changes to picasa-rs. Format follows
 
 ### Fixed
 
+- Map timeline histogram bars no longer jiggle while zooming or
+  panning the date axis. Buckets now sit on an absolute time grid
+  anchored at the full range start, so at a fixed zoom a bucket's
+  count never changes while panning (bars slide sideways instead of
+  being repartitioned every frame), and the height scale eases
+  toward each view's max bucket instead of snapping to it when the
+  tallest bucket splits, merges, or leaves the view.
 - The map timeline's green range handles are far easier to grab: the
   press tolerance around each handle widened from ±8pt to ±14pt, the
   painted pills grew from 6×12pt to 10×16pt, and the histogram widget

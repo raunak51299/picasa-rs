@@ -261,7 +261,7 @@ impl App {
                 let view = state.timeline_view;
                 let range = state.time_range;
                 let view_span = (view.1 - view.0).max(1);
-                let (bins, full) = state.timeline_data(view);
+                let (buckets, full) = state.timeline_data(view);
                 if full.1 <= full.0 {
                     return; // empty/degenerate: no panel
                 }
@@ -295,9 +295,25 @@ impl App {
                             let f = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
                             view.0 + (f * view_span as f32) as i64
                         };
-                        let max_count = bins.iter().copied().max().unwrap_or(1).max(1) as f32;
-                        let bin_w = rect.width() / bins.len() as f32;
+                        // Bar heights ease toward the current max
+                        // bucket (`smooth_scale`) instead of snapping
+                        // to it every frame — with absolute-grid
+                        // buckets a pan only slides bars sideways, and
+                        // the eased scale keeps the one remaining
+                        // rescale (max bucket entering/leaving, zoom
+                        // settling) from reading as jiggle.
+                        let target_max = buckets
+                            .iter()
+                            .map(|(_, count)| *count)
+                            .max()
+                            .unwrap_or(1)
+                            .max(1) as f32;
+                        state.histogram_scale =
+                            crate::map::timeline::smooth_scale(state.histogram_scale, target_max);
+                        let scale = state.histogram_scale.max(1.0);
+                        let bin_w = rect.width() / crate::map::timeline::HISTOGRAM_BINS as f32;
                         let axis_y = rect.bottom() - 8.0;
+                        let bar_avail = axis_y - rect.top() - 2.0;
                         // Hovered-photo highlight: while the map shows
                         // a hover preview, that photo's own histogram
                         // bar is recolored amber in the loop below (no
@@ -305,30 +321,41 @@ impl App {
                         // hover (the panel renders before the map
                         // widget), invisible in practice. Dates outside
                         // a zoomed axis window highlight nothing rather
-                        // than clamping to an edge bin.
-                        let hover_bin = state
+                        // than clamping to an edge bucket.
+                        let hover_id = state
                             .hover_timestamp()
-                            .and_then(|ts| {
-                                crate::map::timeline::hover_highlight(ts, view, bins.len())
-                            })
-                            .map(|(bin, _)| bin);
-                        for (i, &count) in bins.iter().enumerate() {
+                            .and_then(|ts| crate::map::timeline::hover_bucket(ts, view, full.0));
+                        for &(id, count) in buckets.iter() {
                             if count == 0 {
                                 continue;
                             }
-                            let bin_start_ts = view.0 + (i as i64 * view_span) / bins.len() as i64;
+                            let bin_start_ts = full.0
+                                + ((id as i128 * view_span as i128)
+                                    / crate::map::timeline::HISTOGRAM_BINS as i128)
+                                    as i64;
                             let inside = bin_start_ts >= range.0 && bin_start_ts <= range.1;
-                            let color = if Some(i) == hover_bin {
+                            let color = if Some(id) == hover_id {
                                 egui::Color32::from_rgb(255, 190, 60)
                             } else if inside {
                                 egui::Color32::from_rgb(110, 165, 225)
                             } else {
                                 egui::Color32::from_rgb(95, 100, 110)
                             };
-                            let h = (axis_y - rect.top() - 2.0) * count as f32 / max_count;
-                            let bar = egui::Rect::from_min_size(
-                                egui::pos2(rect.min.x + i as f32 * bin_w, axis_y - h),
-                                egui::vec2((bin_w - 1.0).max(1.0), h),
+                            let h = (bar_avail * count as f32 / scale).min(bar_avail);
+                            // Absolute bucket: x from its start time,
+                            // clamped to the histogram rect (edge
+                            // buckets are partial while panning).
+                            let x0 = rect.min.x
+                                + ((bin_start_ts - view.0) as f32 / view_span as f32)
+                                    * rect.width();
+                            let bx0 = x0.max(rect.min.x);
+                            let bx1 = (x0 + bin_w - 1.0).min(rect.right());
+                            if bx1 <= bx0 {
+                                continue;
+                            }
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(bx0, axis_y - h),
+                                egui::pos2(bx1, axis_y),
                             );
                             painter.rect_filled(bar, 1.0, color);
                         }
