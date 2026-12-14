@@ -77,6 +77,47 @@ fn badge_ring(
     }
 }
 
+/// Red location pin marking the current photo's GPS point: a
+/// teardrop whose tip sits exactly on the projected point, drawn
+/// over the heatmap and markers so the photo being viewed is
+/// unmistakable at any zoom (the blue current-bucket ring alone
+/// disappears into the heat blob at entry zoom).
+fn draw_current_photo_pin(painter: &egui::Painter, tip: egui::Pos2) {
+    let red = egui::Color32::from_rgb(229, 37, 37);
+    // Soft ground shadow under the tip.
+    painter.add(egui::Shape::ellipse_filled(
+        tip + egui::vec2(0.0, 1.5),
+        egui::vec2(10.0, 3.5),
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+    ));
+    let head = tip + egui::vec2(0.0, -26.0);
+    // Teardrop body tapering from the head's sides to the tip; the
+    // base corners sit just inside the head circle so the union
+    // reads as one smooth pin silhouette.
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            head + egui::vec2(-13.0, 7.0),
+            head + egui::vec2(13.0, 7.0),
+            tip,
+        ],
+        red,
+        egui::Stroke::NONE,
+    ));
+    painter.circle_filled(head, 15.0, red);
+    painter.circle_stroke(
+        head,
+        15.0,
+        egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(120, 10, 10, 160)),
+    );
+    // Gloss highlight + the white centre hole of a classic map pin.
+    painter.circle_filled(
+        head + egui::vec2(-6.0, -7.0),
+        3.5,
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
+    );
+    painter.circle_filled(head, 6.5, egui::Color32::WHITE);
+}
+
 /// `YYYY-MM-DD HH:MM` for hover-card timestamps (naive, as-if-UTC).
 fn format_unix_datetime(timestamp: i64) -> String {
     let secs = timestamp.rem_euclid(86_400);
@@ -88,14 +129,19 @@ fn format_unix_datetime(timestamp: i64) -> String {
     )
 }
 
-fn status_text(status: &MapStatus, geotagged: usize) -> String {
+fn status_text(status: &MapStatus, geotagged: usize, current_has_geo: bool) -> String {
     match status {
         MapStatus::Idle => "Ready".to_string(),
         MapStatus::Scanning { done, total } => {
             format!("Scanning photos… {done} / {total}")
         }
         MapStatus::Ready { scanned, .. } => {
-            format!("{geotagged} geotagged photos ({scanned} scanned)")
+            let suffix = if current_has_geo {
+                ""
+            } else {
+                " · current photo has no GPS"
+            };
+            format!("{geotagged} geotagged photos ({scanned} scanned){suffix}")
         }
         MapStatus::Failed(message) => format!("Scan failed: {message}"),
     }
@@ -512,6 +558,9 @@ impl App {
         // before borrowing state for the widget.
         {
             let ctx = ui.ctx().clone();
+            // Snapshot before the mutable state borrow (the accessor
+            // borrows all of `self`, which would conflict with it).
+            let current = self.nav_current_path();
             let Some(state) = &mut self.map_state else {
                 ui.label("Map unavailable");
                 return;
@@ -521,6 +570,25 @@ impl App {
                 if state.memory.zoom() < 10.0 {
                     let _ = state.memory.set_zoom(10.5);
                 }
+            }
+            // Center on the current photo on every entry to Map mode.
+            // The pending-center path above covers scans that complete
+            // after toggling; this covers a scan that was already
+            // running (or finished) when Map was opened.
+            if state.center_on_current
+                && let Some(cur) = current.as_deref()
+                && let Some(photo) = state.index.photos().iter().find(|p| p.path == cur)
+            {
+                let (lat, lon) = (photo.lat, photo.lon);
+                state.center_on(lat, lon);
+                if state.memory.zoom() < 10.0 {
+                    let _ = state.memory.set_zoom(10.5);
+                }
+                state.center_on_current = false;
+            } else if state.center_on_current && matches!(state.status, MapStatus::Ready { .. }) {
+                // Scan finished and the current photo has no GPS
+                // coordinates to center on.
+                state.center_on_current = false;
             }
             if (state.my_position.is_none() || state.fallback_center)
                 && let Some(first) = state.index.photos().first()
@@ -551,9 +619,12 @@ impl App {
         let Some(state) = &self.map_state else {
             return;
         };
+        let current_has_geo = self
+            .nav_current_path()
+            .is_some_and(|cur| state.index.photos().iter().any(|p| p.path == cur));
         let (include_now, status, layer_now) = (
             state.include_subfolders,
-            status_text(&state.status, state.index.len()),
+            status_text(&state.status, state.index.len(), current_has_geo),
             state.layer_mode,
         );
         // Attribution text is ours (compliance wording), shown whenever
@@ -1403,6 +1474,18 @@ impl App {
                     egui::Stroke::new(1.5, egui::Color32::from_rgb(88, 166, 255)),
                     egui::StrokeKind::Inside,
                 );
+            }
+
+            // Current-photo location pin, over heatmap and markers at
+            // every zoom and regardless of the timeline filter: the
+            // photo being viewed stays unmistakable on the density map.
+            if let Some(cur) = current_path.as_deref()
+                && let Some(photo) = state.index.photos().iter().find(|p| p.path == cur)
+            {
+                let tip = projector.project(lon_lat(photo.lon, photo.lat)).to_pos2();
+                if rect.contains(tip) {
+                    draw_current_photo_pin(painter, tip);
+                }
             }
 
             // Right-click menu bound to a snapshot of the hit bucket

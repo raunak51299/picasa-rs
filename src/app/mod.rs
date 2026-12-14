@@ -887,6 +887,11 @@ impl App {
                         started.elapsed().as_secs_f64() * 1000.0
                     );
                 }
+                if let Some(state) = &mut self.map_state {
+                    // Every entry to Map mode centers on the photo being
+                    // viewed (its pin marks the spot on the heatmap).
+                    state.center_on_current = true;
+                }
                 self.view_mode = ViewMode::Map;
                 self.start_map_scan_if_needed();
             }

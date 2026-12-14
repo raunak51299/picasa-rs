@@ -5,6 +5,14 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- Map mode now centers on the current photo every time it is opened
+  and marks its location with a red pin (visible over the heatmap at
+  any zoom), so the photo being viewed is unmistakable. Photos
+  without GPS coordinates show a "current photo has no GPS" hint in
+  the map header instead.
+
 ### Fixed
 
 - Photo info panel no longer freezes at a tiny height: egui Areas
