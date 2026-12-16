@@ -5,6 +5,8 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-16
+
 ### Added
 
 - While a photo preview is shown on the map (hovering a dot or heat
@@ -18,8 +20,24 @@ Notable changes to picasa-rs. Format follows
   without GPS coordinates show a "current photo has no GPS" hint in
   the map header instead.
 
+### Changed
+
+- Photos are now decoded to the size they are shown at instead of
+  always at full resolution: JPEGs are DCT-scaled during decode (via
+  WIC) to the fit box, and the full-resolution image is only decoded
+  when you zoom in past fit size. Filmstrip thumbnails likewise use
+  the JPEG's embedded EXIF thumbnail when present, falling back to a
+  scaled decode. Browsing large photos uses roughly 60% less memory
+  (measured peak private bytes 1350 MB → 560 MB while stepping through
+  twenty 12 MP JPEGs), with no visible change at fit size.
+
 ### Fixed
 
+- The white native title bar no longer flashes while switching
+  between windowed and fullscreen: the maximize button and
+  caption double-click are intercepted before the OS can show its
+  captioned maximize animation, and the window stays hidden across
+  the switch until the first correctly-sized frame is ready.
 - Map timeline histogram bars no longer jiggle while zooming or
   panning the date axis. Buckets now sit on an absolute time grid
   anchored at the full range start, so at a fixed zoom a bucket's
