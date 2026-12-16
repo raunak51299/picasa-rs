@@ -10,28 +10,25 @@ use egui_wgpu::{Renderer as EguiRenderer, RendererOptions, ScreenDescriptor};
 use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
-use crate::loader::decoder::FullImage;
+use crate::loader::decoder::{DecodedFit, FullImage};
 use mipmap::MipmapGenerator;
 use quad_pipeline::{PhotoUniforms, QuadPipelines, ShadowUniforms};
 
 const DIM_BACKDROP_ALPHA: f64 = 0.75;
 const PHOTO_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-pub struct GpuPhoto {
-    /// EXIF-oriented dimensions.
-    pub display_width: u32,
-    pub display_height: u32,
-    /// Raw texture dimensions, before EXIF orientation.
-    pub texture_width: u32,
-    pub texture_height: u32,
-    uv_row0: [f32; 2],
-    uv_row1: [f32; 2],
-    uv_offset: [f32; 2],
+/// One GPU texture level (a photo's fit or full level), with its sampled
+/// bind group. `opaque` is true when every texel's alpha is 255, which
+/// fill/blend decisions downstream may rely on.
+pub struct PhotoTexture {
+    pub width: u32,
+    pub height: u32,
+    pub opaque: bool,
     _texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
 }
 
-impl Drop for GpuPhoto {
+impl Drop for PhotoTexture {
     fn drop(&mut self) {
         // Return the allocation immediately instead of waiting for the last
         // in-flight submission that referenced it.
@@ -39,8 +36,71 @@ impl Drop for GpuPhoto {
     }
 }
 
+/// Pure level choice behind [`GpuPhoto::level`], generic so the selection
+/// matrix is testable without a GPU device: the full level only when it
+/// exists *and* was requested, otherwise the fit level.
+fn select_level<'a, T>(fit: &'a T, full: &'a Option<T>, use_full: bool) -> &'a T {
+    match (use_full, full) {
+        (true, Some(full)) => full,
+        _ => fit,
+    }
+}
+
+/// Whether every RGBA pixel is fully opaque. A buffer that does not form
+/// whole pixels is judged on its whole-pixel prefix; callers validate the
+/// exact length before upload, so this only sees well-formed buffers.
+fn rgba_is_opaque(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255)
+}
+
+pub struct GpuPhoto {
+    /// EXIF-oriented dimensions.
+    pub display_width: u32,
+    pub display_height: u32,
+    /// Raw texture dimensions of the fit level, before EXIF orientation.
+    pub texture_width: u32,
+    pub texture_height: u32,
+    uv_row0: [f32; 2],
+    uv_row1: [f32; 2],
+    uv_offset: [f32; 2],
+    fit: PhotoTexture,
+    full: Option<PhotoTexture>,
+}
+
+impl GpuPhoto {
+    /// The texture level to draw: `full` when present and `use_full` was
+    /// requested, otherwise `fit`.
+    pub fn level(&self, use_full: bool) -> &PhotoTexture {
+        select_level(&self.fit, &self.full, use_full)
+    }
+
+    /// Whether the level [`GpuPhoto::level`] would select is fully opaque.
+    // Retained level-query API from the fit/full split; no current
+    // caller (the draw path blends by draw alpha, not texel opacity),
+    // but `update_photo` keeps the underlying flag current for it.
+    #[allow(dead_code)]
+    pub fn opaque_level(&self, use_full: bool) -> bool {
+        self.level(use_full).opaque
+    }
+
+    /// Whether a full-resolution level has been attached.
+    pub fn has_full(&self) -> bool {
+        self.full.is_some()
+    }
+
+    /// Raw texture dimensions of the full level, when present (used for
+    /// retained-memory accounting; the fit level is `texture_width` /
+    /// `texture_height`).
+    pub fn full_dimensions(&self) -> Option<(u32, u32)> {
+        self.full.as_ref().map(|full| (full.width, full.height))
+    }
+}
+
 pub struct PhotoDraw<'a> {
     pub photo: &'a GpuPhoto,
+    /// Draw the full-resolution level when present (zoomed past fit);
+    /// falls back to the fit level inside [`GpuPhoto::level`].
+    pub use_full: bool,
     pub center: [f32; 2],
     pub half_size: [f32; 2],
     pub angle: f32,
@@ -316,26 +376,38 @@ impl Renderer {
         self.surface.configure(&self.device, &self.config);
     }
 
-    pub fn create_photo(&self, full: &FullImage) -> Result<GpuPhoto> {
-        if let Some(problem) = texture_buffer_problem(
-            full.width,
-            full.height,
-            full.width,
-            full.height,
-            full.rgba.len(),
-        ) {
-            anyhow::bail!("photo {}x{} rejected: {problem}", full.width, full.height);
+    /// Create a GPU texture (with mipmaps and sampled bind group) from any
+    /// decoded image's raw RGBA pixels. Used for both the fit and full
+    /// levels of a photo.
+    pub fn create_texture(&self, img: &FullImage) -> Result<PhotoTexture> {
+        if let Some(problem) =
+            texture_buffer_problem(img.width, img.height, img.width, img.height, img.rgba.len())
+        {
+            anyhow::bail!("photo {}x{} rejected: {problem}", img.width, img.height);
+        }
+        self.create_texture_rgba(&img.rgba, img.width, img.height, "photo_texture")
+    }
+
+    fn create_texture_rgba(
+        &self,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+        label: &'static str,
+    ) -> Result<PhotoTexture> {
+        if let Some(problem) = texture_buffer_problem(width, height, width, height, rgba.len()) {
+            anyhow::bail!("texture {width}x{height} rejected: {problem}");
         }
         let t0 = std::time::Instant::now();
-        let mip_level_count = full.width.max(full.height).max(1).ilog2() + 1;
+        let mip_level_count = width.max(height).max(1).ilog2() + 1;
         let size = wgpu::Extent3d {
-            width: full.width,
-            height: full.height,
+            width,
+            height,
             depth_or_array_layers: 1,
         };
 
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("photo_texture"),
+            label: Some(label),
             size,
             mip_level_count,
             sample_count: 1,
@@ -354,11 +426,11 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &full.rgba,
+            rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * full.width),
-                rows_per_image: Some(full.height),
+                bytes_per_row: Some(4 * width),
+                rows_per_image: Some(height),
             },
             size,
         );
@@ -384,34 +456,71 @@ impl Renderer {
             ],
         });
 
-        let (uv_row0, uv_row1, uv_offset) = full.uv_transform();
-        let (display_width, display_height) = full.display_size();
         log::debug!(
-            "create_photo {}x{}: upload {:?}, mips {:?}, total {:?}",
-            full.width,
-            full.height,
+            "create_texture {}x{} ({}): upload {:?}, mips {:?}, total {:?}",
+            width,
+            height,
+            label,
             t_upload,
             t_mips - t_upload,
             t0.elapsed()
         );
 
-        Ok(GpuPhoto {
-            display_width,
-            display_height,
-            texture_width: full.width,
-            texture_height: full.height,
-            uv_row0,
-            uv_row1,
-            uv_offset,
+        Ok(PhotoTexture {
+            width,
+            height,
+            opaque: rgba_is_opaque(rgba),
             _texture: texture,
             bind_group,
         })
     }
 
-    /// Replace the pixels of an existing photo texture, keeping its bind group
-    /// and dimensions. Used for animation frames; the caller must pass the
-    /// texture's exact dimensions.
-    pub fn update_photo(&self, photo: &GpuPhoto, rgba: &[u8], width: u32, height: u32) {
+    /// Create a photo from a decode-to-fit level: the fit texture is the
+    /// level's own dimensions, while `display_*` are the oriented
+    /// *source* dimensions so the camera framing matches the native
+    /// image (and a later full level never pops it). The UV transform
+    /// depends only on orientation, so it comes from a tiny `FullImage`
+    /// shim carrying the source dimensions and no pixels.
+    pub fn create_photo_from_fit(&self, fit: &DecodedFit) -> Result<GpuPhoto> {
+        let texture =
+            self.create_texture_rgba(&fit.rgba, fit.width, fit.height, "photo_texture")?;
+        let shim = FullImage {
+            path: fit.path.clone(),
+            rgba: Vec::new(),
+            width: fit.source_width,
+            height: fit.source_height,
+            orientation: fit.orientation,
+        };
+        let (uv_row0, uv_row1, uv_offset) = shim.uv_transform();
+        let (display_width, display_height) = shim.display_size();
+
+        Ok(GpuPhoto {
+            display_width,
+            display_height,
+            texture_width: fit.width,
+            texture_height: fit.height,
+            uv_row0,
+            uv_row1,
+            uv_offset,
+            fit: texture,
+            full: None,
+        })
+    }
+
+    /// Attach (or replace) the full-resolution level of an existing photo.
+    /// Display dimensions are left untouched so a late full level can never
+    /// pop the camera framing; `texture_width`/`texture_height` keep
+    /// describing the fit level.
+    pub fn add_full_level(&self, photo: &mut GpuPhoto, full: &FullImage) -> Result<()> {
+        photo.full = Some(self.create_texture(full)?);
+        Ok(())
+    }
+
+    /// Replace the pixels of a photo's fit texture, keeping its bind group
+    /// and dimensions (the full level, if any, is untouched). Used for
+    /// animation frames; the caller must pass the texture's exact
+    /// dimensions.
+    pub fn update_photo(&self, photo: &mut GpuPhoto, rgba: &[u8], width: u32, height: u32) {
         if let Some(problem) = texture_buffer_problem(
             photo.texture_width,
             photo.texture_height,
@@ -425,7 +534,7 @@ impl Renderer {
 
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: &photo._texture,
+                texture: &photo.fit._texture,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
@@ -444,8 +553,16 @@ impl Renderer {
         );
 
         let mip_level_count = width.max(height).max(1).ilog2() + 1;
-        self.mipmaps
-            .generate(&self.device, &self.queue, &photo._texture, mip_level_count);
+        self.mipmaps.generate(
+            &self.device,
+            &self.queue,
+            &photo.fit._texture,
+            mip_level_count,
+        );
+        // The new frame replaces the fit pixels wholesale, so its
+        // opacity replaces whatever the previous frame (or still)
+        // reported.
+        photo.fit.opaque = rgba_is_opaque(rgba);
     }
 
     /// Draw one frame. `paint_jobs` must already be tessellated by egui.
@@ -609,13 +726,13 @@ impl Renderer {
             if let Some(draw) = &underlay {
                 pass.set_pipeline(&self.quad.photo_pipeline);
                 pass.set_bind_group(0, self.quad.underlay_bind_group(), &[]);
-                pass.set_bind_group(1, &draw.photo.bind_group, &[]);
+                pass.set_bind_group(1, &draw.photo.level(draw.use_full).bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
             if let Some(draw) = &photo {
                 pass.set_pipeline(&self.quad.photo_pipeline);
                 pass.set_bind_group(0, self.quad.photo_bind_group(), &[]);
-                pass.set_bind_group(1, &draw.photo.bind_group, &[]);
+                pass.set_bind_group(1, &draw.photo.level(draw.use_full).bind_group, &[]);
                 pass.draw(0..6, 0..1);
             }
 
@@ -679,7 +796,7 @@ fn has_drawable_area(size: PhysicalSize<u32>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_drawable_area, texture_buffer_problem};
+    use super::{has_drawable_area, rgba_is_opaque, select_level, texture_buffer_problem};
     use winit::dpi::PhysicalSize;
 
     #[test]
@@ -710,5 +827,23 @@ mod tests {
         assert!(has_drawable_area(PhysicalSize::new(2, 2)));
         assert!(has_drawable_area(PhysicalSize::new(800, 600)));
         assert!(has_drawable_area(PhysicalSize::new(1920, 1080)));
+    }
+
+    #[test]
+    fn level_selection_prefers_full_only_when_requested_and_present() {
+        let fit = String::from("fit");
+        let full = Some(String::from("full"));
+        let absent: Option<String> = None;
+        assert_eq!(select_level(&fit, &full, true).as_str(), "full");
+        assert_eq!(select_level(&fit, &full, false).as_str(), "fit");
+        assert_eq!(select_level(&fit, &absent, true).as_str(), "fit");
+        assert_eq!(select_level(&fit, &absent, false).as_str(), "fit");
+    }
+
+    #[test]
+    fn rgba_opacity_requires_every_alpha_to_be_255() {
+        assert!(rgba_is_opaque(&[1, 2, 3, 255, 4, 5, 6, 255]));
+        assert!(!rgba_is_opaque(&[1, 2, 3, 255, 4, 5, 6, 254]));
+        assert!(!rgba_is_opaque(&[0, 0, 0, 0]));
     }
 }

@@ -183,10 +183,58 @@ pub enum ViewMode {
     Map,
 }
 
+/// A fullscreen/windowed transition in flight: the window stays
+/// hidden until it reaches `target_size`/`target_pos` and a frame has
+/// presented at that size (or `deadline` passes as a fallback).
+#[derive(Clone, Copy)]
+pub(super) struct PendingShow {
+    target_size: winit::dpi::PhysicalSize<u32>,
+    target_pos: Option<(i32, i32)>,
+    deadline: Instant,
+    presented: bool,
+}
+
+/// Whether a hidden transition window may be shown again: a frame has
+/// presented at the target size, and the window has actually arrived
+/// at the target size/position (the OS may still be animating the
+/// move when the size first matches). Sizes/positions tolerate 2px
+/// for frame-border rounding.
+fn pending_show_ready(pending: &PendingShow, inner: (u32, u32), outer: Option<(i32, i32)>) -> bool {
+    pending.presented
+        && inner.0.abs_diff(pending.target_size.width) <= 2
+        && inner.1.abs_diff(pending.target_size.height) <= 2
+        && match pending.target_pos {
+            Some((tx, ty)) => {
+                outer.is_some_and(|(x, y)| (x - tx).abs() <= 2 && (y - ty).abs() <= 2)
+            }
+            None => true,
+        }
+}
+
+/// Whether the full-resolution level should be drawn: only when zoomed
+/// past fit, a full level exists, and no animation is playing (frames
+/// upload into the fit level, so drawing full would freeze playback
+/// on its first frame).
+fn full_level_wanted(zoomed_past_fit: bool, has_full: bool, animation_playing: bool) -> bool {
+    zoomed_past_fit && has_full && !animation_playing
+}
+
 pub struct App {
     nav: Navigation,
     window: Option<Arc<Window>>,
     pub(crate) renderer: Option<Renderer>,
+    /// Path whose full-resolution level was last requested for zooming.
+    /// Latched while its decode is in flight (or has failed) so the
+    /// per-frame zoom check does not re-request it every frame;
+    /// cleared on navigation.
+    full_requested_for: Option<PathBuf>,
+    /// While a fullscreen/windowed transition is in flight, the window
+    /// stays hidden until its inner size reaches the pending target
+    /// (or the deadline passes), so intermediate-rect frames —
+    /// presented at the old surface size into the new rect and
+    /// stretched by DWM — are never shown. Cleared when the window is
+    /// shown again in `render`.
+    pending_show: Option<PendingShow>,
     /// Native dim + photo preview shown until the GPU presents its first frame.
     preview: Option<PreviewWindow>,
     /// When to drop the preview after the first GPU present. It lingers for a
@@ -464,6 +512,8 @@ impl App {
             nav,
             window: None,
             renderer: None,
+            full_requested_for: None,
+            pending_show: None,
             preview: None,
             preview_until: None,
             preview_drop_pending: false,
@@ -594,6 +644,7 @@ impl App {
             .to_string_lossy()
             .to_string();
         window.set_title(&format!("{title_name} — picasa-rs"));
+        input::install_maximize_intercept(&window);
 
         log::info!("startup[{:.1}ms]: window created", crate::startup_ms());
         let mut renderer =
@@ -621,12 +672,14 @@ impl App {
 
         self.camera
             .set_viewport(size.width as f32, size.height as f32);
+        let fit_box = self.camera.fit_box();
 
         self.window = Some(window.clone());
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
 
         if let Some(loader) = &self.loader {
+            loader.set_fit_target(fit_box.0, fit_box.1);
             loader.set_max_texture_dim(max_texture_side);
             loader.set_current(self.nav.current());
         }
@@ -717,12 +770,98 @@ impl App {
         });
     }
 
+    /// Zoom-full trigger (cheap check called from `about_to_wait`): when
+    /// the current photo is zoomed well past fit and has a fit level but
+    /// no full level yet, request the full-resolution level once. The
+    /// request stays latched in `full_requested_for` until navigation
+    /// (or a stale FullRes unlatches it), so an in-flight (or failed)
+    /// decode is not re-requested per frame.
+    fn maybe_request_full_res_level(&mut self) {
+        if self.view_mode != ViewMode::Photo {
+            return;
+        }
+        let Some(path) = self.nav.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        if self.full_requested_for.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        let Some(photo) = self.photos.get(&path) else {
+            return;
+        };
+        if photo.has_full() {
+            return;
+        }
+        // Animated files play through the fit level (frames upload
+        // there); a full level would freeze playback on its first
+        // frame, and likely-animated files should not spend the decode.
+        if self.animation_playing_for(&path)
+            || (crate::loader::decoder::supports_animation(&path)
+                && !self.no_animation.contains(&path)
+                && !self.failed_animation.contains(&path))
+        {
+            return;
+        }
+        let fit_scale = self.camera.fit_scale(self.camera.target_angle);
+        if self.camera.target_scale > fit_scale * 1.25 {
+            self.full_requested_for = Some(path.clone());
+            if let Some(loader) = &self.loader {
+                loader.request_full_res(&path, self.nav.current(), 3);
+            }
+        }
+    }
+
+    /// Push the camera's current fit box to the loader and queue any
+    /// missing loads. Shared by the resize handlers, after they update
+    /// the surface and camera viewport.
+    fn on_viewport_fitted(&mut self) {
+        // A minimised/zero-size window reports a degenerate viewport;
+        // pushing a 1x1 fit target would poison cached levels with
+        // 1x1 textures. The restore resize re-runs this with the real
+        // size.
+        if self.camera.viewport.x <= 1.0 || self.camera.viewport.y <= 1.0 {
+            return;
+        }
+        let fit_box = self.camera.fit_box();
+        if let Some(loader) = &self.loader {
+            loader.set_fit_target(fit_box.0, fit_box.1);
+        }
+        // Drop cached fit levels the new box has outgrown (moving to a
+        // larger monitor, restoring from minimise): they would
+        // otherwise be sampler-stretched indefinitely, because
+        // `request_window` skips cached photos.
+        let stale: Vec<PathBuf> = self
+            .photos
+            .iter()
+            .filter(|(_, photo)| {
+                cache::fit_level_undersized(
+                    photo.display_width,
+                    photo.display_height,
+                    photo.texture_width,
+                    photo.texture_height,
+                    fit_box.0,
+                    fit_box.1,
+                )
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in &stale {
+            self.photos.remove(path);
+            self.failed_full.remove(path);
+            if self.full_requested_for.as_deref() == Some(path.as_path()) {
+                self.full_requested_for = None;
+            }
+        }
+        self.request_window();
+    }
+
     fn on_current_changed(&mut self) {
         if let Some(loader) = &self.loader {
             loader.set_current(self.nav.current());
         }
 
         self.animation = None;
+        self.full_requested_for = None;
         self.scroll_filmstrip = true;
         self.last_click = None;
         if let Some(slideshow) = &mut self.slideshow {
@@ -1408,6 +1547,7 @@ fn previous_photo_draw<'a>(
     let center = camera.viewport * 0.5;
     Some(PhotoDraw {
         photo,
+        use_full: false,
         center: [center.x, center.y],
         half_size: [half_size.x, half_size.y],
         angle: *prev_angle,
@@ -1439,6 +1579,20 @@ impl App {
             }
             renderer.surface_size()
         };
+        // Transition show: only once the window has reached the target
+        // size *and* position and a frame has already presented at that
+        // size while hidden — otherwise DWM composites the previous
+        // size's buffer scaled into the new rect for a frame or two
+        // (the visible stretch/jump). The deadline in `about_to_wait`
+        // is the fallback if the OS settles elsewhere.
+        if let Some(pending) = self.pending_show {
+            let inner = window.inner_size();
+            let outer = window.outer_position().ok().map(|p| (p.x, p.y));
+            if pending_show_ready(&pending, (inner.width, inner.height), outer) {
+                self.pending_show = None;
+                window.set_visible(true);
+            }
+        }
 
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.05);
@@ -1548,6 +1702,12 @@ impl App {
             self.presented = Some(shown);
         }
 
+        // Full level when zoomed past 1.25x fit (the same threshold
+        // whose crossing requests the level in `about_to_wait`).
+        let fit_scale = self.camera.fit_scale(self.camera.target_angle);
+        let zoomed_past_fit = self.camera.target_scale > fit_scale * 1.25;
+        let animation_playing = current_path.is_some_and(|path| self.animation_playing_for(path));
+
         let render_result = {
             let photo = if self.view_mode == ViewMode::Map {
                 None
@@ -1556,6 +1716,11 @@ impl App {
                     .and_then(|path| self.photos.get(path))
                     .map(|photo| PhotoDraw {
                         photo,
+                        use_full: full_level_wanted(
+                            zoomed_past_fit,
+                            photo.has_full(),
+                            animation_playing,
+                        ),
                         center: [center.x, center.y],
                         half_size: [half_size.x, half_size.y],
                         angle,
@@ -1598,6 +1763,13 @@ impl App {
                 (false, false)
             }
         };
+        if presented
+            && let Some(pending) = &mut self.pending_show
+            && surface_size.0.abs_diff(pending.target_size.width) <= 2
+            && surface_size.1.abs_diff(pending.target_size.height) <= 2
+        {
+            pending.presented = true;
+        }
         if presented && self.preview_drop_pending {
             self.preview_drop_pending = false;
             self.preview_retry_at = None;
@@ -1711,6 +1883,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if maximized {
                     self.switch_to_fullscreen();
                 }
+                self.on_viewport_fitted();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -1723,6 +1896,10 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     self.camera
                         .set_viewport(size.width as f32, size.height as f32);
+                    window.request_redraw();
+                }
+                self.on_viewport_fitted();
+                if let Some(window) = &self.window {
                     window.request_redraw();
                 }
             }
@@ -1933,6 +2110,24 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         let now = Instant::now();
+        if input::take_pending_fullscreen() {
+            self.switch_to_fullscreen();
+        }
+        // Transition deadline fallback: never leave the window hidden
+        // past its target deadline even if no frame has presented.
+        if self
+            .pending_show
+            .is_some_and(|pending| now >= pending.deadline)
+        {
+            self.pending_show = None;
+            if let Some(window) = &self.window {
+                window.set_visible(true);
+                window.request_redraw();
+            }
+        }
+        // Cheap zoom check: request the full-res level once when the
+        // current photo is zoomed well past fit (see the helper).
+        self.maybe_request_full_res_level();
         let animation_advanced = self.advance_animation(now);
         if animation_advanced && let Some(window) = &self.window {
             window.request_redraw();
@@ -2171,9 +2366,55 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, HUD_WAKE_DISTANCE, shortcut_code, wants_followup_redraw};
-    use winit::dpi::PhysicalPosition;
+    use super::{
+        App, HUD_WAKE_DISTANCE, PendingShow, full_level_wanted, pending_show_ready, shortcut_code,
+        wants_followup_redraw,
+    };
+    use std::time::{Duration, Instant};
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::keyboard::{Key, KeyCode, NativeKeyCode, PhysicalKey};
+
+    #[test]
+    fn full_level_is_wanted_only_when_zoomed_with_full_and_no_animation() {
+        // Zoomed past fit, full level attached, still photo: draw full.
+        assert!(full_level_wanted(true, true, false));
+        // Animation playing: frames upload into the fit level only, so
+        // selecting full would freeze playback on its first frame.
+        assert!(!full_level_wanted(true, true, true));
+        // No full level yet / not zoomed: fit level.
+        assert!(!full_level_wanted(true, false, false));
+        assert!(!full_level_wanted(false, true, false));
+        assert!(!full_level_wanted(false, false, false));
+    }
+
+    #[test]
+    fn pending_show_requires_presented_size_and_position_match() {
+        let pending = PendingShow {
+            target_size: PhysicalSize::new(1920, 1080),
+            target_pos: Some((0, 0)),
+            deadline: Instant::now() + Duration::from_millis(350),
+            presented: true,
+        };
+        // Exact arrival, and within the 2px tolerance.
+        assert!(pending_show_ready(&pending, (1920, 1080), Some((0, 0))));
+        assert!(pending_show_ready(&pending, (1919, 1079), Some((1, 1))));
+        // No frame presented at the target yet: never ready.
+        let unpresented = PendingShow {
+            presented: false,
+            ..pending
+        };
+        assert!(!pending_show_ready(
+            &unpresented,
+            (1920, 1080),
+            Some((0, 0))
+        ));
+        // Still at the old (windowed) size: not ready.
+        assert!(!pending_show_ready(&pending, (1170, 911), Some((384, 108))));
+        // Right size, wrong position (OS still animating the move).
+        assert!(!pending_show_ready(&pending, (1920, 1080), Some((100, 0))));
+        // Unknown position with a target: not ready.
+        assert!(!pending_show_ready(&pending, (1920, 1080), None));
+    }
 
     #[test]
     fn a_redraw_request_never_schedules_the_next_frame() {

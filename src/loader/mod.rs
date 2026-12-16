@@ -20,7 +20,7 @@ use std::time::Duration;
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::UserEvent;
-use crate::loader::decoder::{FullImage, Thumbnail};
+use crate::loader::decoder::{DecodedFit, FullImage, Thumbnail};
 
 /// Full images more than this many entries away from the current one are
 /// considered stale and skipped before decoding.
@@ -34,10 +34,17 @@ const STALE_THUMB_RADIUS: usize = 48;
 /// without decoding. Individual decoders additionally keep their own
 /// 512 MiB limit (see `decoder::decode_rgba`).
 const DECODE_MEMORY_BUDGET: u64 = 768 * 1024 * 1024;
+/// Placeholder fit target used until the window/viewport exists and the
+/// real fit box (viewport × fit fractions) is pushed via
+/// [`Loader::set_fit_target`].
+const DEFAULT_FIT_TARGET: (u32, u32) = (1920, 1080);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum JobKind {
     Full,
+    /// Full-resolution level for a photo already shown at fit size
+    /// (requested on zoom past fit); attached alongside the fit level.
+    FullRes,
     Thumb,
     /// Decode every frame of the current animated GIF/WebP.
     Animation,
@@ -45,7 +52,8 @@ pub enum JobKind {
 
 #[derive(Debug)]
 pub enum LoaderEvent {
-    Full(FullImage),
+    Full(DecodedFit),
+    FullRes(FullImage),
     Thumb(Thumbnail),
     Animation(decoder::Animation),
     Error {
@@ -115,7 +123,7 @@ fn is_stale(
     thumb_viewport: Option<Range<usize>>,
 ) -> bool {
     match kind {
-        JobKind::Full => index.abs_diff(current) > STALE_FULL_RADIUS,
+        JobKind::Full | JobKind::FullRes => index.abs_diff(current) > STALE_FULL_RADIUS,
         JobKind::Thumb => {
             index != MAP_THUMB_INDEX
                 && index.abs_diff(current) > STALE_THUMB_RADIUS
@@ -124,6 +132,49 @@ fn is_stale(
         // Animation is only useful for the photo currently on screen.
         JobKind::Animation => index != current,
     }
+}
+
+/// Decode-memory estimate for a fit-level job. The DCT-scaled size is
+/// charged only for JPEGs once a WIC scaled decode has succeeded in
+/// this process (`wic_proven`): until then the software fallback may
+/// transiently allocate the full native image, so the full header
+/// probe is charged instead. Non-JPEGs never have a DCT path and also
+/// charge the full probe; an unreadable header yields the probe
+/// result as-is (`None` = proceed untracked).
+fn fit_decode_estimate(
+    is_jpeg: bool,
+    wic_proven: bool,
+    oriented_native: Option<(u32, u32)>,
+    target: (u32, u32),
+    full_probe: Option<u64>,
+) -> Option<u64> {
+    if is_jpeg
+        && wic_proven
+        && let Some((width, height)) = oriented_native
+    {
+        let (scaled_w, scaled_h) = decoder::scaled_dimensions(width, height, target.0, target.1);
+        return Some(
+            (scaled_w as u64)
+                .saturating_mul(scaled_h as u64)
+                .saturating_mul(4),
+        );
+    }
+    full_probe
+}
+
+/// Whether `path` starts with the JPEG SOI marker (`FF D8`). Cheap
+/// two-byte sniff used to decide budget charging: only JPEG fit
+/// decodes may take the WIC scaled path, so only they may charge the
+/// scaled estimate. Any read error reports `false` (the caller then
+/// falls back to the full header-probe charge).
+fn has_jpeg_soi(path: &Path) -> bool {
+    use std::io::Read;
+
+    let mut soi = [0u8; 2];
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut soi))
+        .is_ok()
+        && soi == [0xFF, 0xD8]
 }
 
 fn option_viewport(start: usize, end: usize) -> Option<Range<usize>> {
@@ -261,6 +312,14 @@ struct Shared {
     /// Updated once the real GPU limit is known. The loader starts before the
     /// renderer so the first decode can overlap adapter/device creation.
     max_texture_dim: AtomicU32,
+    /// Fit-target box (physical px) `Full` jobs decode to. Read by a
+    /// worker when a job starts, so a resize only affects jobs that
+    /// start after it; already-decoded levels keep their old size and
+    /// the sampler stretches them until they are re-decoded. The loader
+    /// starts before the window, so this holds a placeholder until
+    /// `try_resumed` sets the real fit box.
+    fit_target_w: AtomicU32,
+    fit_target_h: AtomicU32,
     /// Raw decode bytes currently reserved by workers (see
     /// `DECODE_MEMORY_BUDGET`), with the condvar workers wait on while the
     /// pool is saturated.
@@ -307,6 +366,14 @@ impl Shared {
         }
     }
 
+    /// Current fit target, clamped to at least 1x1.
+    fn fit_target(&self) -> (u32, u32) {
+        (
+            self.fit_target_w.load(AtomicOrdering::Relaxed).max(1),
+            self.fit_target_h.load(AtomicOrdering::Relaxed).max(1),
+        )
+    }
+
     fn reserve_decode(
         &self,
         path: &Path,
@@ -317,6 +384,30 @@ impl Shared {
         // stack past the budget during collection.
         if kind == JobKind::Animation {
             return self.reserve_bytes(decoder::MAX_ANIMATION_BYTES as u64);
+        }
+        // Fit jobs charge `fit_decode_estimate`: the DCT-scaled size
+        // only for JPEGs once a WIC scaled decode has succeeded in
+        // this process. Until then (and for every format without a
+        // DCT path) the full header probe is charged, because the
+        // software fallback transiently allocates the full native
+        // image before downscaling — charging the scaled size there
+        // would undercharge by up to the 512 MiB per-decode ceiling
+        // per worker. Full-res and thumbnail jobs likewise charge
+        // their full header-sized decode below.
+        if kind == JobKind::Full {
+            let estimate = fit_decode_estimate(
+                has_jpeg_soi(path),
+                decoder::wic_scaled_decode_proven(),
+                decoder::probe_dimensions(path),
+                self.fit_target(),
+                decoder::probe_rgba_bytes(path),
+            );
+            return match estimate {
+                Some(estimate) => self.reserve_bytes(estimate),
+                // Header unreadable: decode proceeds untracked (it will
+                // error on its own if the file is truly undecodable).
+                None => Ok(None),
+            };
         }
         match decoder::probe_rgba_bytes(path) {
             Some(estimate) => self.reserve_bytes(estimate),
@@ -367,6 +458,8 @@ impl Loader {
             thumb_viewport: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
             max_texture_dim: AtomicU32::new(max_texture_dim.max(1)),
+            fit_target_w: AtomicU32::new(DEFAULT_FIT_TARGET.0),
+            fit_target_h: AtomicU32::new(DEFAULT_FIT_TARGET.1),
             decode_reserved: Mutex::new(0),
             decode_budget_wait: Condvar::new(),
         });
@@ -437,8 +530,27 @@ impl Loader {
             .store(max_texture_dim.max(1), AtomicOrdering::Relaxed);
     }
 
+    /// Set the fit-to-viewport box `Full` jobs decode to (physical px,
+    /// clamped to at least 1x1 on store and read). Only jobs that start
+    /// after this call see the new target.
+    pub fn set_fit_target(&self, width: u32, height: u32) {
+        self.shared
+            .fit_target_w
+            .store(width.max(1), AtomicOrdering::Relaxed);
+        self.shared
+            .fit_target_h
+            .store(height.max(1), AtomicOrdering::Relaxed);
+    }
+
     pub fn request_full(&self, path: &Path, index: usize, priority: u8) {
         self.request(path, index, JobKind::Full, priority);
+    }
+
+    /// Full-resolution level for a photo already on screen at fit size
+    /// (zoomed past fit). Distinct job kind, so it does not dedup
+    /// against concurrent `Full` requests for the same path.
+    pub fn request_full_res(&self, path: &Path, index: usize, priority: u8) {
+        self.request(path, index, JobKind::FullRes, priority);
     }
 
     pub fn request_thumb(&self, path: &Path, index: usize, priority: u8) {
@@ -539,17 +651,25 @@ fn worker_loop(shared: Arc<Shared>, proxy: EventLoopProxy<UserEvent>, sender: Se
 fn decode_job(shared: &Shared, job: &Job) -> LoaderEvent {
     let result = catch_unwind(AssertUnwindSafe(|| match job.kind {
         JobKind::Full => {
+            let (target_w, target_h) = shared.fit_target();
+            decoder::decode_fit(&job.path, target_w, target_h, &|| {
+                shared.queue.is_shutdown()
+            })
+            .map(LoaderEvent::Full)
+        }
+        JobKind::FullRes => {
             let max_texture_dim = shared.max_texture_dim.load(AtomicOrdering::Relaxed);
             decoder::decode_full(&job.path, max_texture_dim, &|| shared.queue.is_shutdown())
-                .map(LoaderEvent::Full)
+                .map(LoaderEvent::FullRes)
         }
         JobKind::Thumb => decoder::decode_thumbnail(&job.path, &|| shared.queue.is_shutdown())
             .map(LoaderEvent::Thumb),
         JobKind::Animation => {
-            let max_texture_dim = shared.max_texture_dim.load(AtomicOrdering::Relaxed);
+            let (target_w, target_h) = shared.fit_target();
+            let limit = target_w.max(target_h);
             // Animations are only useful for the current photo; stop
             // decoding frames once the viewer has navigated away.
-            decoder::decode_animation(&job.path, max_texture_dim, &|| {
+            decoder::decode_animation(&job.path, limit, &|| {
                 shared.queue.is_shutdown()
                     || shared.current_index.load(AtomicOrdering::Relaxed) != job.index
             })
@@ -696,6 +816,9 @@ mod tests {
         assert!(!is_stale(5, 0, JobKind::Full, None));
         assert!(is_stale(6, 0, JobKind::Full, None));
         assert!(!is_stale(0, 5, JobKind::Full, None));
+        // FullRes shares the Full radius.
+        assert!(!is_stale(5, 0, JobKind::FullRes, None));
+        assert!(is_stale(6, 0, JobKind::FullRes, None));
         assert!(!is_stale(48, 0, JobKind::Thumb, None));
         assert!(is_stale(49, 0, JobKind::Thumb, None));
         assert!(!is_stale(0, 0, JobKind::Animation, None));
@@ -737,6 +860,40 @@ mod tests {
     }
 
     #[test]
+    fn fit_charge_is_scaled_only_for_jpeg_with_proven_wic() {
+        let native = Some((4000, 3000));
+        let target = (1689, 864);
+        let full_probe = Some(4000u64 * 3000 * 4);
+        // JPEG + WIC proven in this process: DCT-scaled estimate
+        // (smallest /2,/4,/8 covering the target -> 2000x1500).
+        assert_eq!(
+            fit_decode_estimate(true, true, native, target, full_probe),
+            Some(2000u64 * 1500 * 4)
+        );
+        // JPEG without proof (WIC unavailable/failed so far): the
+        // software fallback transiently allocates full-size, so the
+        // charge must be the full probe, never the scaled guess.
+        assert_eq!(
+            fit_decode_estimate(true, false, native, target, full_probe),
+            full_probe
+        );
+        // Non-JPEG never has a DCT path: always the full probe.
+        assert_eq!(
+            fit_decode_estimate(false, true, native, target, full_probe),
+            full_probe
+        );
+        // Unreadable header: fall back to the probe result as-is.
+        assert_eq!(
+            fit_decode_estimate(true, true, None, target, full_probe),
+            full_probe
+        );
+        assert_eq!(
+            fit_decode_estimate(true, true, native, target, None),
+            Some(2000u64 * 1500 * 4)
+        );
+    }
+
+    #[test]
     fn decode_reservations_are_accounted_against_the_budget() {
         let shared = Shared {
             queue: Arc::new(JobQueue::new()),
@@ -745,6 +902,8 @@ mod tests {
             thumb_viewport: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
             max_texture_dim: AtomicU32::new(8192),
+            fit_target_w: AtomicU32::new(1920),
+            fit_target_h: AtomicU32::new(1080),
             decode_reserved: Mutex::new(0),
             decode_budget_wait: Condvar::new(),
         };
@@ -773,6 +932,8 @@ mod tests {
             thumb_viewport: AtomicU64::new(0),
             sequence: AtomicU64::new(0),
             max_texture_dim: AtomicU32::new(8192),
+            fit_target_w: AtomicU32::new(1920),
+            fit_target_h: AtomicU32::new(1080),
             decode_reserved: Mutex::new(0),
             decode_budget_wait: Condvar::new(),
         };
