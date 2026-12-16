@@ -77,6 +77,50 @@ fn badge_ring(
     }
 }
 
+/// Red location pin marking the current photo's GPS point: a
+/// teardrop whose tip sits exactly on the projected point, drawn
+/// over the heatmap and markers so the photo being viewed is
+/// unmistakable at any zoom (the blue current-bucket ring alone
+/// disappears into the heat blob at entry zoom).
+fn draw_current_photo_pin(painter: &egui::Painter, tip: egui::Pos2) {
+    let red = egui::Color32::from_rgb(229, 37, 37);
+    // Soft ground shadow under the tip.
+    painter.add(egui::Shape::ellipse_filled(
+        tip + egui::vec2(0.0, 1.5),
+        egui::vec2(8.0, 2.8),
+        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 70),
+    ));
+    let head = tip + egui::vec2(0.0, -19.0);
+    // Teardrop body tapering from the head's sides to the tip; the
+    // base corners sit just inside the head circle so the union
+    // reads as one smooth pin silhouette.
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            head + egui::vec2(-9.0, 5.0),
+            head + egui::vec2(9.0, 5.0),
+            tip,
+        ],
+        red,
+        egui::Stroke::NONE,
+    ));
+    painter.circle_filled(head, 11.0, red);
+    painter.circle_stroke(
+        head,
+        11.0,
+        egui::Stroke::new(
+            1.25,
+            egui::Color32::from_rgba_unmultiplied(120, 10, 10, 160),
+        ),
+    );
+    // Gloss highlight + the white centre hole of a classic map pin.
+    painter.circle_filled(
+        head + egui::vec2(-4.5, -5.0),
+        2.6,
+        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
+    );
+    painter.circle_filled(head, 5.0, egui::Color32::WHITE);
+}
+
 /// `YYYY-MM-DD HH:MM` for hover-card timestamps (naive, as-if-UTC).
 fn format_unix_datetime(timestamp: i64) -> String {
     let secs = timestamp.rem_euclid(86_400);
@@ -88,14 +132,19 @@ fn format_unix_datetime(timestamp: i64) -> String {
     )
 }
 
-fn status_text(status: &MapStatus, geotagged: usize) -> String {
+fn status_text(status: &MapStatus, geotagged: usize, current_has_geo: bool) -> String {
     match status {
         MapStatus::Idle => "Ready".to_string(),
         MapStatus::Scanning { done, total } => {
             format!("Scanning photos… {done} / {total}")
         }
         MapStatus::Ready { scanned, .. } => {
-            format!("{geotagged} geotagged photos ({scanned} scanned)")
+            let suffix = if current_has_geo {
+                ""
+            } else {
+                " · current photo has no GPS"
+            };
+            format!("{geotagged} geotagged photos ({scanned} scanned){suffix}")
         }
         MapStatus::Failed(message) => format!("Scan failed: {message}"),
     }
@@ -126,7 +175,8 @@ impl App {
     /// Floating top-left timeline panel (gpspix-style): histogram over
     /// the axis window, wheel zooms the axis around the cursor, green
     /// handles on the axis select the date range, dragging the
-    /// histogram background pans the axis window.
+    /// histogram background pans the axis window. While a map hover
+    /// preview is shown, its photo's date is marked on the axis.
     fn render_timeline_panel(&mut self, ctx: &egui::Context) {
         if let Some(state) = &mut self.map_state {
             state.timeline_panel_rect = None;
@@ -211,7 +261,7 @@ impl App {
                 let view = state.timeline_view;
                 let range = state.time_range;
                 let view_span = (view.1 - view.0).max(1);
-                let (bins, full) = state.timeline_data(view);
+                let (buckets, full) = state.timeline_data(view);
                 if full.1 <= full.0 {
                     return; // empty/degenerate: no panel
                 }
@@ -226,8 +276,15 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(panel_w - 20.0);
                         let bars_w = ui.available_width();
-                        let (rect, response) =
+                        // The allocated rect is the painted histogram
+                        // plus invisible side padding (HANDLE_GRAB_PAD
+                        // each side): a bound flush at the edge paints
+                        // its handle half outside the histogram, and
+                        // that half must still be pressable.
+                        let (alloc_rect, response) =
                             ui.allocate_exact_size(egui::vec2(bars_w, 44.0), egui::Sense::drag());
+                        let rect = alloc_rect
+                            .shrink2(egui::vec2(crate::map::timeline::HANDLE_GRAB_PAD, 0.0));
                         hist_rect = rect;
                         let painter = ui.painter();
                         painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(30, 30, 36));
@@ -238,24 +295,109 @@ impl App {
                             let f = ((pos.x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
                             view.0 + (f * view_span as f32) as i64
                         };
-                        let max_count = bins.iter().copied().max().unwrap_or(1).max(1) as f32;
-                        let bin_w = rect.width() / bins.len() as f32;
+                        // Bar heights ease toward the current max
+                        // bucket (`smooth_scale`) instead of snapping
+                        // to it every frame — with absolute-grid
+                        // buckets a pan only slides bars sideways, and
+                        // the eased scale keeps the one remaining
+                        // rescale (max bucket entering/leaving, zoom
+                        // settling) from reading as jiggle.
+                        // Max over drawable buckets only, using the
+                        // same clamp test as the draw loop below: a
+                        // partial edge bucket can be counted here yet
+                        // have a sub-pixel sliver in view (skipped when
+                        // drawn), and must not inflate the scale —
+                        // that halved every bar at some zoom levels.
+                        let target_max = buckets
+                            .iter()
+                            .filter(|(id, _)| {
+                                let start_ts = full.0
+                                    + ((*id as i128 * view_span as i128)
+                                        / crate::map::timeline::HISTOGRAM_BINS as i128)
+                                        as i64;
+                                let x0 = rect.min.x
+                                    + ((start_ts - view.0) as f32 / view_span as f32)
+                                        * rect.width();
+                                let bin_w =
+                                    rect.width() / crate::map::timeline::HISTOGRAM_BINS as f32;
+                                // ≥1px actually drawn: a sub-pixel
+                                // sliver passes a `> 0` test but
+                                // renders invisibly while still
+                                // inflating the scale.
+                                (x0 + bin_w - 1.0).min(rect.right()) - x0.max(rect.min.x) >= 1.0
+                            })
+                            .map(|(_, count)| *count)
+                            .max()
+                            .unwrap_or(1)
+                            .max(1) as f32;
+                        let raw_span = view.1 - view.0;
+                        let span_changed = state.histogram_span != Some(raw_span);
+                        let generation_changed =
+                            state.histogram_generation != state.photos_generation;
+                        // Zoom steps are discrete (see the wheel
+                        // handler below), so on a step frame span,
+                        // buckets, scale, and heights all change once
+                        // together — no per-frame churn, no lag dip.
+                        // On pan frames (span constant) the scale
+                        // eases so a max bucket entering/leaving
+                        // doesn't rescale every bar in one frame. A
+                        // generation change snaps the scale too.
+                        if generation_changed || span_changed {
+                            state.histogram_scale = target_max;
+                        } else {
+                            state.histogram_scale = crate::map::timeline::smooth_scale(
+                                state.histogram_scale,
+                                target_max,
+                            );
+                        }
+                        let scale = state.histogram_scale.max(1.0);
+                        state.histogram_span = Some(raw_span);
+                        state.histogram_generation = state.photos_generation;
+                        let bin_w = rect.width() / crate::map::timeline::HISTOGRAM_BINS as f32;
                         let axis_y = rect.bottom() - 8.0;
-                        for (i, &count) in bins.iter().enumerate() {
+                        let bar_avail = axis_y - rect.top() - 2.0;
+                        // Hovered-photo highlight: while the map shows
+                        // a hover preview, that photo's own histogram
+                        // bar is recolored amber in the loop below (no
+                        // overlay marker). Uses the previous frame's
+                        // hover (the panel renders before the map
+                        // widget), invisible in practice. Dates outside
+                        // a zoomed axis window highlight nothing rather
+                        // than clamping to an edge bucket.
+                        let hover_id = state
+                            .hover_timestamp()
+                            .and_then(|ts| crate::map::timeline::hover_bucket(ts, view, full.0));
+                        for &(id, count) in buckets.iter() {
                             if count == 0 {
                                 continue;
                             }
-                            let bin_start_ts = view.0 + (i as i64 * view_span) / bins.len() as i64;
+                            let h = (bar_avail * count as f32 / scale).min(bar_avail);
+                            let bin_start_ts = full.0
+                                + ((id as i128 * view_span as i128)
+                                    / crate::map::timeline::HISTOGRAM_BINS as i128)
+                                    as i64;
                             let inside = bin_start_ts >= range.0 && bin_start_ts <= range.1;
-                            let color = if inside {
+                            let color = if count > 0 && Some(id) == hover_id {
+                                egui::Color32::from_rgb(255, 190, 60)
+                            } else if inside {
                                 egui::Color32::from_rgb(110, 165, 225)
                             } else {
                                 egui::Color32::from_rgb(95, 100, 110)
                             };
-                            let h = (axis_y - rect.top() - 2.0) * count as f32 / max_count;
-                            let bar = egui::Rect::from_min_size(
-                                egui::pos2(rect.min.x + i as f32 * bin_w, axis_y - h),
-                                egui::vec2((bin_w - 1.0).max(1.0), h),
+                            // Absolute bucket: x from its start time,
+                            // clamped to the histogram rect (edge
+                            // buckets are partial while panning).
+                            let x0 = rect.min.x
+                                + ((bin_start_ts - view.0) as f32 / view_span as f32)
+                                    * rect.width();
+                            let bx0 = x0.max(rect.min.x);
+                            let bx1 = (x0 + bin_w - 1.0).min(rect.right());
+                            if bx1 <= bx0 {
+                                continue;
+                            }
+                            let bar = egui::Rect::from_min_max(
+                                egui::pos2(bx0, axis_y - h),
+                                egui::pos2(bx1, axis_y),
                             );
                             painter.rect_filled(bar, 1.0, color);
                         }
@@ -333,10 +475,10 @@ impl App {
                         } else {
                             painter.rect_filled(
                                 egui::Rect::from_min_size(
-                                    egui::pos2(start_x - 3.0, axis_y - 6.0),
-                                    egui::vec2(6.0, 12.0),
+                                    egui::pos2(start_x - 5.0, axis_y - 8.0),
+                                    egui::vec2(10.0, 16.0),
                                 ),
-                                2.0,
+                                3.0,
                                 handle_color,
                             );
                         }
@@ -366,10 +508,10 @@ impl App {
                         } else {
                             painter.rect_filled(
                                 egui::Rect::from_min_size(
-                                    egui::pos2(end_x - 3.0, axis_y - 6.0),
-                                    egui::vec2(6.0, 12.0),
+                                    egui::pos2(end_x - 5.0, axis_y - 8.0),
+                                    egui::vec2(10.0, 16.0),
                                 ),
-                                2.0,
+                                3.0,
                                 handle_color,
                             );
                         }
@@ -377,27 +519,15 @@ impl App {
                         if response.drag_started()
                             && let Some(pos) = response.interact_pointer_pos()
                         {
-                            let near_start = (pos.x - start_x).abs() <= 8.0;
-                            let near_end = (pos.x - end_x).abs() <= 8.0;
-                            // Grabbing an off-view edge (chevron side) starts
-                            // setting that bound directly.
-                            let near_left_edge = start_out && pos.x - rect.min.x <= 8.0;
-                            let near_right_edge = end_out && rect.right() - pos.x <= 8.0;
-                            state.timeline_drag = Some(if near_left_edge {
-                                crate::map::timeline::TimelineDrag::Start
-                            } else if near_right_edge {
-                                crate::map::timeline::TimelineDrag::End
-                            } else if near_start
-                                && (!near_end || (pos.x - start_x).abs() <= (pos.x - end_x).abs())
-                            {
-                                crate::map::timeline::TimelineDrag::Start
-                            } else if near_end {
-                                crate::map::timeline::TimelineDrag::End
-                            } else {
-                                crate::map::timeline::TimelineDrag::Pan {
-                                    grab_ts: ts_at(pos),
-                                }
-                            });
+                            state.timeline_drag = Some(crate::map::timeline::timeline_drag_at(
+                                pos,
+                                rect,
+                                start_x,
+                                end_x,
+                                start_out,
+                                end_out,
+                                ts_at(pos),
+                            ));
                         }
                         if response.dragged()
                             && let Some(pos) = response.interact_pointer_pos()
@@ -430,6 +560,44 @@ impl App {
                         }
                         if response.drag_stopped() {
                             state.timeline_drag = None;
+                        }
+
+                        // Cursor affordance for the (invisible) grab
+                        // zones: horizontal-resize over a handle, grab
+                        // over the histogram background, grabbing while
+                        // a pan drag is in flight.
+                        let cursor_icon = if response.dragged() {
+                            match state.timeline_drag {
+                                Some(crate::map::timeline::TimelineDrag::Start)
+                                | Some(crate::map::timeline::TimelineDrag::End) => {
+                                    Some(egui::CursorIcon::ResizeHorizontal)
+                                }
+                                Some(crate::map::timeline::TimelineDrag::Pan { .. }) => {
+                                    Some(egui::CursorIcon::Grabbing)
+                                }
+                                None => None,
+                            }
+                        } else if let Some(pos) = ui.input(|input| input.pointer.latest_pos())
+                            && alloc_rect.contains(pos)
+                        {
+                            Some(
+                                match crate::map::timeline::timeline_drag_at(
+                                    pos, rect, start_x, end_x, start_out, end_out, 0,
+                                ) {
+                                    crate::map::timeline::TimelineDrag::Start
+                                    | crate::map::timeline::TimelineDrag::End => {
+                                        egui::CursorIcon::ResizeHorizontal
+                                    }
+                                    crate::map::timeline::TimelineDrag::Pan { .. } => {
+                                        egui::CursorIcon::Grab
+                                    }
+                                },
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(icon) = cursor_icon {
+                            ui.ctx().set_cursor_icon(icon);
                         }
 
                         // Axis-window end dates.
@@ -483,6 +651,11 @@ impl App {
                 state.timeline_panel_rect = Some(ui.min_rect());
                 // Wheel over the whole panel zooms the axis (consumed
                 // here, before the map widget renders and sees it).
+                // Delta accumulates into whole-notch steps so the span
+                // only ever changes discretely — applying egui's
+                // per-frame smooth-scroll micro-deltas directly made
+                // bucket widths (hence every bar) churn each frame
+                // while the wheel settled.
                 if ui.rect_contains_pointer(ui.min_rect()) {
                     let delta =
                         ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta));
@@ -490,15 +663,32 @@ impl App {
                         && let Some(pos) = ui.input(|input| input.pointer.latest_pos())
                         && hist_rect != egui::Rect::NOTHING
                     {
-                        let f = ((pos.x - hist_rect.min.x) / hist_rect.width()).clamp(0.0, 1.0);
-                        let center_ts = view.0 + (f * view_span as f32) as i64;
-                        state.timeline_view = crate::map::timeline::zoom_axis(
-                            view,
-                            full,
-                            center_ts,
-                            crate::map::timeline::wheel_factor(delta.y),
+                        let (accum, steps) = crate::map::timeline::timeline_wheel_steps(
+                            state.timeline_wheel_accum,
+                            delta.y,
                         );
-                        state.hover = None;
+                        state.timeline_wheel_accum = accum;
+                        if steps != 0 {
+                            let factor = crate::map::timeline::wheel_factor(if steps > 0 {
+                                crate::map::timeline::WHEEL_STEP_DELTA
+                            } else {
+                                -crate::map::timeline::WHEEL_STEP_DELTA
+                            });
+                            for _ in 0..steps.unsigned_abs() {
+                                let current_view = state.timeline_view;
+                                let current_span = (current_view.1 - current_view.0).max(1);
+                                let f =
+                                    ((pos.x - hist_rect.min.x) / hist_rect.width()).clamp(0.0, 1.0);
+                                let center_ts = current_view.0 + (f * current_span as f32) as i64;
+                                state.timeline_view = crate::map::timeline::zoom_axis(
+                                    current_view,
+                                    full,
+                                    center_ts,
+                                    factor,
+                                );
+                            }
+                            state.hover = None;
+                        }
                     }
                 }
             });
@@ -512,6 +702,9 @@ impl App {
         // before borrowing state for the widget.
         {
             let ctx = ui.ctx().clone();
+            // Snapshot before the mutable state borrow (the accessor
+            // borrows all of `self`, which would conflict with it).
+            let current = self.nav_current_path();
             let Some(state) = &mut self.map_state else {
                 ui.label("Map unavailable");
                 return;
@@ -521,6 +714,25 @@ impl App {
                 if state.memory.zoom() < 10.0 {
                     let _ = state.memory.set_zoom(10.5);
                 }
+            }
+            // Center on the current photo on every entry to Map mode.
+            // The pending-center path above covers scans that complete
+            // after toggling; this covers a scan that was already
+            // running (or finished) when Map was opened.
+            if state.center_on_current
+                && let Some(cur) = current.as_deref()
+                && let Some(photo) = state.index.photos().iter().find(|p| p.path == cur)
+            {
+                let (lat, lon) = (photo.lat, photo.lon);
+                state.center_on(lat, lon);
+                if state.memory.zoom() < 10.0 {
+                    let _ = state.memory.set_zoom(10.5);
+                }
+                state.center_on_current = false;
+            } else if state.center_on_current && matches!(state.status, MapStatus::Ready { .. }) {
+                // Scan finished and the current photo has no GPS
+                // coordinates to center on.
+                state.center_on_current = false;
             }
             if (state.my_position.is_none() || state.fallback_center)
                 && let Some(first) = state.index.photos().first()
@@ -551,9 +763,12 @@ impl App {
         let Some(state) = &self.map_state else {
             return;
         };
+        let current_has_geo = self
+            .nav_current_path()
+            .is_some_and(|cur| state.index.photos().iter().any(|p| p.path == cur));
         let (include_now, status, layer_now) = (
             state.include_subfolders,
-            status_text(&state.status, state.index.len()),
+            status_text(&state.status, state.index.len(), current_has_geo),
             state.layer_mode,
         );
         // Attribution text is ours (compliance wording), shown whenever
@@ -1211,6 +1426,9 @@ impl App {
                 && rect.contains(release)
                 && !over_overlay(origin)
             {
+                // Any click on the map dismisses the current-photo pin
+                // (pan drags and wheel zoom never reach this branch).
+                state.show_current_pin = false;
                 match hit_bucket(release) {
                     Some(bi) if buckets[bi].photo_indices.len() >= 2 => {
                         if crate::map::should_drill_down(projector.zoom(), state.layer_mode) {
@@ -1405,6 +1623,20 @@ impl App {
                 );
             }
 
+            // Current-photo location pin, over heatmap and markers at
+            // every zoom and regardless of the timeline filter: the
+            // photo being viewed stays unmistakable on the density map.
+            // Hidden after the first map click (see the click branch).
+            if state.show_current_pin
+                && let Some(cur) = current_path.as_deref()
+                && let Some(photo) = state.index.photos().iter().find(|p| p.path == cur)
+            {
+                let tip = projector.project(lon_lat(photo.lon, photo.lat)).to_pos2();
+                if rect.contains(tip) {
+                    draw_current_photo_pin(painter, tip);
+                }
+            }
+
             // Right-click menu bound to a snapshot of the hit bucket
             // taken on the right-press, so cursor drift onto a
             // neighboring pin while reaching for a menu item cannot
@@ -1419,21 +1651,27 @@ impl App {
             let hit_now = pointer_pos
                 .filter(|pos| rect.contains(*pos))
                 .and_then(hit_bucket);
-            let menu_target = if state.context_menu_open {
-                state
-                    .context_menu_target
-                    .clone()
-                    .or_else(|| hit_now.map(|bi| buckets[bi].clone()))
-            } else {
-                state
-                    .context_menu_target
-                    .clone()
-                    .filter(|_| hit_now.is_some())
-                    .or_else(|| hit_now.map(|bi| buckets[bi].clone()))
-            };
-            if !state.context_menu_suppressed
-                && let Some(bucket) = menu_target
-            {
+            // The snapshot is the menu's bucket for its whole life; the
+            // hit-under-cursor is only a fallback for the opening frame
+            // (adopted into the snapshot below, so the menu does not
+            // depend on the pointer staying over the bucket — reaching
+            // for a menu item always leaves it). egui keeps its popup
+            // only while `context_menu` is called every frame, so while
+            // egui reports it open we must render it unconditionally.
+            let menu_target = state
+                .context_menu_target
+                .clone()
+                .or_else(|| hit_now.map(|bi| buckets[bi].clone()));
+            let show_menu = crate::map::context_menu_should_show(
+                state.context_menu_suppressed,
+                menu_target.is_some(),
+                response.context_menu_opened(),
+                response.secondary_clicked(),
+            );
+            if show_menu && state.context_menu_target.is_none() {
+                state.context_menu_target = menu_target.clone();
+            }
+            if show_menu && let Some(bucket) = menu_target {
                 response.context_menu(|ui| {
                     let header = if bucket.photo_indices.len() == 1 {
                         state.index.photos()[bucket.photo_indices[0] as usize]
@@ -1486,10 +1724,22 @@ impl App {
             if state.context_menu_suppressed {
                 state.context_menu_open = false;
             } else {
-                state.context_menu_open = response.context_menu_opened();
-                if !state.context_menu_open {
+                // Sync with egui, but do not drop the snapshot just
+                // because the popup is not open *yet*: on the
+                // right-press frame egui has not opened it (that
+                // happens on release), and clearing the target there
+                // left the menu bound to the bucket under the cursor —
+                // gone as soon as the pointer headed for an item.
+                let is_open = response.context_menu_opened();
+                let secondary_down = ui.input(|input| input.pointer.secondary_down());
+                if crate::map::context_menu_target_expired(
+                    state.context_menu_open,
+                    is_open,
+                    secondary_down,
+                ) {
                     state.context_menu_target = None;
                 }
+                state.context_menu_open = is_open;
             }
         });
 
@@ -1626,12 +1876,15 @@ impl App {
             }
         }
 
+        // The hover card's rect dies with the hover stack, but the
+        // context menu's lifetime is governed by egui's popup state
+        // (synced in the map widget above), not by hover: tying the
+        // two together also killed the menu mid-reach whenever the
+        // hover snapshot happened to be absent.
         if hover_snapshot.is_none()
             && let Some(mstate) = &mut self.map_state
         {
             mstate.hover_card_rect = None;
-            mstate.context_menu_open = false;
-            mstate.context_menu_target = None;
         }
 
         // Hover preview card, fixed top-right (gpspix-style): hovering

@@ -88,7 +88,10 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::KeyQ => event_loop.exit(),
+                    KeyCode::KeyQ => {
+                        self.hide_window();
+                        event_loop.exit();
+                    }
                     KeyCode::F5 => self.restart_map_scan(),
                     _ => {}
                 }
@@ -113,12 +116,14 @@ impl App {
                             until: Instant::now() + TOAST_DURATION,
                         });
                     } else {
+                        self.hide_window();
                         event_loop.exit();
                     }
                 }
             }
             KeyCode::KeyQ => {
                 if !repeat {
+                    self.hide_window();
                     event_loop.exit();
                 }
             }

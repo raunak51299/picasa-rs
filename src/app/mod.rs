@@ -887,6 +887,12 @@ impl App {
                         started.elapsed().as_secs_f64() * 1000.0
                     );
                 }
+                if let Some(state) = &mut self.map_state {
+                    // Every entry to Map mode centers on the photo being
+                    // viewed (its pin marks the spot on the heatmap).
+                    state.center_on_current = true;
+                    state.show_current_pin = true;
+                }
                 self.view_mode = ViewMode::Map;
                 self.start_map_scan_if_needed();
             }
@@ -1284,6 +1290,16 @@ impl App {
         }
     }
 
+    /// Hide the window the moment quit is initiated, so teardown
+    /// (GPU surface and window drops in `App`'s destructor) happens
+    /// invisibly instead of the titlebar frame lingering over a
+    /// blank client area. Same pattern as the fullscreen transition.
+    fn hide_window(&self) {
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+    }
+
     fn focus_window(&self) {
         if let Some(window) = &self.window {
             window.set_minimized(false);
@@ -1577,6 +1593,7 @@ impl App {
             Ok(presented) => (true, presented),
             Err(error) => {
                 log::error!("rendering failed: {error:#}");
+                self.hide_window();
                 event_loop.exit();
                 (false, false)
             }
@@ -1675,7 +1692,10 @@ impl ApplicationHandler<UserEvent> for App {
         let is_redraw = matches!(event, WindowEvent::RedrawRequested);
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.hide_window();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size);
@@ -1907,6 +1927,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.quit_requested {
+            self.hide_window();
             event_loop.exit();
             return;
         }

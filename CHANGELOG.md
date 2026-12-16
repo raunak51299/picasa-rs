@@ -5,6 +5,60 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- While a photo preview is shown on the map (hovering a dot or heat
+  blob), that photo's own histogram bar on the timeline turns amber,
+  following the previewed photo when arrow-cycling a stack. Dates
+  outside a zoomed axis window highlight nothing rather than
+  clamping to an edge bin.
+- Map mode now centers on the current photo every time it is opened
+  and marks its location with a red pin (visible over the heatmap at
+  any zoom), so the photo being viewed is unmistakable. Photos
+  without GPS coordinates show a "current photo has no GPS" hint in
+  the map header instead.
+
+### Fixed
+
+- Map timeline histogram bars no longer jiggle while zooming or
+  panning the date axis. Buckets now sit on an absolute time grid
+  anchored at the full range start, so at a fixed zoom a bucket's
+  count never changes while panning (bars slide sideways instead of
+  being repartitioned every frame), and the height scale eases
+  toward each view's max bucket instead of snapping to it when the
+  tallest bucket splits, merges, or leaves the view. Wheel zoom is
+  also discrete now: egui's smoothed per-frame scroll deltas
+  accumulate into whole-notch steps (one OS notch measures 40
+  smoothed units) applied at once, so the span — and with it every
+  bucket count — no longer changes on every frame while a notch
+  settles. The normalization max ignores edge buckets whose visible
+  sliver is under a pixel, which previously halved every bar at
+  some zoom levels.
+- The map timeline's green range handles are far easier to grab: the
+  press tolerance around each handle widened from ±8pt to ±14pt, the
+  painted pills grew from 6×12pt to 10×16pt, and the histogram widget
+  gained invisible side padding so a handle flush at the edge (the
+  default full-range selection) can be pressed on its outer half —
+  that half used to be painted outside the widget rect and dead.
+  Hovering a handle now also shows the horizontal-resize cursor.
+- The map right-click menu (Open in Google Maps / Copy coordinates /
+  View stack) no longer vanishes as soon as the cursor moves off the
+  photo dot toward a menu item. The snapshotted target bucket was
+  being discarded on the right-press frame — egui's popup only opens
+  on release — after which the menu survived only while the pointer
+  stayed over the bucket. The snapshot now lives for the menu's whole
+  life and the popup is rendered every frame egui reports it open.
+- Photo info panel no longer freezes at a tiny height: egui Areas
+  persist their previous frame's size, and the panel's first frame
+  (still loading) is one label tall, which capped the scroll area
+  forever. The scroll viewport height is now forced explicitly,
+  ending just above the bottom control bar. The panel fill is also
+  near-opaque so the photo and its drop shadow no longer bleed
+  through as an inner band.
+- Closing in windowed mode no longer shows the inner UI vanishing
+  first and the empty window frame lingering: the window is hidden
+  the moment quit is initiated, so teardown happens invisibly.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
