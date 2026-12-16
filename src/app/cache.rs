@@ -63,6 +63,40 @@ impl App {
     }
 }
 
+/// Whether a cached fit level is smaller than what the current fit
+/// box requires for this photo (the box grew, or a degenerate 1x1
+/// level was cached while minimised). Oversized levels are kept: they
+/// are sharper than needed and re-decoding on every shrink would
+/// churn. `texture_*` are raw level dims; display dims are oriented,
+/// so the level's oriented dims are recovered by aspect matching.
+pub(super) fn fit_level_undersized(
+    display_width: u32,
+    display_height: u32,
+    texture_width: u32,
+    texture_height: u32,
+    box_width: u32,
+    box_height: u32,
+) -> bool {
+    let expected = crate::loader::decoder::fit_dimensions_within(
+        display_width,
+        display_height,
+        box_width,
+        box_height,
+    );
+    let err_normal = (texture_width as u64)
+        .saturating_mul(display_height as u64)
+        .abs_diff((display_width as u64).saturating_mul(texture_height as u64));
+    let err_swapped = (texture_height as u64)
+        .saturating_mul(display_height as u64)
+        .abs_diff((display_width as u64).saturating_mul(texture_width as u64));
+    let level = if err_swapped < err_normal {
+        (texture_height, texture_width)
+    } else {
+        (texture_width, texture_height)
+    };
+    level.0 + 2 < expected.0 || level.1 + 2 < expected.1
+}
+
 /// Approximate GPU memory of an RGBA8 texture including its mip chain.
 fn texture_bytes(width: u32, height: u32) -> u64 {
     u64::from(width)
@@ -131,8 +165,25 @@ fn eviction_targets(
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_targets, eviction_targets};
+    use super::{budget_targets, eviction_targets, fit_level_undersized};
     use std::path::PathBuf;
+
+    #[test]
+    fn fit_level_undersized_only_when_the_box_outgrew_the_level() {
+        // 4000x3000 display, level fitted to an 1689x864 box: (1152,864).
+        assert!(!fit_level_undersized(4000, 3000, 1152, 864, 1689, 864));
+        // Box grew (2560x1440): expected (1920,1440) -> undersized.
+        assert!(fit_level_undersized(4000, 3000, 1152, 864, 2560, 1440));
+        // Box shrank: level is larger than needed, keep it (no churn).
+        assert!(!fit_level_undersized(4000, 3000, 1152, 864, 800, 600));
+        // Minimise-poisoned 1x1 level against any real box.
+        assert!(fit_level_undersized(4000, 3000, 1, 1, 1689, 864));
+        // Swapped orientation: display 3000x4000, raw level (864,648)
+        // is exactly fit for 1689x864 (oriented (648,864)).
+        assert!(!fit_level_undersized(3000, 4000, 864, 648, 1689, 864));
+        // Swapped and undersized: raw (432,324) vs expected oriented.
+        assert!(fit_level_undersized(3000, 4000, 432, 324, 1689, 864));
+    }
 
     #[test]
     fn byte_budget_drops_far_photos_but_never_the_current_one() {

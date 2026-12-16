@@ -7,6 +7,7 @@
 use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -393,7 +394,7 @@ fn fit_dimensions(width: u32, height: u32, limit: u32) -> (u32, u32) {
 /// never upscaling. Used for the exact fit-level dimensions: consumers and
 /// budget accounting assume the level is exactly the fit size rather than
 /// an arbitrary DCT-scaled size.
-fn fit_dimensions_within(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+pub(crate) fn fit_dimensions_within(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     if width == 0 || height == 0 {
         return (1, 1);
     }
@@ -693,6 +694,17 @@ fn wic_scaled_decode(
     }
 }
 
+/// Whether a WIC scaled decode has succeeded at least once in this
+/// process. The loader charges the scaled estimate for JPEG fit jobs
+/// only after this proof; before it (or where WIC is unavailable) the
+/// software fallback's full-size transient is charged instead, so the
+/// decode-memory budget stays an honest upper bound.
+static WIC_SCALED_OK: AtomicBool = AtomicBool::new(false);
+
+pub fn wic_scaled_decode_proven() -> bool {
+    WIC_SCALED_OK.load(AtomicOrdering::Relaxed)
+}
+
 /// WIC scaled decode converted to an RGBA image in raw orientation, or
 /// `None` on any failure (the caller then uses the software decode path).
 #[cfg(windows)]
@@ -707,7 +719,10 @@ fn try_wic_rgba(
         Ok((width, height, mut bgra)) => {
             swap_red_blue(&mut bgra);
             match RgbaImage::from_raw(width, height, bgra) {
-                Some(image) => Some(image),
+                Some(image) => {
+                    WIC_SCALED_OK.store(true, AtomicOrdering::Relaxed);
+                    Some(image)
+                }
                 None => {
                     log::debug!(
                         "WIC returned {width}x{height} with a mismatched buffer for {}; falling back",

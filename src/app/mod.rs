@@ -183,6 +183,14 @@ pub enum ViewMode {
     Map,
 }
 
+/// Whether the full-resolution level should be drawn: only when zoomed
+/// past fit, a full level exists, and no animation is playing (frames
+/// upload into the fit level, so drawing full would freeze playback
+/// on its first frame).
+fn full_level_wanted(zoomed_past_fit: bool, has_full: bool, animation_playing: bool) -> bool {
+    zoomed_past_fit && has_full && !animation_playing
+}
+
 pub struct App {
     nav: Navigation,
     window: Option<Arc<Window>>,
@@ -747,6 +755,16 @@ impl App {
         if photo.has_full() {
             return;
         }
+        // Animated files play through the fit level (frames upload
+        // there); a full level would freeze playback on its first
+        // frame, and likely-animated files should not spend the decode.
+        if self.animation_playing_for(&path)
+            || (crate::loader::decoder::supports_animation(&path)
+                && !self.no_animation.contains(&path)
+                && !self.failed_animation.contains(&path))
+        {
+            return;
+        }
         let fit_scale = self.camera.fit_scale(self.camera.target_angle);
         if self.camera.target_scale > fit_scale * 1.25 {
             self.full_requested_for = Some(path.clone());
@@ -760,9 +778,42 @@ impl App {
     /// missing loads. Shared by the resize handlers, after they update
     /// the surface and camera viewport.
     fn on_viewport_fitted(&mut self) {
+        // A minimised/zero-size window reports a degenerate viewport;
+        // pushing a 1x1 fit target would poison cached levels with
+        // 1x1 textures. The restore resize re-runs this with the real
+        // size.
+        if self.camera.viewport.x <= 1.0 || self.camera.viewport.y <= 1.0 {
+            return;
+        }
         let fit_box = self.camera.fit_box();
         if let Some(loader) = &self.loader {
             loader.set_fit_target(fit_box.0, fit_box.1);
+        }
+        // Drop cached fit levels the new box has outgrown (moving to a
+        // larger monitor, restoring from minimise): they would
+        // otherwise be sampler-stretched indefinitely, because
+        // `request_window` skips cached photos.
+        let stale: Vec<PathBuf> = self
+            .photos
+            .iter()
+            .filter(|(_, photo)| {
+                cache::fit_level_undersized(
+                    photo.display_width,
+                    photo.display_height,
+                    photo.texture_width,
+                    photo.texture_height,
+                    fit_box.0,
+                    fit_box.1,
+                )
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in &stale {
+            self.photos.remove(path);
+            self.failed_full.remove(path);
+            if self.full_requested_for.as_deref() == Some(path.as_path()) {
+                self.full_requested_for = None;
+            }
         }
         self.request_window();
     }
@@ -1587,7 +1638,8 @@ impl App {
         // Full level when zoomed past 1.25x fit (the same threshold
         // whose crossing requests the level in `about_to_wait`).
         let fit_scale = self.camera.fit_scale(self.camera.target_angle);
-        let use_full = self.camera.target_scale > fit_scale * 1.25;
+        let zoomed_past_fit = self.camera.target_scale > fit_scale * 1.25;
+        let animation_playing = current_path.is_some_and(|path| self.animation_playing_for(path));
 
         let render_result = {
             let photo = if self.view_mode == ViewMode::Map {
@@ -1597,7 +1649,11 @@ impl App {
                     .and_then(|path| self.photos.get(path))
                     .map(|photo| PhotoDraw {
                         photo,
-                        use_full: use_full && photo.has_full(),
+                        use_full: full_level_wanted(
+                            zoomed_past_fit,
+                            photo.has_full(),
+                            animation_playing,
+                        ),
                         center: [center.x, center.y],
                         half_size: [half_size.x, half_size.y],
                         angle,
@@ -2216,9 +2272,22 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, HUD_WAKE_DISTANCE, shortcut_code, wants_followup_redraw};
+    use super::{App, HUD_WAKE_DISTANCE, full_level_wanted, shortcut_code, wants_followup_redraw};
     use winit::dpi::PhysicalPosition;
     use winit::keyboard::{Key, KeyCode, NativeKeyCode, PhysicalKey};
+
+    #[test]
+    fn full_level_is_wanted_only_when_zoomed_with_full_and_no_animation() {
+        // Zoomed past fit, full level attached, still photo: draw full.
+        assert!(full_level_wanted(true, true, false));
+        // Animation playing: frames upload into the fit level only, so
+        // selecting full would freeze playback on its first frame.
+        assert!(!full_level_wanted(true, true, true));
+        // No full level yet / not zoomed: fit level.
+        assert!(!full_level_wanted(true, false, false));
+        assert!(!full_level_wanted(false, true, false));
+        assert!(!full_level_wanted(false, false, false));
+    }
 
     #[test]
     fn a_redraw_request_never_schedules_the_next_frame() {

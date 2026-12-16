@@ -134,6 +134,34 @@ fn is_stale(
     }
 }
 
+/// Decode-memory estimate for a fit-level job. The DCT-scaled size is
+/// charged only for JPEGs once a WIC scaled decode has succeeded in
+/// this process (`wic_proven`): until then the software fallback may
+/// transiently allocate the full native image, so the full header
+/// probe is charged instead. Non-JPEGs never have a DCT path and also
+/// charge the full probe; an unreadable header yields the probe
+/// result as-is (`None` = proceed untracked).
+fn fit_decode_estimate(
+    is_jpeg: bool,
+    wic_proven: bool,
+    oriented_native: Option<(u32, u32)>,
+    target: (u32, u32),
+    full_probe: Option<u64>,
+) -> Option<u64> {
+    if is_jpeg
+        && wic_proven
+        && let Some((width, height)) = oriented_native
+    {
+        let (scaled_w, scaled_h) = decoder::scaled_dimensions(width, height, target.0, target.1);
+        return Some(
+            (scaled_w as u64)
+                .saturating_mul(scaled_h as u64)
+                .saturating_mul(4),
+        );
+    }
+    full_probe
+}
+
 /// Whether `path` starts with the JPEG SOI marker (`FF D8`). Cheap
 /// two-byte sniff used to decide budget charging: only JPEG fit
 /// decodes may take the WIC scaled path, so only they may charge the
@@ -357,26 +385,29 @@ impl Shared {
         if kind == JobKind::Animation {
             return self.reserve_bytes(decoder::MAX_ANIMATION_BYTES as u64);
         }
-        // JPEG fit jobs may decode directly at a DCT scale (WIC), so
-        // charge the scaled dimensions (smallest DCT scale covering
-        // the fit target). Every other fit decode transiently
-        // allocates the full native image before downscaling, so it
-        // charges the full header-probe estimate below — charging the
-        // scaled size there would undercharge by up to the 512 MiB
-        // per-decode ceiling per worker. Full-res and thumbnail jobs
-        // likewise charge their full header-sized decode.
-        if kind == JobKind::Full && has_jpeg_soi(path) {
-            let (target_w, target_h) = self.fit_target();
-            if let Some((width, height)) = decoder::probe_dimensions(path) {
-                let (scaled_w, scaled_h) =
-                    decoder::scaled_dimensions(width, height, target_w, target_h);
-                let estimate = (scaled_w as u64)
-                    .saturating_mul(scaled_h as u64)
-                    .saturating_mul(4);
-                return self.reserve_bytes(estimate);
-            }
-            // Header unreadable: fall through to the probe below (it
-            // will likewise fail and the decode proceeds untracked).
+        // Fit jobs charge `fit_decode_estimate`: the DCT-scaled size
+        // only for JPEGs once a WIC scaled decode has succeeded in
+        // this process. Until then (and for every format without a
+        // DCT path) the full header probe is charged, because the
+        // software fallback transiently allocates the full native
+        // image before downscaling — charging the scaled size there
+        // would undercharge by up to the 512 MiB per-decode ceiling
+        // per worker. Full-res and thumbnail jobs likewise charge
+        // their full header-sized decode below.
+        if kind == JobKind::Full {
+            let estimate = fit_decode_estimate(
+                has_jpeg_soi(path),
+                decoder::wic_scaled_decode_proven(),
+                decoder::probe_dimensions(path),
+                self.fit_target(),
+                decoder::probe_rgba_bytes(path),
+            );
+            return match estimate {
+                Some(estimate) => self.reserve_bytes(estimate),
+                // Header unreadable: decode proceeds untracked (it will
+                // error on its own if the file is truly undecodable).
+                None => Ok(None),
+            };
         }
         match decoder::probe_rgba_bytes(path) {
             Some(estimate) => self.reserve_bytes(estimate),
@@ -826,6 +857,40 @@ mod tests {
         assert_eq!(option_viewport(0, 0), None);
         assert_eq!(option_viewport(4, 4), None);
         assert_eq!(option_viewport(4, 9), Some(4..9));
+    }
+
+    #[test]
+    fn fit_charge_is_scaled_only_for_jpeg_with_proven_wic() {
+        let native = Some((4000, 3000));
+        let target = (1689, 864);
+        let full_probe = Some(4000u64 * 3000 * 4);
+        // JPEG + WIC proven in this process: DCT-scaled estimate
+        // (smallest /2,/4,/8 covering the target -> 2000x1500).
+        assert_eq!(
+            fit_decode_estimate(true, true, native, target, full_probe),
+            Some(2000u64 * 1500 * 4)
+        );
+        // JPEG without proof (WIC unavailable/failed so far): the
+        // software fallback transiently allocates full-size, so the
+        // charge must be the full probe, never the scaled guess.
+        assert_eq!(
+            fit_decode_estimate(true, false, native, target, full_probe),
+            full_probe
+        );
+        // Non-JPEG never has a DCT path: always the full probe.
+        assert_eq!(
+            fit_decode_estimate(false, true, native, target, full_probe),
+            full_probe
+        );
+        // Unreadable header: fall back to the probe result as-is.
+        assert_eq!(
+            fit_decode_estimate(true, true, None, target, full_probe),
+            full_probe
+        );
+        assert_eq!(
+            fit_decode_estimate(true, true, native, target, None),
+            Some(2000u64 * 1500 * 4)
+        );
     }
 
     #[test]

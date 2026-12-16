@@ -1,5 +1,6 @@
 //! Animated photo playback and its GPU uploads.
 
+use std::path::Path;
 use std::time::Instant;
 
 use crate::animation::Playback;
@@ -31,6 +32,15 @@ impl App {
         if let Some(loader) = &self.loader {
             loader.request_animation(&path, self.nav.current(), 3);
         }
+    }
+
+    /// Whether animation playback is currently running for `path`.
+    /// Animation frames upload into the fit level only, so the render
+    /// path must not select the full level while this is true.
+    pub(super) fn animation_playing_for(&self, path: &Path) -> bool {
+        self.animation
+            .as_ref()
+            .is_some_and(|playback| playback.path() == path)
     }
 
     /// Upload the next frame when its delay has elapsed. Returns true when the
