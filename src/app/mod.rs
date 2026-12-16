@@ -187,6 +187,11 @@ pub struct App {
     nav: Navigation,
     window: Option<Arc<Window>>,
     pub(crate) renderer: Option<Renderer>,
+    /// Path whose full-resolution level was last requested for zooming.
+    /// Latched while its decode is in flight (or has failed) so the
+    /// per-frame zoom check does not re-request it every frame;
+    /// cleared on navigation.
+    full_requested_for: Option<PathBuf>,
     /// Native dim + photo preview shown until the GPU presents its first frame.
     preview: Option<PreviewWindow>,
     /// When to drop the preview after the first GPU present. It lingers for a
@@ -464,6 +469,7 @@ impl App {
             nav,
             window: None,
             renderer: None,
+            full_requested_for: None,
             preview: None,
             preview_until: None,
             preview_drop_pending: false,
@@ -621,12 +627,14 @@ impl App {
 
         self.camera
             .set_viewport(size.width as f32, size.height as f32);
+        let fit_box = self.camera.fit_box();
 
         self.window = Some(window.clone());
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
 
         if let Some(loader) = &self.loader {
+            loader.set_fit_target(fit_box.0, fit_box.1);
             loader.set_max_texture_dim(max_texture_side);
             loader.set_current(self.nav.current());
         }
@@ -717,12 +725,55 @@ impl App {
         });
     }
 
+    /// Zoom-full trigger (cheap check called from `about_to_wait`): when
+    /// the current photo is zoomed well past fit and has a fit level but
+    /// no full level yet, request the full-resolution level once. The
+    /// request stays latched in `full_requested_for` until navigation
+    /// (or a stale FullRes unlatches it), so an in-flight (or failed)
+    /// decode is not re-requested per frame.
+    fn maybe_request_full_res_level(&mut self) {
+        if self.view_mode != ViewMode::Photo {
+            return;
+        }
+        let Some(path) = self.nav.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        if self.full_requested_for.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        let Some(photo) = self.photos.get(&path) else {
+            return;
+        };
+        if photo.has_full() {
+            return;
+        }
+        let fit_scale = self.camera.fit_scale(self.camera.target_angle);
+        if self.camera.target_scale > fit_scale * 1.25 {
+            self.full_requested_for = Some(path.clone());
+            if let Some(loader) = &self.loader {
+                loader.request_full_res(&path, self.nav.current(), 3);
+            }
+        }
+    }
+
+    /// Push the camera's current fit box to the loader and queue any
+    /// missing loads. Shared by the resize handlers, after they update
+    /// the surface and camera viewport.
+    fn on_viewport_fitted(&mut self) {
+        let fit_box = self.camera.fit_box();
+        if let Some(loader) = &self.loader {
+            loader.set_fit_target(fit_box.0, fit_box.1);
+        }
+        self.request_window();
+    }
+
     fn on_current_changed(&mut self) {
         if let Some(loader) = &self.loader {
             loader.set_current(self.nav.current());
         }
 
         self.animation = None;
+        self.full_requested_for = None;
         self.scroll_filmstrip = true;
         self.last_click = None;
         if let Some(slideshow) = &mut self.slideshow {
@@ -1392,6 +1443,7 @@ fn previous_photo_draw<'a>(
     let center = camera.viewport * 0.5;
     Some(PhotoDraw {
         photo,
+        use_full: false,
         center: [center.x, center.y],
         half_size: [half_size.x, half_size.y],
         angle: *prev_angle,
@@ -1532,6 +1584,11 @@ impl App {
             self.presented = Some(shown);
         }
 
+        // Full level when zoomed past 1.25x fit (the same threshold
+        // whose crossing requests the level in `about_to_wait`).
+        let fit_scale = self.camera.fit_scale(self.camera.target_angle);
+        let use_full = self.camera.target_scale > fit_scale * 1.25;
+
         let render_result = {
             let photo = if self.view_mode == ViewMode::Map {
                 None
@@ -1540,6 +1597,7 @@ impl App {
                     .and_then(|path| self.photos.get(path))
                     .map(|photo| PhotoDraw {
                         photo,
+                        use_full: use_full && photo.has_full(),
                         center: [center.x, center.y],
                         half_size: [half_size.x, half_size.y],
                         angle,
@@ -1691,6 +1749,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if maximized {
                     self.switch_to_fullscreen();
                 }
+                self.on_viewport_fitted();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -1703,6 +1762,10 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     self.camera
                         .set_viewport(size.width as f32, size.height as f32);
+                    window.request_redraw();
+                }
+                self.on_viewport_fitted();
+                if let Some(window) = &self.window {
                     window.request_redraw();
                 }
             }
@@ -1912,6 +1975,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         let now = Instant::now();
+        // Cheap zoom check: request the full-res level once when the
+        // current photo is zoomed well past fit (see the helper).
+        self.maybe_request_full_res_level();
         let animation_advanced = self.advance_animation(now);
         if animation_advanced && let Some(window) = &self.window {
             window.request_redraw();

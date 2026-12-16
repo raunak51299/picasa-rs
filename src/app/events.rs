@@ -14,12 +14,14 @@ use super::{App, PHOTO_CACHE_RADIUS, TOAST_DURATION, Toast, truncate};
 /// this guard the late error would resurrect them.
 fn error_already_resolved(
     kind: crate::loader::JobKind,
-    full_cached: bool,
+    fit_cached: bool,
+    full_level_cached: bool,
     thumb_cached: bool,
     animation_playing: bool,
 ) -> bool {
     match kind {
-        crate::loader::JobKind::Full => full_cached,
+        crate::loader::JobKind::Full => fit_cached,
+        crate::loader::JobKind::FullRes => full_level_cached,
         crate::loader::JobKind::Thumb => thumb_cached,
         crate::loader::JobKind::Animation => animation_playing,
     }
@@ -64,6 +66,7 @@ impl App {
     pub(super) fn on_loader_event(&mut self, event: LoaderEvent) {
         let event_path = match &event {
             LoaderEvent::Full(full) => &full.path,
+            LoaderEvent::FullRes(full) => &full.path,
             LoaderEvent::Thumb(thumb) => &thumb.path,
             LoaderEvent::Animation(animation) => &animation.path,
             LoaderEvent::Error { path, .. } | LoaderEvent::Stale { path, .. } => path,
@@ -118,8 +121,8 @@ impl App {
         };
 
         if !self.startup_photo_presented {
-            let is_current_full =
-                matches!(&event, LoaderEvent::Full(_)) && index == self.nav.current();
+            let is_current_full = matches!(&event, LoaderEvent::Full(_) | LoaderEvent::FullRes(_))
+                && index == self.nav.current();
             if !is_current_full {
                 self.deferred_loader_events.push(event);
                 return;
@@ -141,19 +144,8 @@ impl App {
                 let Some(renderer) = &self.renderer else {
                     return;
                 };
-                let max_texture_side = renderer.max_texture_side();
-                let full = if full.width > max_texture_side || full.height > max_texture_side {
-                    log::warn!(
-                        "{} exceeds the GPU texture limit ({}px); downscaling",
-                        full.path.display(),
-                        max_texture_side
-                    );
-                    decoder::downscale_full(full, max_texture_side)
-                } else {
-                    full
-                };
                 let is_current = index == self.nav.current();
-                let gpu = match renderer.create_photo(&full) {
+                let gpu = match renderer.create_photo_from_fit(&full) {
                     Ok(gpu) => gpu,
                     Err(error) => {
                         log::error!("could not upload {}: {error:#}", full.path.display());
@@ -222,6 +214,46 @@ impl App {
                 self.evict_photo_cache();
                 self.request_window();
             }
+            LoaderEvent::FullRes(full) => {
+                let path = full.path.clone();
+                // Attach only when the fit entry still exists (the user
+                // may have navigated away, or the entry may have been
+                // evicted, while the full level decoded); display dims
+                // are untouched so framing never pops. A failed upload
+                // is log-only: the fit photo stays on screen and the
+                // `full_requested_for` latch is kept until navigation.
+                if self.photos.contains_key(&path) && self.renderer.is_some() {
+                    let result = {
+                        let renderer = self.renderer.as_ref().expect("renderer checked above");
+                        // `decode_full` caps at the loader's limit, but
+                        // guard against the actual GPU limit too (the
+                        // loader's placeholder cap can be stale).
+                        let max_texture_side = renderer.max_texture_side();
+                        let full =
+                            if full.width > max_texture_side || full.height > max_texture_side {
+                                log::warn!(
+                                    "{} exceeds the GPU texture limit ({}px); downscaling",
+                                    full.path.display(),
+                                    max_texture_side
+                                );
+                                decoder::downscale_full(full, max_texture_side)
+                            } else {
+                                full
+                            };
+                        let photo = self.photos.get_mut(&path).expect("entry checked above");
+                        renderer.add_full_level(photo, &full)
+                    };
+                    match result {
+                        Ok(()) => self.evict_photo_cache(),
+                        Err(error) => {
+                            log::warn!(
+                                "could not upload full-res level for {}: {error:#}",
+                                path.display()
+                            );
+                        }
+                    }
+                }
+            }
             LoaderEvent::Thumb(thumb) => {
                 if !self.is_thumb_relevant(index) {
                     return;
@@ -266,6 +298,7 @@ impl App {
                 let already_resolved = error_already_resolved(
                     kind,
                     self.photos.contains_key(&path),
+                    self.photos.get(&path).is_some_and(|photo| photo.has_full()),
                     self.thumbs.contains_key(&path),
                     self.animation
                         .as_ref()
@@ -294,6 +327,14 @@ impl App {
                                 self.camera.clear_image();
                             }
                             self.failed_full.insert(path, message);
+                        }
+                        crate::loader::JobKind::FullRes => {
+                            // The fit level is fine; only the zoomed
+                            // full level failed. Log it and keep the fit
+                            // photo on screen (no error card, no failed
+                            // mark, no retry loop: `full_requested_for`
+                            // stays latched until navigation).
+                            log::warn!("full-res level failed for {}: {message}", path.display());
                         }
                         crate::loader::JobKind::Thumb => {
                             if self.is_thumb_relevant(index) {
@@ -327,7 +368,9 @@ impl App {
             LoaderEvent::Stale { path, kind, .. } => {
                 log::trace!("skipped stale job for {}", path.display());
                 let needed = match kind {
-                    crate::loader::JobKind::Full => index == self.nav.current(),
+                    crate::loader::JobKind::Full | crate::loader::JobKind::FullRes => {
+                        index == self.nav.current()
+                    }
                     crate::loader::JobKind::Thumb => self.is_thumb_relevant(index),
                     crate::loader::JobKind::Animation => index == self.nav.current(),
                 };
@@ -338,6 +381,14 @@ impl App {
                             self.request_thumb_range(index..index + 1, 1);
                         }
                         crate::loader::JobKind::Full => self.request_window(),
+                        crate::loader::JobKind::FullRes => {
+                            // Unlatch so the zoom trigger in
+                            // `about_to_wait` can re-request for the
+                            // still-current, still-zoomed photo.
+                            if self.full_requested_for.as_deref() == Some(path.as_path()) {
+                                self.full_requested_for = None;
+                            }
+                        }
                     }
                 }
             }
@@ -356,25 +407,71 @@ mod tests {
 
     #[test]
     fn only_the_matching_success_suppresses_an_error() {
-        // (full_cached, thumb_cached, animation_playing)
-        assert!(error_already_resolved(JobKind::Full, true, false, false));
-        assert!(error_already_resolved(JobKind::Thumb, false, true, false));
+        // (fit_cached, full_level_cached, thumb_cached, animation_playing)
+        assert!(error_already_resolved(
+            JobKind::Full,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(error_already_resolved(
+            JobKind::FullRes,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(error_already_resolved(
+            JobKind::Thumb,
+            false,
+            false,
+            true,
+            false
+        ));
         assert!(error_already_resolved(
             JobKind::Animation,
+            false,
             false,
             false,
             true
         ));
         // A success of a different kind must not suppress the error.
-        assert!(!error_already_resolved(JobKind::Full, false, true, true));
-        assert!(!error_already_resolved(JobKind::Thumb, true, false, true));
+        assert!(!error_already_resolved(
+            JobKind::Full,
+            false,
+            true,
+            true,
+            true
+        ));
+        assert!(!error_already_resolved(
+            JobKind::FullRes,
+            true,
+            false,
+            true,
+            true
+        ));
+        assert!(!error_already_resolved(
+            JobKind::Thumb,
+            true,
+            true,
+            false,
+            true
+        ));
         assert!(!error_already_resolved(
             JobKind::Animation,
             true,
             true,
+            true,
             false
         ));
-        assert!(!error_already_resolved(JobKind::Full, false, false, false));
+        assert!(!error_already_resolved(
+            JobKind::Full,
+            false,
+            false,
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -384,5 +481,6 @@ mod tests {
         assert!(!ends_startup_on_error(JobKind::Full, true, true));
         assert!(!ends_startup_on_error(JobKind::Thumb, true, false));
         assert!(!ends_startup_on_error(JobKind::Animation, true, false));
+        assert!(!ends_startup_on_error(JobKind::FullRes, true, false));
     }
 }

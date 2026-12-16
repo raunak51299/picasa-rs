@@ -25,10 +25,17 @@ impl App {
             .photos
             .iter()
             .map(|(path, photo)| {
+                // Retained bytes cover every GPU level the photo holds:
+                // the fit level plus the full level when present.
+                let full_bytes = photo
+                    .full_dimensions()
+                    .map(|(width, height)| texture_bytes(width, height))
+                    .unwrap_or(0);
                 (
                     path.clone(),
                     self.nav.index_of(path).unwrap_or(usize::MAX),
-                    texture_bytes(photo.texture_width, photo.texture_height),
+                    texture_bytes(photo.texture_width, photo.texture_height)
+                        .saturating_add(full_bytes),
                 )
             })
             .collect();
@@ -58,7 +65,11 @@ impl App {
 
 /// Approximate GPU memory of an RGBA8 texture including its mip chain.
 fn texture_bytes(width: u32, height: u32) -> u64 {
-    u64::from(width) * u64::from(height) * 4 * 4 / 3
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4)
+        .saturating_mul(4)
+        / 3
 }
 
 /// Paths to drop, furthest from `current` first, until the remaining entries

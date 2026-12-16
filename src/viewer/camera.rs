@@ -160,6 +160,16 @@ impl Camera {
         scale.clamp(0.001, 1.0)
     }
 
+    /// Fit-to-viewport box in physical pixels: the viewport scaled by
+    /// the same fractions `fit_scale` uses, clamped to at least 1x1.
+    /// This is the decode target for fit-level photo textures.
+    pub fn fit_box(&self) -> (u32, u32) {
+        (
+            ((self.viewport.x * FIT_WIDTH_FRACTION) as u32).max(1),
+            ((self.viewport.y * FIT_HEIGHT_FRACTION) as u32).max(1),
+        )
+    }
+
     fn rotated_offset(&self, offset: Vec2, angle: f32) -> Vec2 {
         let (sin, cos) = angle.sin_cos();
         Vec2::new(
@@ -498,6 +508,17 @@ mod tests {
         assert!((swapped - 0.72).abs() < 1e-6, "{swapped}");
         // Degenerate sizes fall back to 1.0 like `fit_scale` with no image.
         assert_eq!(camera.fit_scale_for_size(Vec2::default(), 0.0), 1.0);
+    }
+
+    #[test]
+    fn fit_box_is_viewport_times_fit_fractions_clamped() {
+        let mut camera = camera(); // 1200x900 viewport
+        assert_eq!(camera.fit_box(), (1056, 720));
+        camera.set_viewport(1920.0, 1080.0);
+        assert_eq!(camera.fit_box(), (1689, 864));
+        // Degenerate viewport clamps to 1x1 rather than 0.
+        let empty = Camera::default();
+        assert_eq!(empty.fit_box(), (1, 1));
     }
 
     #[test]

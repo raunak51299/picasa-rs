@@ -58,7 +58,7 @@ impl App {
         let path = playback.path().to_path_buf();
         let (width, height) = (playback.width(), playback.height());
         let frame = playback.advance(now);
-        if let (Some(renderer), Some(photo)) = (&self.renderer, self.photos.get(&path)) {
+        if let (Some(renderer), Some(photo)) = (&self.renderer, self.photos.get_mut(&path)) {
             renderer.update_photo(photo, &frame.rgba, width, height);
         }
         true
@@ -98,7 +98,7 @@ impl App {
 
     fn begin_animation(&mut self, animation: decoder::Animation) {
         let path = animation.path.clone();
-        let Some(photo) = self.photos.get(&path) else {
+        let Some(photo) = self.photos.get_mut(&path) else {
             return;
         };
         let (width, height) = (photo.texture_width, photo.texture_height);
