@@ -183,6 +183,34 @@ pub enum ViewMode {
     Map,
 }
 
+/// A fullscreen/windowed transition in flight: the window stays
+/// hidden until it reaches `target_size`/`target_pos` and a frame has
+/// presented at that size (or `deadline` passes as a fallback).
+#[derive(Clone, Copy)]
+pub(super) struct PendingShow {
+    target_size: winit::dpi::PhysicalSize<u32>,
+    target_pos: Option<(i32, i32)>,
+    deadline: Instant,
+    presented: bool,
+}
+
+/// Whether a hidden transition window may be shown again: a frame has
+/// presented at the target size, and the window has actually arrived
+/// at the target size/position (the OS may still be animating the
+/// move when the size first matches). Sizes/positions tolerate 2px
+/// for frame-border rounding.
+fn pending_show_ready(pending: &PendingShow, inner: (u32, u32), outer: Option<(i32, i32)>) -> bool {
+    pending.presented
+        && inner.0.abs_diff(pending.target_size.width) <= 2
+        && inner.1.abs_diff(pending.target_size.height) <= 2
+        && match pending.target_pos {
+            Some((tx, ty)) => {
+                outer.is_some_and(|(x, y)| (x - tx).abs() <= 2 && (y - ty).abs() <= 2)
+            }
+            None => true,
+        }
+}
+
 /// Whether the full-resolution level should be drawn: only when zoomed
 /// past fit, a full level exists, and no animation is playing (frames
 /// upload into the fit level, so drawing full would freeze playback
@@ -200,6 +228,13 @@ pub struct App {
     /// per-frame zoom check does not re-request it every frame;
     /// cleared on navigation.
     full_requested_for: Option<PathBuf>,
+    /// While a fullscreen/windowed transition is in flight, the window
+    /// stays hidden until its inner size reaches the pending target
+    /// (or the deadline passes), so intermediate-rect frames —
+    /// presented at the old surface size into the new rect and
+    /// stretched by DWM — are never shown. Cleared when the window is
+    /// shown again in `render`.
+    pending_show: Option<PendingShow>,
     /// Native dim + photo preview shown until the GPU presents its first frame.
     preview: Option<PreviewWindow>,
     /// When to drop the preview after the first GPU present. It lingers for a
@@ -478,6 +513,7 @@ impl App {
             window: None,
             renderer: None,
             full_requested_for: None,
+            pending_show: None,
             preview: None,
             preview_until: None,
             preview_drop_pending: false,
@@ -608,6 +644,7 @@ impl App {
             .to_string_lossy()
             .to_string();
         window.set_title(&format!("{title_name} — picasa-rs"));
+        input::install_maximize_intercept(&window);
 
         log::info!("startup[{:.1}ms]: window created", crate::startup_ms());
         let mut renderer =
@@ -1526,6 +1563,20 @@ impl App {
             }
             renderer.surface_size()
         };
+        // Transition show: only once the window has reached the target
+        // size *and* position and a frame has already presented at that
+        // size while hidden — otherwise DWM composites the previous
+        // size's buffer scaled into the new rect for a frame or two
+        // (the visible stretch/jump). The deadline in `about_to_wait`
+        // is the fallback if the OS settles elsewhere.
+        if let Some(pending) = self.pending_show {
+            let inner = window.inner_size();
+            let outer = window.outer_position().ok().map(|p| (p.x, p.y));
+            if pending_show_ready(&pending, (inner.width, inner.height), outer) {
+                self.pending_show = None;
+                window.set_visible(true);
+            }
+        }
 
         let now = Instant::now();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0, 0.05);
@@ -1695,6 +1746,13 @@ impl App {
                 (false, false)
             }
         };
+        if presented
+            && let Some(pending) = &mut self.pending_show
+            && surface_size.0.abs_diff(pending.target_size.width) <= 2
+            && surface_size.1.abs_diff(pending.target_size.height) <= 2
+        {
+            pending.presented = true;
+        }
         if presented && self.preview_drop_pending {
             self.preview_drop_pending = false;
             self.preview_retry_at = None;
@@ -2031,6 +2089,21 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         let now = Instant::now();
+        if input::take_pending_fullscreen() {
+            self.switch_to_fullscreen();
+        }
+        // Transition deadline fallback: never leave the window hidden
+        // past its target deadline even if no frame has presented.
+        if self
+            .pending_show
+            .is_some_and(|pending| now >= pending.deadline)
+        {
+            self.pending_show = None;
+            if let Some(window) = &self.window {
+                window.set_visible(true);
+                window.request_redraw();
+            }
+        }
         // Cheap zoom check: request the full-res level once when the
         // current photo is zoomed well past fit (see the helper).
         self.maybe_request_full_res_level();
@@ -2272,8 +2345,12 @@ fn truncate(text: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{App, HUD_WAKE_DISTANCE, full_level_wanted, shortcut_code, wants_followup_redraw};
-    use winit::dpi::PhysicalPosition;
+    use super::{
+        App, HUD_WAKE_DISTANCE, PendingShow, full_level_wanted, pending_show_ready, shortcut_code,
+        wants_followup_redraw,
+    };
+    use std::time::{Duration, Instant};
+    use winit::dpi::{PhysicalPosition, PhysicalSize};
     use winit::keyboard::{Key, KeyCode, NativeKeyCode, PhysicalKey};
 
     #[test]
@@ -2287,6 +2364,35 @@ mod tests {
         assert!(!full_level_wanted(true, false, false));
         assert!(!full_level_wanted(false, true, false));
         assert!(!full_level_wanted(false, false, false));
+    }
+
+    #[test]
+    fn pending_show_requires_presented_size_and_position_match() {
+        let pending = PendingShow {
+            target_size: PhysicalSize::new(1920, 1080),
+            target_pos: Some((0, 0)),
+            deadline: Instant::now() + Duration::from_millis(350),
+            presented: true,
+        };
+        // Exact arrival, and within the 2px tolerance.
+        assert!(pending_show_ready(&pending, (1920, 1080), Some((0, 0))));
+        assert!(pending_show_ready(&pending, (1919, 1079), Some((1, 1))));
+        // No frame presented at the target yet: never ready.
+        let unpresented = PendingShow {
+            presented: false,
+            ..pending
+        };
+        assert!(!pending_show_ready(
+            &unpresented,
+            (1920, 1080),
+            Some((0, 0))
+        ));
+        // Still at the old (windowed) size: not ready.
+        assert!(!pending_show_ready(&pending, (1170, 911), Some((384, 108))));
+        // Right size, wrong position (OS still animating the move).
+        assert!(!pending_show_ready(&pending, (1920, 1080), Some((100, 0))));
+        // Unknown position with a target: not ready.
+        assert!(!pending_show_ready(&pending, (1920, 1080), None));
     }
 
     #[test]

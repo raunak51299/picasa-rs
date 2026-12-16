@@ -13,7 +13,153 @@ use crate::share;
 use crate::viewer::camera::Vec2;
 
 use super::slideshow::{Slideshow, stepped_interval};
-use super::{App, HELP_DURATION, JobResult, TOAST_DURATION, Toast, UiAction, ViewMode, truncate};
+use super::{
+    App, HELP_DURATION, JobResult, PendingShow, TOAST_DURATION, Toast, UiAction, ViewMode, truncate,
+};
+
+/// Intercept `SC_MAXIMIZE` so going fullscreen skips the OS maximize
+/// animation, which stretches a snapshot of the windowed surface
+/// non-uniformly (caption bar included) to the maximized rect for a
+/// few hundred ms. The subclass proc records the request and wakes
+/// the event loop; the switch itself runs in `about_to_wait` via
+/// `switch_to_fullscreen`.
+#[cfg(windows)]
+const SC_MAXIMIZE: usize = 0xF030;
+
+#[cfg(windows)]
+fn is_sc_maximize(wparam: usize) -> bool {
+    (wparam & 0xFFF0) == SC_MAXIMIZE
+}
+
+/// Whether a non-client double-click point (screen coordinates)-not
+/// on a caption button-lands on the windowed title bar. Caption
+/// double-clicks must take the same intercepted path as the maximize
+/// button, because DefWindowProc's internal maximize on this gesture
+/// bypasses the `SC_MAXIMIZE` swallow above only partially (the OS
+/// animation still runs).
+#[cfg(windows)]
+fn is_caption_dblclick(
+    point: (i32, i32),
+    rect: (i32, i32, i32, i32),
+    caption_h: i32,
+    buttons_w: i32,
+) -> bool {
+    let (left, top, right, _bottom) = rect;
+    point.1 >= top && point.1 < top + caption_h && point.0 >= left && point.0 < right - buttons_w
+}
+
+#[cfg(windows)]
+static PENDING_FULLSCREEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+thread_local! {
+    static PREV_WNDPROC: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(windows)]
+pub(super) fn install_maximize_intercept(window: &winit::window::Window) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GWLP_WNDPROC, SetWindowLongPtrW};
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: `maximize_subclass_proc` matches the `WNDPROC` signature;
+    // the returned previous proc (winit's) is chained from the subclass
+    // proc on this thread for the window's lifetime.
+    let prev = unsafe {
+        SetWindowLongPtrW(
+            win32.hwnd.get() as windows_sys::Win32::Foundation::HWND,
+            GWLP_WNDPROC,
+            maximize_subclass_proc as *const std::ffi::c_void as isize,
+        )
+    };
+    PREV_WNDPROC.with(|prev_cell| prev_cell.set(prev));
+}
+
+#[cfg(not(windows))]
+pub(super) fn install_maximize_intercept(_window: &winit::window::Window) {}
+
+#[cfg(windows)]
+pub(super) fn take_pending_fullscreen() -> bool {
+    PENDING_FULLSCREEN.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(not(windows))]
+pub(super) fn take_pending_fullscreen() -> bool {
+    false
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn maximize_subclass_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, GetSystemMetrics, GetWindowRect, PostMessageW, SM_CXEDGE,
+        SM_CXSIZE, SM_CYCAPTION, SM_CYSIZEFRAME, WM_NCLBUTTONDBLCLK, WM_NULL, WM_SYSCOMMAND,
+        WNDPROC,
+    };
+
+    if msg == WM_NCLBUTTONDBLCLK {
+        let point = (
+            (lparam & 0xFFFF) as i16 as i32,
+            ((lparam >> 16) & 0xFFFF) as i16 as i32,
+        );
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
+        // SAFETY: `rect` is a valid out-pointer for the call.
+        let rect_ok = unsafe { GetWindowRect(hwnd, &mut rect) } != 0;
+        let caption_h = unsafe { GetSystemMetrics(SM_CYCAPTION) }
+            .saturating_add(unsafe { GetSystemMetrics(SM_CYSIZEFRAME) });
+        let buttons_w = unsafe { GetSystemMetrics(SM_CXSIZE) }
+            .saturating_add(unsafe { GetSystemMetrics(SM_CXEDGE) })
+            .saturating_mul(3);
+        if rect_ok
+            && is_caption_dblclick(
+                point,
+                (rect.left, rect.top, rect.right, rect.bottom),
+                caption_h,
+                buttons_w,
+            )
+        {
+            PENDING_FULLSCREEN.store(true, Ordering::SeqCst);
+            // SAFETY: PostMessageW with a null message is a benign wakeup post.
+            let _ = unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+            return 0;
+        }
+    }
+    if msg == WM_SYSCOMMAND && is_sc_maximize(wparam) {
+        PENDING_FULLSCREEN.store(true, Ordering::SeqCst);
+        // Wake the winit loop so `about_to_wait` runs the switch promptly.
+        // SAFETY: PostMessageW with a null message is a benign wakeup post.
+        let _ = unsafe { PostMessageW(hwnd, WM_NULL, 0, 0) };
+        return 0;
+    }
+    let prev = PREV_WNDPROC.with(|prev_cell| prev_cell.get());
+    // SAFETY: `prev` is the wndproc that was installed before ours
+    // (captured at install time on this thread), or 0 if installation
+    // captured none, in which case DefWindowProcW handles the message.
+    unsafe {
+        if prev == 0 {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        } else {
+            CallWindowProcW(
+                std::mem::transmute::<isize, WNDPROC>(prev),
+                hwnd,
+                msg,
+                wparam,
+                lparam,
+            )
+        }
+    }
+}
 
 impl App {
     pub(super) fn handle_key(&mut self, event_loop: &ActiveEventLoop, code: KeyCode, repeat: bool) {
@@ -750,6 +896,11 @@ impl App {
         if window.fullscreen().is_none() {
             return;
         }
+        // Hide across the transition: intermediate sizes would present
+        // frames stretched between the old surface and the new window
+        // rect. Shown again by `render` once the requested size lands
+        // and a frame has presented at it (see `pending_show`).
+        window.set_visible(false);
 
         let monitor = window
             .current_monitor()
@@ -801,14 +952,25 @@ impl App {
             log::warn!("window refused the requested size {width}x{height}");
         }
 
+        let mut target_outer = None;
         if let Some(monitor) = monitor {
             let monitor_size = monitor.size();
             let monitor_position = monitor.position();
             let x = monitor_position.x + (monitor_size.width as i32 - width as i32) / 2;
             let y = monitor_position.y + (monitor_size.height as i32 - height as i32) / 2;
             window.set_outer_position(PhysicalPosition::new(x, y));
+            target_outer = Some((x, y));
         }
 
+        // Stay hidden until the requested inner size lands (or the
+        // deadline passes) — showing now would expose intermediate-rect
+        // frames stretched by DWM. `render`/`about_to_wait` show it.
+        self.pending_show = Some(PendingShow {
+            target_size: PhysicalSize::new(width, height),
+            target_pos: target_outer,
+            deadline: Instant::now() + Duration::from_millis(350),
+            presented: false,
+        });
         self.record_activity();
         window.request_redraw();
     }
@@ -822,22 +984,35 @@ impl App {
         if window.fullscreen().is_some() {
             return;
         }
-        // Unmaximizing restores the decorated window for a moment. Windows
-        // leaves that restored frame behind as stale desktop pixels, and the
-        // transparent fullscreen window then reveals it as a ghost because
-        // DWM does not repaint the desktop underneath. Hide the window across
-        // the transition so the desktop repaints that area first.
+        // Hide across the transition: intermediate sizes would present
+        // frames stretched between the old surface and the new window
+        // rect (and leaving the decorated/maximized frame visible would
+        // ghost its caption through the transparent fullscreen window).
+        // Shown again by `render` once the fullscreen size lands and a
+        // frame has presented at it (see `pending_show`).
         let visible = window.is_visible().unwrap_or(true);
         window.set_visible(false);
         // Drop the maximize first: winit saves the old placement when entering
         // fullscreen, and that placement has to describe the normal window so
         // leaving fullscreen restores it instead of a still-maximized one.
         window.set_maximized(false);
+        let pending = window
+            .current_monitor()
+            .or_else(|| window.primary_monitor())
+            .map(|monitor| {
+                let pos = monitor.position();
+                PendingShow {
+                    target_size: monitor.size(),
+                    target_pos: Some((pos.x, pos.y)),
+                    deadline: Instant::now() + Duration::from_millis(350),
+                    presented: false,
+                }
+            });
         window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         if visible {
-            window.set_visible(true);
             window.focus_window();
         }
+        self.pending_show = if visible { pending } else { None };
         self.record_activity();
         window.request_redraw();
     }
@@ -869,8 +1044,34 @@ fn edge_resize_direction(width: f32, height: f32, point: Vec2) -> Option<ResizeD
 #[cfg(test)]
 mod tests {
     use super::edge_resize_direction;
+    #[cfg(windows)]
+    use super::{is_caption_dblclick, is_sc_maximize};
     use crate::viewer::camera::Vec2;
     use winit::window::ResizeDirection;
+
+    #[cfg(windows)]
+    #[test]
+    fn caption_dblclick_detection_requires_the_caption_band() {
+        let rect = (384, 108, 1554, 1019);
+        // Caption band 39px at (384,108); buttons zone = last 150px.
+        assert!(is_caption_dblclick((969, 124), rect, 39, 150));
+        assert!(is_caption_dblclick((384, 108), rect, 39, 150));
+        // Below the caption (client area) and on the buttons: no.
+        assert!(!is_caption_dblclick((969, 200), rect, 39, 150));
+        assert!(!is_caption_dblclick((1500, 124), rect, 39, 150));
+        assert!(!is_caption_dblclick((300, 124), rect, 39, 150));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sc_maximize_detection_masks_the_low_bits() {
+        assert!(is_sc_maximize(0xF030));
+        // Low four bits carry flags; the command is in the high bits.
+        assert!(is_sc_maximize(0xF031));
+        assert!(!is_sc_maximize(0xF020)); // SC_MINIMIZE
+        assert!(!is_sc_maximize(0xF060)); // SC_CLOSE
+        assert!(!is_sc_maximize(0));
+    }
 
     const WIDTH: f32 = 800.0;
     const HEIGHT: f32 = 600.0;
