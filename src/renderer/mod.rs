@@ -139,6 +139,7 @@ pub struct Renderer {
     solid_backdrop: Option<wgpu::Color>,
     gamma_target: bool,
     max_texture_side: u32,
+    gpu_name: String,
     quad: QuadPipelines,
     mipmaps: MipmapGenerator,
     /// Created lazily so the first photo can be presented before egui's
@@ -316,6 +317,7 @@ impl Renderer {
             solid_backdrop: None,
             gamma_target: !format.is_srgb(),
             max_texture_side,
+            gpu_name: adapter_info.name.clone(),
             quad,
             mipmaps,
             egui_renderer: None,
@@ -325,6 +327,11 @@ impl Renderer {
 
     pub fn max_texture_side(&self) -> u32 {
         self.max_texture_side
+    }
+
+    /// Name of the GPU adapter selected at creation (for the About tab).
+    pub fn gpu_name(&self) -> &str {
+        &self.gpu_name
     }
 
     /// Size of the currently configured surface, in pixels. Rendering must

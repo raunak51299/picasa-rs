@@ -187,6 +187,12 @@ pub(crate) enum UiAction {
     ResetPreferences,
     /// Windowed backdrop style chosen in Settings (Appearance tab).
     SetWindowedBackdrop(WindowedBackdrop),
+    /// Show the config file in Explorer (Settings About tab).
+    OpenConfigFolder,
+    /// Delete the GPS cache file (Settings About tab).
+    ClearGpsCache,
+    /// Delete the contents of the map tiles directory (Settings About tab).
+    ClearMapTiles,
 }
 
 /// Photo viewing vs. the GPS density map (`M` toggles; map state is built
@@ -202,7 +208,81 @@ pub enum ViewMode {
 enum SettingsTab {
     Preferences,
     Appearance,
+    Controls,
     About,
+}
+
+/// Cached on-disk sizes for the Settings About tab. Computed only when
+/// the Settings panel opens and after a clear (never per frame, so the
+/// tiles walk cannot stall rendering).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StorageInfo {
+    /// GPS cache file size, or `None` when the file is not present.
+    pub gps_cache_bytes: Option<u64>,
+    pub tiles_bytes: u64,
+    pub tiles_count: usize,
+}
+
+/// Total size and file count under `dir`, recursively. A missing or
+/// unreadable directory (and unreadable entries) contribute nothing.
+pub(crate) fn dir_total_size_and_count(dir: &Path) -> (u64, usize) {
+    fn walk(dir: &Path, bytes: &mut u64, count: &mut usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                walk(&entry.path(), bytes, count);
+            } else {
+                if let Ok(metadata) = entry.metadata() {
+                    *bytes = bytes.saturating_add(metadata.len());
+                }
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+    let mut bytes = 0;
+    let mut count = 0;
+    walk(dir, &mut bytes, &mut count);
+    (bytes, count)
+}
+
+/// Delete everything inside `dir`, keeping the directory itself. A
+/// missing directory is already clear.
+pub(crate) fn clear_dir_contents(dir: &Path) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            std::fs::remove_dir_all(&path)?;
+        } else {
+            std::fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Snapshot the GPS cache and map tiles sizes from their canonical paths.
+pub(crate) fn compute_storage_info() -> StorageInfo {
+    let gps_cache_bytes = crate::map::cache::cache_file_path()
+        .and_then(|path| std::fs::metadata(&path).ok())
+        .map(|metadata| metadata.len());
+    let (tiles_bytes, tiles_count) = crate::map::tiles_dir()
+        .map(|dir| dir_total_size_and_count(&dir))
+        .unwrap_or((0, 0));
+    StorageInfo {
+        gps_cache_bytes,
+        tiles_bytes,
+        tiles_count,
+    }
 }
 
 /// A fullscreen/windowed transition in flight: the window stays
@@ -358,6 +438,9 @@ pub struct App {
     /// Settings panel (opened by the control bar's Settings button).
     show_settings: bool,
     settings_tab: SettingsTab,
+    /// About-tab storage sizes, refreshed when Settings opens and after a
+    /// clear (see `StorageInfo`).
+    storage_info: Option<StorageInfo>,
     slideshow: Option<Slideshow>,
     /// Remembered between slideshow runs.
     slideshow_interval: Duration,
@@ -593,6 +676,7 @@ impl App {
             show_slideshow_panel: false,
             show_settings: false,
             settings_tab: SettingsTab::Preferences,
+            storage_info: None,
             slideshow: None,
             slideshow_interval: preferences.slideshow_interval,
             preferences,
@@ -1105,6 +1189,12 @@ impl App {
             let recursive = state.include_subfolders;
             state.start_scan(root, recursive, cache_path, Some(proxy));
         }
+    }
+
+    /// Recompute the About-tab storage sizes (Settings opening / after a
+    /// clear only — never per frame).
+    pub(crate) fn refresh_storage_info(&mut self) {
+        self.storage_info = Some(compute_storage_info());
     }
 
     pub(crate) fn save_preferences_async(&mut self) {
@@ -2619,6 +2709,47 @@ mod tests {
             let clockwise = super::stepped_quarter_turn(turns, true);
             assert_eq!(super::stepped_quarter_turn(clockwise, false), turns);
         }
+    }
+
+    #[test]
+    fn dir_total_counts_files_recursively_and_ignores_missing_dirs() {
+        let root =
+            std::env::temp_dir().join(format!("picasa-rs-storage-{}-total", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(root.join("one.bin"), [0u8; 100]).unwrap();
+        std::fs::write(nested.join("two.bin"), [0u8; 250]).unwrap();
+        std::fs::write(nested.join("three.bin"), [0u8; 50]).unwrap();
+
+        assert_eq!(super::dir_total_size_and_count(&root), (400, 3));
+        assert_eq!(
+            super::dir_total_size_and_count(&root.join("missing")),
+            (0, 0)
+        );
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clear_dir_contents_keeps_the_directory_itself() {
+        let root =
+            std::env::temp_dir().join(format!("picasa-rs-storage-{}-clear", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(root.join("one.bin"), [0u8; 10]).unwrap();
+        std::fs::write(nested.join("two.bin"), [0u8; 10]).unwrap();
+
+        super::clear_dir_contents(&root).unwrap();
+
+        assert!(root.is_dir());
+        assert_eq!(super::dir_total_size_and_count(&root), (0, 0));
+        // Clearing again (and a missing directory) is a no-op success.
+        super::clear_dir_contents(&root).unwrap();
+        super::clear_dir_contents(&root.join("missing")).unwrap();
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

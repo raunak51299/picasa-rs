@@ -820,6 +820,7 @@ impl App {
                                 for (tab, label) in [
                                     (SettingsTab::Preferences, "Preferences"),
                                     (SettingsTab::Appearance, "Appearance"),
+                                    (SettingsTab::Controls, "Controls"),
                                     (SettingsTab::About, "About"),
                                 ] {
                                     if ui
@@ -1002,6 +1003,139 @@ impl App {
                                         .color(egui::Color32::from_gray(145)),
                                     );
                                 }
+                                SettingsTab::Controls => {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("settings-controls-scroll")
+                                        .max_height(340.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            controls_group(
+                                                ui,
+                                                "Browse",
+                                                &[
+                                                    ("← / →", "Previous / next photo (wraps around)"),
+                                                    ("Home / End", "First / last photo"),
+                                                    (
+                                                        "Click ‹ / › arrows",
+                                                        "Previous / next (screen-edge arrows)",
+                                                    ),
+                                                    (
+                                                        "Scroll filmstrip",
+                                                        "Jump anywhere in the folder",
+                                                    ),
+                                                    (
+                                                        "Drag photo or folder",
+                                                        "Open it in the viewer",
+                                                    ),
+                                                ],
+                                            );
+                                            controls_group(
+                                                ui,
+                                                "Zoom and pan",
+                                                &[
+                                                    ("Mouse wheel", "Zoom in/out around the cursor"),
+                                                    (
+                                                        "↑ / ↓",
+                                                        "Zoom in/out around the centre",
+                                                    ),
+                                                    (
+                                                        "Drag",
+                                                        "Pan — also works at fit size, like in Picasa",
+                                                    ),
+                                                    (
+                                                        "Double-click, 1, or 0",
+                                                        "Toggle fit ↔ actual pixels (1:1), or reset the view",
+                                                    ),
+                                                    (
+                                                        "R / L",
+                                                        "Rotate the view 90° (this session only)",
+                                                    ),
+                                                ],
+                                            );
+                                            controls_group(
+                                                ui,
+                                                "Panels and actions",
+                                                &[
+                                                    (
+                                                        "I",
+                                                        "Photo info: camera data, all EXIF fields, and a Google Maps link if the photo has GPS",
+                                                    ),
+                                                    (
+                                                        "C",
+                                                        "Share panel: copy, open, reveal in Explorer, print",
+                                                    ),
+                                                    (
+                                                        "Ctrl+C / Ctrl+Shift+C",
+                                                        "Copy the image / copy its file path",
+                                                    ),
+                                                    (
+                                                        "Ctrl+E, Ctrl+Enter, Ctrl+P",
+                                                        "Show in Explorer, open in the default app, print",
+                                                    ),
+                                                    (
+                                                        "Delete",
+                                                        "Move to the Recycle Bin (asks first, unless disabled in settings)",
+                                                    ),
+                                                    (
+                                                        "F5",
+                                                        "Refresh the folder listing and retry anything that failed to load",
+                                                    ),
+                                                    ("H", "Show a help hint"),
+                                                    (
+                                                        "Esc or Q",
+                                                        "Close (stops a slideshow first)",
+                                                    ),
+                                                ],
+                                            );
+                                            controls_group(
+                                                ui,
+                                                "Slideshow and window",
+                                                &[
+                                                    (
+                                                        "Space or S",
+                                                        "Start/pause the slideshow; [ and ] shorten/lengthen the interval (2–30 s). The Slideshow button opens a panel with the same controls. Esc stops the show without closing.",
+                                                    ),
+                                                    (
+                                                        "Click dimmed background",
+                                                        "In fullscreen, drop into a borderless, resizable, photo-sized window. Drag its transparent title bar to move it; its maximize button (or double-clicking it) returns to fullscreen. Drag the window edges to resize.",
+                                                    ),
+                                                    (
+                                                        "Launch again",
+                                                        "While already open, focuses the existing window and opens the new photo there — there is only ever one picasa-rs window.",
+                                                    ),
+                                                ],
+                                            );
+                                            controls_group(
+                                                ui,
+                                                "Map essentials",
+                                                &[
+                                                    ("M", "Toggle the GPS map"),
+                                                    (
+                                                        "← / →",
+                                                        "Cycle co-located photos at a dot",
+                                                    ),
+                                                    (
+                                                        "Click dot or badge",
+                                                        "Open that photo in the viewer",
+                                                    ),
+                                                    (
+                                                        "Right-click dot",
+                                                        "Open in Google Maps / copy coordinates",
+                                                    ),
+                                                    ("F5", "Rescan the folder"),
+                                                    (
+                                                        "Timeline",
+                                                        "Filters photos by date",
+                                                    ),
+                                                    (
+                                                        "Esc / Back",
+                                                        "Return to the viewer",
+                                                    ),
+                                                ],
+                                            );
+                                            ui.add_space(4.0);
+                                        });
+                                }
                                 SettingsTab::About => {
                                     ui.label(egui::RichText::new("picasa-rs").size(16.0).strong());
                                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
@@ -1036,6 +1170,86 @@ impl App {
                                             .size(11.0)
                                             .color(egui::Color32::from_gray(160)),
                                     );
+                                    ui.add_space(8.0);
+                                    ui.separator();
+                                    ui.add_space(6.0);
+                                    let gpu_name = self
+                                        .renderer
+                                        .as_ref()
+                                        .map(|renderer| renderer.gpu_name())
+                                        .filter(|name| !name.is_empty())
+                                        .unwrap_or("Unknown");
+                                    ui.label(
+                                        egui::RichText::new(format!("GPU: {gpu_name}"))
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(160)),
+                                    );
+                                    let config_folder = crate::preferences::config_path()
+                                        .and_then(|path| {
+                                            path.parent().map(|parent| parent.display().to_string())
+                                        });
+                                    let config_text = match &config_folder {
+                                        Some(folder) => truncate(folder, 44),
+                                        None => "Unknown".to_string(),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Config folder: {config_text}"
+                                        ))
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(160)),
+                                    );
+                                    if small_button(ui, "Open config folder").clicked() {
+                                        actions.push(UiAction::OpenConfigFolder);
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new("Storage")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(egui::Color32::from_gray(190)),
+                                    );
+                                    let (gps_text, tiles_text) = match &self.storage_info {
+                                        Some(info) => {
+                                            let gps = match info.gps_cache_bytes {
+                                                Some(bytes) => {
+                                                    crate::info::format_file_size(bytes)
+                                                }
+                                                None => "Not present".to_string(),
+                                            };
+                                            let tiles = format!(
+                                                "{} ({} {})",
+                                                crate::info::format_file_size(info.tiles_bytes),
+                                                info.tiles_count,
+                                                if info.tiles_count == 1 {
+                                                    "file"
+                                                } else {
+                                                    "files"
+                                                },
+                                            );
+                                            (gps, tiles)
+                                        }
+                                        None => ("—".to_string(), "—".to_string()),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!("GPS cache: {gps_text}"))
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(160)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("Map tiles: {tiles_text}"))
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(160)),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if small_button(ui, "Clear GPS cache").clicked() {
+                                            actions.push(UiAction::ClearGpsCache);
+                                        }
+                                        if small_button(ui, "Clear map tiles").clicked() {
+                                            actions.push(UiAction::ClearMapTiles);
+                                        }
+                                    });
                                 }
                             }
                             ui.add_space(10.0);
@@ -1341,6 +1555,41 @@ impl App {
 
         actions
     }
+}
+
+/// One labelled group of shortcut rows on the Settings Controls tab,
+/// styled like the About tab's small labels.
+fn controls_group(ui: &mut egui::Ui, heading: &str, rows: &[(&str, &str)]) {
+    ui.label(
+        egui::RichText::new(heading)
+            .size(11.0)
+            .strong()
+            .color(egui::Color32::from_gray(190)),
+    );
+    ui.add_space(2.0);
+    egui::Grid::new(heading)
+        .num_columns(2)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            for (input, action) in rows {
+                ui.label(
+                    egui::RichText::new(*input)
+                        .size(11.0)
+                        .strong()
+                        .color(egui::Color32::from_gray(200)),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(*action)
+                            .size(11.0)
+                            .color(egui::Color32::from_gray(160)),
+                    )
+                    .wrap(),
+                );
+                ui.end_row();
+            }
+        });
+    ui.add_space(8.0);
 }
 
 fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {

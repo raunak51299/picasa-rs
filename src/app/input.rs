@@ -721,6 +721,60 @@ impl App {
         });
     }
 
+    fn open_config_folder(&mut self) {
+        let Some(path) = crate::preferences::config_path() else {
+            self.show_toast("Could not open config folder: config path unavailable");
+            return;
+        };
+        self.spawn_job(move || JobResult::ShellDone {
+            ok_text: "Showing config.toml in Explorer".to_string(),
+            err_text: "Could not open config folder".to_string(),
+            result: share::reveal(&path),
+        });
+    }
+
+    fn clear_gps_cache(&mut self) {
+        let result = match crate::map::cache::cache_file_path() {
+            Some(path) => match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            },
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "GPS cache path unavailable",
+            )),
+        };
+        self.refresh_storage_info();
+        match result {
+            Ok(()) => self.show_toast("GPS cache cleared"),
+            Err(error) => self.show_toast(format!("Could not clear GPS cache: {error}")),
+        }
+    }
+
+    fn clear_map_tiles(&mut self) {
+        // The freed size comes from the pre-clear cached total.
+        let freed_bytes = self
+            .storage_info
+            .map(|info| info.tiles_bytes)
+            .unwrap_or_else(|| super::compute_storage_info().tiles_bytes);
+        let result = match crate::map::tiles_dir() {
+            Some(dir) => super::clear_dir_contents(&dir),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "map tiles path unavailable",
+            )),
+        };
+        self.refresh_storage_info();
+        match result {
+            Ok(()) => self.show_toast(format!(
+                "Map tiles cleared ({:.1} MB freed)",
+                freed_bytes as f64 / (1024.0 * 1024.0)
+            )),
+            Err(error) => self.show_toast(format!("Could not clear map tiles: {error}")),
+        }
+    }
+
     /// Zoom in around the viewport centre, matching the HUD `+` button.
     fn zoom_in(&mut self) {
         self.camera.zoom_at(self.viewport_center(), 1.25);
@@ -816,8 +870,12 @@ impl App {
                     self.show_info = false;
                     self.show_share = false;
                     self.show_slideshow_panel = false;
+                    self.refresh_storage_info();
                 }
             }
+            UiAction::OpenConfigFolder => self.open_config_folder(),
+            UiAction::ClearGpsCache => self.clear_gps_cache(),
+            UiAction::ClearMapTiles => self.clear_map_tiles(),
             UiAction::ResetPreferences => {
                 self.preferences = crate::preferences::Preferences::default();
                 self.slideshow_interval = self.preferences.slideshow_interval;
