@@ -802,6 +802,12 @@ impl App {
                 self.show_toast("Map filter cleared");
             }
             UiAction::Close => self.quit_requested = true,
+            UiAction::MinimizeWindow => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(true);
+                }
+            }
+            UiAction::MaximizeWindow => self.switch_to_fullscreen(),
         }
 
         self.record_activity();
@@ -835,6 +841,37 @@ impl App {
         // In Map mode the egui map widget owns presses (resize edges above
         // still work); photo pan/double-click/fullscreen-click must not fire.
         if self.view_mode == ViewMode::Map {
+            return;
+        }
+
+        // Custom caption (windowed only): dragging the transparent title
+        // band moves the window; double-clicking it goes fullscreen like
+        // a native title bar. The caption buttons at the right are egui
+        // widgets whose presses are consumed before reaching here.
+        let in_title_band = self.window.as_ref().is_some_and(|window| {
+            if window.fullscreen().is_some() {
+                return false;
+            }
+            let scale = window.scale_factor() as f32;
+            let buttons_width = 3.0 * super::CAPTION_BUTTON_WIDTH * scale;
+            point.y < super::TITLE_BAR_HEIGHT * scale
+                && point.x < window.inner_size().width as f32 - buttons_width
+        });
+        if in_title_band {
+            let double_click = self.last_click.is_some_and(|(last_time, last_position)| {
+                now.duration_since(last_time) < Duration::from_millis(380)
+                    && (last_position.x - position.x).abs() < 6.0
+                    && (last_position.y - position.y).abs() < 6.0
+            });
+            self.last_click = Some((now, position));
+            if double_click {
+                self.last_click = None;
+                self.switch_to_fullscreen();
+            } else if let Some(window) = &self.window
+                && let Err(error) = window.drag_window()
+            {
+                log::warn!("could not start a window drag: {error}");
+            }
             return;
         }
 
@@ -943,11 +980,12 @@ impl App {
         let height = height.round().max(1.0) as u32;
 
         window.set_fullscreen(None);
-        // Windowed mode uses the native title bar so minimize, maximize, and
-        // close match Explorer.
-        window.set_decorations(true);
-        #[cfg(windows)]
-        super::reapply_window_icon(&window);
+        // Windowed mode keeps the borderless transparent frame; the
+        // caption (title + min/max/close) is custom-drawn over the
+        // backdrop so it blends seamlessly between modes. A native
+        // decorated frame would also break compositing over the windows
+        // below (flat redirection-surface margins), which is why the
+        // window is created with no redirection bitmap.
         window.set_resizable(true);
         window.set_min_inner_size(Some(PhysicalSize::new(MIN_WIDTH as u32, MIN_HEIGHT as u32)));
         if window

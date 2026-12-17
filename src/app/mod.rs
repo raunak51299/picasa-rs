@@ -53,6 +53,11 @@ const ARROW_SIZE: f32 = 52.0;
 const ARROW_EDGE_OFFSET: f32 = 14.0;
 const ARROW_HIT_MARGIN: f32 = 18.0;
 const ARROW_CLICK_PAD: f32 = 4.0;
+/// Custom caption geometry for windowed mode, in egui points (used by
+/// `ui.rs` for drawing and `input.rs` for the drag band, which scales
+/// by the window's scale factor).
+const TITLE_BAR_HEIGHT: f32 = 32.0;
+const CAPTION_BUTTON_WIDTH: f32 = 46.0;
 /// Physical pixels the pointer must travel to wake the idle HUD. Smaller
 /// jitter must not bring the control bar back.
 const HUD_WAKE_DISTANCE: f64 = 12.0;
@@ -173,6 +178,10 @@ pub(crate) enum UiAction {
     /// Clear the map-filter navigation scope (HUD badge).
     ClearMapFilter,
     Close,
+    /// Minimize the windowed window (custom caption button).
+    MinimizeWindow,
+    /// Go fullscreen from the custom caption's maximize button.
+    MaximizeWindow,
 }
 
 /// Photo viewing vs. the GPS density map (`M` toggles; map state is built
@@ -627,7 +636,12 @@ impl App {
         }
         #[cfg(windows)]
         {
-            attributes = with_app_icon(attributes);
+            use winit::platform::windows::WindowAttributesExtWindows;
+
+            // No redirection bitmap: the DX12 DirectComposition visual
+            // must composite over the windows below in windowed mode too,
+            // not over the window's white redirection surface.
+            attributes = with_app_icon(attributes).with_no_redirection_bitmap(true);
         }
 
         let window = Arc::new(
@@ -1827,20 +1841,6 @@ fn with_app_icon(attributes: winit::window::WindowAttributes) -> winit::window::
         .ok();
 
     attributes.with_window_icon(small).with_taskbar_icon(large)
-}
-
-/// Windows ignores a caption icon set before the title bar exists. Re-apply
-/// the small icon once the window becomes decorated so it appears in the
-/// title bar instead of leaving the slot blank.
-#[cfg(windows)]
-pub(super) fn reapply_window_icon(window: &Window) {
-    use winit::dpi::PhysicalSize;
-    use winit::platform::windows::IconExtWindows;
-
-    match winit::window::Icon::from_resource(1, Some(PhysicalSize::new(16, 16))) {
-        Ok(icon) => window.set_window_icon(Some(icon)),
-        Err(error) => log::warn!("could not reload the window icon: {error}"),
-    }
 }
 
 impl ApplicationHandler<UserEvent> for App {

@@ -4,7 +4,8 @@ use std::time::Instant;
 
 use super::filmstrip::{THUMB_SPACING, THUMB_STRIDE, THUMB_TILE, filmstrip_width, visible_range};
 use super::{
-    ARROW_CLICK_PAD, ARROW_EDGE_OFFSET, ARROW_HIT_MARGIN, ARROW_SIZE, App, UiAction, truncate,
+    ARROW_CLICK_PAD, ARROW_EDGE_OFFSET, ARROW_HIT_MARGIN, ARROW_SIZE, App, CAPTION_BUTTON_WIDTH,
+    TITLE_BAR_HEIGHT, UiAction, truncate,
 };
 
 /// Fixed widths for the control bar's dynamic readouts, so photos with
@@ -57,6 +58,19 @@ impl App {
                 .to_string()
         });
         let show_controls = self.hud_alpha > 0.01;
+
+        // The windowed caption is always visible (like a native title
+        // bar) but transparent, so it blends with the backdrop.
+        if windowed {
+            let title = format!(
+                "{} — picasa-rs",
+                current_path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+            );
+            title_bar(ctx, &title, screen_size.x, &mut actions);
+        }
 
         if show_controls {
             let alpha = self.hud_alpha;
@@ -1183,6 +1197,111 @@ fn delete_button(ui: &mut egui::Ui) -> egui::Response {
         text_color,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[derive(Clone, Copy)]
+enum CaptionButton {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+/// The windowed-mode caption, custom-drawn so the title bar is
+/// transparent and blends seamlessly with the backdrop instead of
+/// showing the native frame. Always visible while windowed (like a
+/// native caption); the buttons paint their own glyphs.
+fn title_bar(ctx: &egui::Context, title: &str, screen_width: f32, actions: &mut Vec<UiAction>) {
+    let buttons_width = CAPTION_BUTTON_WIDTH * 3.0;
+    egui::Area::new(egui::Id::unique("title_text"))
+        .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, 8.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            let max_width = (screen_width - buttons_width - 28.0).max(60.0);
+            let text = truncate(title, (max_width / 6.5) as usize);
+            ui.label(
+                egui::RichText::new(text)
+                    .size(12.0)
+                    .color(egui::Color32::from_white_alpha(205)),
+            );
+        });
+    egui::Area::new(egui::Id::unique("caption_buttons"))
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.horizontal(|ui| {
+                if caption_button(ui, CaptionButton::Minimize) {
+                    actions.push(UiAction::MinimizeWindow);
+                }
+                if caption_button(ui, CaptionButton::Maximize) {
+                    actions.push(UiAction::MaximizeWindow);
+                }
+                if caption_button(ui, CaptionButton::Close) {
+                    actions.push(UiAction::Close);
+                }
+            });
+        });
+}
+
+fn caption_button(ui: &mut egui::Ui, kind: CaptionButton) -> bool {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(CAPTION_BUTTON_WIDTH, TITLE_BAR_HEIGHT),
+        egui::Sense::click(),
+    );
+    let fill = match (kind, response.hovered()) {
+        (CaptionButton::Close, true) => egui::Color32::from_rgb(232, 17, 35),
+        (_, true) => egui::Color32::from_white_alpha(26),
+        _ => egui::Color32::TRANSPARENT,
+    };
+    let painter = ui.painter().with_clip_rect(rect);
+    painter.rect_filled(rect, 0.0, fill);
+    let stroke = egui::Stroke::new(1.5, egui::Color32::from_white_alpha(230));
+    let center = rect.center();
+    match kind {
+        CaptionButton::Minimize => {
+            painter.line_segment(
+                [
+                    center + egui::vec2(-5.0, 0.0),
+                    center + egui::vec2(5.0, 0.0),
+                ],
+                stroke,
+            );
+        }
+        CaptionButton::Maximize => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, egui::vec2(10.0, 10.0)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        CaptionButton::Close => {
+            let arm = 5.5;
+            painter.line_segment(
+                [
+                    center + egui::vec2(-arm, -arm),
+                    center + egui::vec2(arm, arm),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    center + egui::vec2(-arm, arm),
+                    center + egui::vec2(arm, -arm),
+                ],
+                stroke,
+            );
+        }
+    }
+    let label = match kind {
+        CaptionButton::Minimize => "Minimize",
+        CaptionButton::Maximize => "Fullscreen",
+        CaptionButton::Close => "Close",
+    };
+    response
+        .on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
 }
 
 fn small_button(ui: &mut egui::Ui, label: &str) -> egui::Response {

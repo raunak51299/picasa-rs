@@ -5,6 +5,17 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Windowed mode is transparent now, with no native title bar: the window
+  previously composited over a white backing surface in windowed mode
+  (flat gray margins instead of the desktop showing through), and showed
+  the stock white caption. It now stays borderless in both modes with a
+  custom-drawn transparent caption (title text plus minimize /
+  fullscreen / close buttons) that blends seamlessly with the backdrop.
+  Drag the title area to move the window; double-click it or use the
+  maximize button for fullscreen, exactly like a native title bar.
+
 ## [0.3.1] - 2026-12-16
 
 ### Added

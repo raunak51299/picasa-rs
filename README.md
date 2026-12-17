@@ -104,9 +104,11 @@ keyboard-first:
 - `Space` or `S` starts/pauses the slideshow; `[` and `]` shorten/lengthen
   the interval (2–30 s). The **Slideshow** button on the control bar opens
   a panel with the same controls. `Esc` stops the show without closing.
-- Clicking the dimmed background in fullscreen drops you into a regular,
-  resizable, photo-sized window with a title bar. Maximizing that window
-  returns to fullscreen; dragging its edges resizes it.
+- Clicking the dimmed background in fullscreen drops you into a
+  borderless, resizable, photo-sized window. Its title bar is transparent
+  and custom-drawn to blend with the backdrop — drag it to move the
+  window, and its maximize button (or double-clicking it) returns to
+  fullscreen. Dragging the window edges resizes it.
 - Launching picasa-rs again while it's already open just focuses the
   existing window and opens the new photo there — there's only ever one
   picasa-rs window.
