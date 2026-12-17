@@ -1,63 +1,194 @@
 # picasa-rs
 
-A fast, Picasa-inspired photo viewer for Windows: a borderless fullscreen
-overlay that dims the desktop behind the photo so you can scrub through a
-folder with the arrow keys or the on-screen side arrows. Clicking the
-dimmed desktop drops into a
-photo-sized window with a native title bar.
+<p align="center">
+  <img src="docs/images/viewer.png" alt="picasa-rs showing a sunset pier photo fullscreen over the dimmed desktop visible in the margins, with the control bar and filmstrip" width="900">
+</p>
 
-Built with Rust, [`winit`](https://crates.io/crates/winit),
-[`wgpu`](https://crates.io/crates/wgpu), and [`egui`](https://crates.io/crates/egui).
+A fast, minimal photo viewer for Windows, inspired by the classic Picasa
+viewer. Photos open fullscreen over a dimmed, see-through desktop — scrub
+through a folder with the arrow keys, zoom with the mouse wheel, and click
+the dimmed background to drop into a normal photo-sized window.
+
+It starts instantly, stays light on memory with large photos, and needs no
+install. If you'd like double-clicking a photo to open it here, see
+[Make it your default viewer](#make-it-your-default-photo-viewer) below.
+
+## Quick start
+
+### 1. Download and run it
+
+1. Grab the latest `picasa-rs-<version>-windows-x64.zip` from
+   [GitHub Releases](https://github.com/raunak51299/picasa-rs/releases).
+2. Unzip it anywhere (e.g. your Downloads folder).
+3. Run `picasa-rs.exe` with a photo or a folder:
+
+   ```powershell
+   .\picasa-rs.exe "C:\Photos\holiday.jpg"   # one photo
+   .\picasa-rs.exe "C:\Photos"               # a folder (first photo)
+   ```
+
+   You can also drag a photo or folder onto the exe, or into the open
+   viewer window. With no argument it opens the first image in the
+   current folder.
+
+### 2. Make it your default photo viewer
+
+So photos open in picasa-rs when you double-click them:
+
+1. In File Explorer, **right-click any photo** (for example a `.jpg`).
+2. Choose **Open with → Choose another app**.
+3. At the bottom, click **Look for another app on this PC**.
+4. Browse to the folder you unzipped, select **`picasa-rs.exe`**, and
+   click **Open**.
+5. If Windows shows **Always use this app to open … files**, tick it
+   before opening — that makes picasa-rs the default for that kind of
+   photo from now on.
+
+Leave the box unticked if you only want to open that one photo here this
+time. The choice is per file type, so repeat for e.g. `.png` files if
+Windows still opens those elsewhere.
+
+Prefer it automatic? The installer script below registers picasa-rs for
+all supported image types in one go.
+
+### Optional: proper install
+
+The release zip includes installer scripts (`installer\install.ps1`).
+Running it installs picasa-rs per-user (no admin rights) to
+`%LOCALAPPDATA%\Programs\picasa-rs`, registers the image file
+associations, and adds an **Open with picasa-rs** entry to the Explorer
+right-click menu. `uninstall.ps1` removes all of that (`-RemoveFiles`
+also deletes its app-data folders).
+
+## Using it
+
+Move the mouse and the control bar, filmstrip, and side arrows appear;
+they fade away after a couple of seconds idle. Everything else is
+keyboard-first:
+
+### Browse
+
+| Input | Action |
+| :--- | :--- |
+| `←` / `→` | Previous / next photo (wraps around) |
+| `Home` / `End` | First / last photo |
+| Click the `‹` / `›` arrows at the screen edges | Previous / next |
+| Scroll the filmstrip at the bottom | Jump anywhere in the folder |
+| Drag a photo or folder into the window | Open it |
+
+### Zoom and pan
+
+| Input | Action |
+| :--- | :--- |
+| Mouse wheel | Zoom in/out around the cursor |
+| `↑` / `↓` | Zoom in/out around the centre |
+| Drag | Pan — this also works at fit size, like in Picasa |
+| Double-click, `1`, or `0` | Toggle fit ↔ actual pixels (1:1), or reset the view |
+| `R` / `L` | Rotate the view 90° (this session only — files are never rewritten) |
+
+### Panels and actions
+
+| Input | Action |
+| :--- | :--- |
+| `I` | Photo info: camera data, all EXIF fields, and a Google Maps link if the photo has GPS |
+| `C` | Share panel: copy, open, reveal in Explorer, print |
+| `Ctrl+C` / `Ctrl+Shift+C` | Copy the image / copy its file path |
+| `Ctrl+E`, `Ctrl+Enter`, `Ctrl+P` | Show in Explorer, open in the default app, print |
+| `Delete` | Move to the Recycle Bin (asks first, unless disabled in settings) |
+| `F5` | Refresh the folder listing and retry anything that failed to load |
+| `H` | Show a help hint |
+| `Esc` or `Q` | Close (stops a slideshow first) |
+
+### Slideshow and window
+
+- `Space` or `S` starts/pauses the slideshow; `[` and `]` shorten/lengthen
+  the interval (2–30 s). The **Slideshow** button on the control bar opens
+  a panel with the same controls. `Esc` stops the show without closing.
+- Clicking the dimmed background in fullscreen drops you into a regular,
+  resizable, photo-sized window with a title bar. Maximizing that window
+  returns to fullscreen; dragging its edges resizes it.
+- Launching picasa-rs again while it's already open just focuses the
+  existing window and opens the new photo there — there's only ever one
+  picasa-rs window.
+
+### GPS map (`M`)
+
+Press `M` (or the **Map** button) to turn the whole folder into a map:
+
+<p align="center">
+  <img src="docs/images/map.png" alt="The GPS map showing 245 geotagged photos from a Gangtok trip as a density heatmap over Sikkim, with the date timeline and a hover preview card" width="900">
+</p>
+
+- Every geotagged photo is plotted on an OpenStreetMap basemap as a
+  density heatmap when zoomed out, crossfading to dots and counted badges
+  as you zoom in (`Auto` mode; `Heat`/`Pins` pin one layer).
+- Hover a dot to preview that photo; `←`/`→` cycle co-located photos;
+  click a dot (or a badge, then a tile) to open that photo in the viewer.
+  The photo you came from is marked with a red pin.
+- The timeline panel (top-left) filters photos by date: scroll to zoom
+  the time axis, drag the green handles or the histogram to filter, then
+  **View filtered** (or a box selection with `Shift`+drag) opens just
+  those photos in Photo mode.
+- Right-click a dot to open its location in Google Maps or copy its
+  coordinates. `F5` rescans; the header checkbox optionally includes
+  subfolders.
+- `M`, `Esc`, or **Back to Photo** returns to the viewer. Nothing about
+  the map loads until the first time you open it, so photo viewing stays
+  instant.
+
+Only basemap tile x/y/z requests ever leave your machine — photo data and
+coordinates are never uploaded. GPS goes to Google Maps only when you
+explicitly choose **Open in Google Maps**. Offline, dots, heatmap,
+timeline, and box selection still work over not-yet-loaded tiles.
 
 ## Features
 
-- **Transparent backdrop** — the desktop shows through a 75% black scrim
-  (configurable); the photo floats over your workspace.
-- **Instant startup** — a native Win32 preview paints the scrim in ~20 ms and
-  the first photo in ~0.1 s while the GPU initializes (~1 s of DX12 setup).
-- **Smooth viewing** — cursor-anchored zoom (stays put under the pointer),
-  drag panning (also at fit size, Picasa-style: drag a fitted photo
-  anywhere; `0`/Fit recentres), critically damped motion, GPU mipmaps
-  for clean downscaling.
-- **EXIF-aware** — all 8 orientations applied (GPU for full-size, CPU for
-  thumbnails); `I` opens a panel with camera data, every EXIF field by IFD,
-  and a Google Maps link when GPS coordinates exist.
-- **Folder browsing** — `Left`/`Right` with wrap-around, on-screen `‹`/`›`
-  edge arrows, natural filename sort, neighbor prefetch, virtualized
-  filmstrip (scroll the whole folder, thumbnails load lazily). The
-  incoming photo appears instantly (thumbnail skeleton, then the full
-  image) instead of flashing the blank backdrop. Drag-and-drop a file
-  or folder to open it.
-- **GPS density map** (`M` or the HUD **Map** button) — every geotagged
-  photo in the folder plotted on a standard OpenStreetMap basemap (light
-  tiles only), with a GPU density heatmap, a time-filterable histogram,
-  hover previews, box selection by region, and click-to-open hand-off into
-  the viewer. Lazily initialized on first use, so photo startup is
-  unaffected.
-- **Slideshow** — `Space`/`S`, 2–30 s interval (`[`/`]`), or the HUD
-  **Slideshow** button, which opens a panel with the play/pause and
-  interval controls; `Esc` stops without closing.
-- **Animated photos** — GIF/WebP play with their frame delays, looping;
-  files over 600 frames or 256 MiB fall back to the first frame.
-- **Everyday actions** — Recycle Bin delete (`Delete`, with confirmation),
-  copy image/path, open, reveal in Explorer, print (`C` panel or shortcuts).
-- **Session rotation** — `R`/`L` rotates the view 90°; never rewrites the file.
-- **One window per run** — relaunching focuses the existing viewer and opens
-  the requested file there (named pipe hand-off).
-- **Windowed mode** — clicking the dimmed desktop leaves fullscreen for a
-  resizable, photo-sized window; native maximize returns to fullscreen.
+- **See-through fullscreen backdrop** — the desktop glows through a 75%
+  black scrim (adjustable, see Settings) so photos float over your
+  workspace.
+- **Instant startup** — a native preview paints almost immediately, and
+  the first photo follows in a fraction of a second while the GPU warms up.
+- **Light on memory** — photos decode at the size they're shown at
+  (JPEGs scale during decode, filmstrip thumbnails come from the photo's
+  own embedded EXIF thumbnail when available, and full resolution is only
+  decoded when you zoom in). Browsing 12 MP photos uses roughly 60% less
+  memory than decoding everything at full size.
+- **Smooth zoom and pan** — cursor-anchored zoom, critically damped
+  motion, GPU mipmaps for clean downscaling, and EXIF orientation handled
+  for all 8 variants.
+- **Folder browsing** — natural filename sort, wrap-around navigation,
+  neighbour prefetching, and a virtualized filmstrip that lazily loads
+  thumbnails for huge folders. The next photo appears instantly
+  (thumbnail first, then the sharp image) instead of flashing blank.
+- **Animated photos** — GIF/WebP play with their frame delays; very large
+  animations fall back to the first frame.
+- **Safe deletes** — files go to the Recycle Bin through the shell; if a
+  file can't be recycled, Windows asks before anything is destroyed.
 
 Supported formats: JPEG, PNG, WebP, TIFF, BMP, GIF.
 
-## Requirements
+## Settings
 
-- Windows 10/11 (the viewer is Windows-only: transparency, startup preview,
-  single-instance hand-off, and Recycle Bin all use Win32/DWM).
-- Rust 1.95+ (edition 2024; locked dependencies require it) and a
-  `wgpu`-supported GPU (DX12 on Windows).
+A few preferences live in `%APPDATA%\picasa-rs\config.toml` (created the
+first time you change something):
+
+```toml
+slideshow_interval_secs = 4   # 2–30
+scrim_opacity = 0.75          # 0.0 clear … 1.0 black
+confirm_delete = true
+map_include_subfolders = false  # map scan recurses into subfolders
+```
+
+Unknown keys are ignored; a malformed file falls back to defaults.
+
+## Building from source
+
+End users don't need any of this — the release zip is ready to run.
+To build, you need Windows 10/11, Rust 1.95+, and a GPU with DX12 support
+(nearly anything made in the last decade):
 
 ```powershell
-# MSVC (install Visual Studio C++ build tools first)
+# MSVC (install the Visual Studio C++ build tools first)
 rustup default stable-x86_64-pc-windows-msvc
 cargo build --release
 
@@ -67,146 +198,37 @@ $env:Path = "C:\path\to\mingw64\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
 cargo build --release
 ```
 
-## Run
+Run it with:
 
 ```powershell
 cargo run --release -- "C:\Photos\holiday.jpg"   # a file…
-cargo run --release -- "C:\Photos"               # …or a folder (first image)
-.\target\release\picasa-rs.exe                   # no argument: first image in cwd
+cargo run --release -- "C:\Photos"               # …or a folder
 ```
 
-Logging follows `RUST_LOG` (e.g. `$env:RUST_LOG = "info"`). Release builds
-have no console window; debug builds keep one.
+Logging follows `RUST_LOG` (e.g. `$env:RUST_LOG = "info"`). Release
+builds have no console window; debug builds keep one.
 
-## Controls
+## For developers
 
-| Input | Action |
-| :--- | :--- |
-| `Left` / `Right`, `Home` / `End` | Previous / next (wraps), first / last |
-| Click the `‹` / `›` side arrows | Previous / next photo |
-| Mouse wheel | Zoom around the cursor |
-| `Up` / `Down` | Zoom in / out around the centre |
-| Drag | Pan — also at fit size (drag the photo anywhere); drag the filmstrip to scroll it |
-| Double-click / `1`, `0` | Toggle fit ↔ 1:1, reset view |
-| Drop a file or folder | Open it, rebuild the listing |
-| `Space` / `S`, `[` / `]` | Slideshow play/pause, interval −/+ |
-| `I`, `C` | Metadata panel, share panel |
-| `Ctrl+C` / `Ctrl+Shift+C` | Copy image (EXIF-applied) / copy path |
-| `Ctrl+E`, `Ctrl+Enter`, `Ctrl+P` | Show in Explorer, open default app, print |
-| `Delete` | Move to Recycle Bin (asks first, unless disabled) |
-| `R` / `L`, `Ctrl+Left/Right` | Rotate view 90° (session only) |
-| `M` or HUD **Map** button | Open/close the GPS map (see below) |
-| `F5` | Refresh folder listing, retry failures |
-| `H` | Help hint |
-| `Esc` | Stop slideshow, or close |
-| `Q` | Close |
-| Click outside the photo | Fullscreen → photo-sized window (inert when windowed) |
-| Drag window edge/corner | Resize (windowed) |
+**How it works.** The window is borderless-fullscreen and transparent. On
+Windows the renderer forces DX12 with wgpu's DirectComposition path — the
+only presentation mode offering premultiplied alpha — clears to black at
+the scrim opacity, draws the photo and UI premultiplied, and lets DWM
+composite over the desktop. (Vulkan is avoided on Windows: it crashes on
+some Intel drivers during device creation.) Because creating DX12
+adapters takes ~1 s, a layered Win32 preview window paints the scrim and
+first photo on a worker thread and hands off to the GPU swapchain once it
+presents. The GPS map is built lazily on first use; its scan results
+cache in `%LOCALAPPDATA%\picasa-rs\gps_cache.bin` (revalidated by size
+and mtime) and tiles under `%LOCALAPPDATA%\picasa-rs\tiles\` (capped at
+384 MiB, oldest evicted first).
 
-HUD and filmstrip appear on real mouse movement and fade after 3 s idle;
-the side arrows fade after 2 s, and stay while the pointer is in a side
-edge zone or over an arrow.
-
-**In Map mode** (`M`, `Esc`, or the top-right **Back to Photo** button
-returns to the photo):
-
-- Drag pans, mouse wheel zooms the map.
-- The layer pill (top-right, next to **Back to Photo**) picks what the map
-  emphasizes: `Auto` shows the density heatmap zoomed out and crossfades
-  to dots/counted badges as you zoom in (11–13); `Heat` and `Pins` force
-  one layer at every zoom.
-- Hover a dot for a preview card (top-right); `Left`/`Right` cycle a
-  co-located stack; clicking a dot (or the card) opens that photo in the
-  viewer. Hovering alone never changes the current photo. Co-located
-  photos collapse into counted badges on the map — clicking a badge pins
-  a scrollable thumbnail grid (top-right) for the stack (in `Auto` while
-  zoomed out on the heatmap, clicking a hotspot zooms into it first);
-  clicking a tile opens that exact photo and scopes navigation to the stack.
-- Right-click a dot: open its location in Google Maps, or copy its coordinates.
-- Timeline panel (top-left): mouse wheel zooms the time axis around the
-  cursor, drag the green handles to filter by date, drag the histogram to
-  pan a zoomed axis. **View filtered** opens the filtered set in Photo
-  mode as the navigation scope — clear it any time from the `Map filter`
-  badge in the Photo-mode HUD.
-- `Shift`+drag draws a box selection: **View selection** opens the boxed
-  photos in the current folder in Photo mode as the navigation scope,
-  **Copy paths** copies every
-  boxed path (including subfolders when included). `Esc` cancels a drag in
-  progress.
-- `F5` rescans the folder; the header checkbox optionally includes
-  subfolders in the scan (remembered across sessions).
-
-## Preferences
-
-Stored in `%APPDATA%\picasa-rs\config.toml` (created on first change):
-
-```toml
-slideshow_interval_secs = 4   # 2–30
-scrim_opacity = 0.75          # 0.0 clear … 1.0 black
-confirm_delete = true
-map_include_subfolders = false  # map scan recurses into subfolders
-```
-
-Unknown keys are ignored; a malformed file falls back to defaults (logged).
-
-## How it works
-
-**Transparency.** The window is borderless-fullscreen with
-`with_transparent(true)`. On Windows the renderer forces DX12 with wgpu's
-DirectComposition path (`DxgiFromVisual`), the only presentation mode that
-offers premultiplied alpha: clear to black at the scrim opacity, draw the
-photo and UI premultiplied, and let DWM composite over the desktop. If the
-compositor refuses `PreMultiplied`, it falls back to a near-black opaque
-backdrop with a warning. Vulkan is avoided on Windows (crashes on some
-Intel drivers during device creation).
-
-**Startup.** Creating DX12 adapters/devices costs ~0.6–1.2 s before the
-first pixel. A layered Win32 preview window therefore paints the scrim
-(~20 ms) and the first photo (~0.1 s for a typical JPEG) on a worker
-thread, then hands off to the GPU swapchain once it presents. The remaining
-~1 s is DX12 initialization — the floor for a GPU-composited viewer.
-
-**Delete safety.** Deletes go through the shell with `FOF_ALLOWUNDO`. If a
-file cannot be recycled (network share, removable drive, too large for the
-bin), Windows asks before destroying it permanently — the app never
-auto-confirms that prompt.
-
-**Map mode.** The map is built lazily on the first `M`/Map-button press —
-nothing map-related runs during normal photo viewing. A background scan
-reads GPS EXIF (and timestamps) for the folder, caching results in
-`%LOCALAPPDATA%\picasa-rs\gps_cache.bin` (entries revalidated by file size
-and mtime, so reopening a folder is fast; each scan prunes entries outside
-the scanned set, and semantically invalid entries are dropped on load). Map tiles cache under
-`%LOCALAPPDATA%\picasa-rs\tiles\` (bounded to 384 MiB: on map open a
-background pass evicts the oldest tile files past the cap). Only tile x/y/z
-requests leave the
-machine, fetched from OpenStreetMap — no photo data or coordinates are
-uploaded, and GPS leaves the device only when you explicitly choose
-**Open in Google Maps**. Offline, dots, heatmap, timeline, and box
-selection still work over not-yet-loaded tiles.
-
-## Packaging
-
-Windows installer helpers live in `packaging/windows/`:
-
-- `install.ps1` — per-user install to `%LOCALAPPDATA%\Programs\picasa-rs`:
-  ProgID, image file associations, Default Programs registration, and an
-  "Open with picasa-rs" context menu. HKCU only; no admin rights.
-- `uninstall.ps1` — removes the above; `-RemoveFiles` also deletes the
-  install directory and picasa-rs's app-data directories (preferences in
-  `%APPDATA%\picasa-rs`, GPS cache and tiles in `%LOCALAPPDATA%\picasa-rs`).
-- `picasa-rs.ico` / `.rc` / `.svg` — app icon (embedded at build time via
-  `windres` on GNU, `rc.exe` on MSVC).
-
-```powershell
-cd packaging\windows
-.\install.ps1
-```
-
-Releases: push a `v*` tag and the Release workflow publishes the exe zip
-(with SHA256) to GitHub Releases.
-
-## Development
+**Packaging.** `packaging/windows/` holds `install.ps1`/`uninstall.ps1`
+(per-user install, ProgID, file associations, Default Programs
+registration, "Open with picasa-rs" menu — HKCU only, no admin) and the
+app icon (`picasa-rs.ico`/`.rc`/`.svg`, embedded at build time). Releases:
+push a `v*` tag and the Release workflow publishes the exe zip (with
+SHA256) to GitHub Releases.
 
 ```powershell
 cargo fmt
@@ -241,16 +263,18 @@ src/
 
 ## Limitations
 
-- Windows-only, by design. A few non-Windows fallbacks remain in the code
-  but are unmaintained.
-- No AVIF, HEIC/HEIF, or camera RAW decoding (each needs a native system
-  library that couldn't be verified; see `docs/picasa-parity.md`).
-- Images are capped at the GPU's maximum texture size (typically 8192 or
-  16384 px); larger ones are downscaled before upload.
+- Windows-only, by design.
+- No AVIF, HEIC/HEIF, or camera RAW decoding.
+- Images larger than the GPU's maximum texture size (typically 8192 or
+  16384 px) are downscaled before upload.
 - Animations are capped at 600 frames / 256 MiB decoded.
-- Map tiles are fetched from OpenStreetMap on the first visit to an area
-  (then cached on disk); offline, the basemap stays blank while dots,
-  heatmap, timeline, and box selection keep working.
-- Single-folder viewer by design: no albums or library database (those were
-  Picasa-the-manager features, not Photo Viewer ones). Photo browsing stays
-  in one folder; the map scan alone can optionally include subfolders.
+- Map tiles download from OpenStreetMap on first visit to an area and
+  then cache on disk; offline, the basemap stays blank while everything
+  else in Map mode still works.
+- Single-folder viewer by design: no albums or library database. Photo
+  browsing stays in one folder; the map scan alone can optionally include
+  subfolders.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
