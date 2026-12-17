@@ -2,14 +2,33 @@
 # pins do not silently rot. Cargo updates land as PRs against the
 # committed lockfile; the walkers=0.67.0 exact pin (see Cargo.toml)
 # needs a manual lockstep bump with egui if Dependabot proposes walkers.
+#
+# Monthly, grouped, and majors ignored: one minor/patch PR per ecosystem
+# instead of a stream of single-dependency PRs. Major bumps (egui/wgpu/
+# walkers lockstep, windows-sys, workflow actions) are handled manually
+# in a dedicated change.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      actions-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
     open-pull-requests-limit: 5
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      cargo-minor-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
