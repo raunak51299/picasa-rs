@@ -5,6 +5,13 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- A **Settings** button on the control bar opens a tabbed settings
+  panel: **Preferences** (slideshow interval, delete confirmation, map
+  subfolder scan), **Appearance** (backdrop dimming slider, applied
+  live), and an **About** page with the version and project links.
+
 ### Fixed
 
 - Windowed mode is transparent now, with no native title bar: the window

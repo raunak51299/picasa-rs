@@ -1,11 +1,11 @@
 //! HUD, filmstrip, help, and error overlays.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::filmstrip::{THUMB_SPACING, THUMB_STRIDE, THUMB_TILE, filmstrip_width, visible_range};
 use super::{
     ARROW_CLICK_PAD, ARROW_EDGE_OFFSET, ARROW_HIT_MARGIN, ARROW_SIZE, App, CAPTION_BUTTON_WIDTH,
-    TITLE_BAR_HEIGHT, UiAction, truncate,
+    SettingsTab, TITLE_BAR_HEIGHT, UiAction, truncate,
 };
 
 /// Fixed widths for the control bar's dynamic readouts, so photos with
@@ -237,6 +237,9 @@ impl App {
                                 }
                                 if small_button(ui, "Info").clicked() {
                                     actions.push(UiAction::ToggleInfo);
+                                }
+                                if small_button(ui, "Settings").clicked() {
+                                    actions.push(UiAction::ToggleSettings);
                                 }
                                 ui.separator();
                                 if delete_button(ui).clicked() {
@@ -780,6 +783,164 @@ impl App {
                                 .size(10.0)
                                 .color(egui::Color32::from_gray(145)),
                             );
+                        });
+                });
+        }
+
+        if self.show_settings {
+            egui::Area::new(egui::Id::unique("settings-panel"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 48.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_black_alpha(242))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(24)))
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .inner_margin(egui::Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_min_width(320.0);
+                            ui.set_max_width(360.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("Settings").size(14.0).strong());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if small_button(ui, "Close").clicked() {
+                                            actions.push(UiAction::ToggleSettings);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                for (tab, label) in [
+                                    (SettingsTab::Preferences, "Preferences"),
+                                    (SettingsTab::Appearance, "Appearance"),
+                                    (SettingsTab::About, "About"),
+                                ] {
+                                    if ui
+                                        .selectable_label(self.settings_tab == tab, label)
+                                        .clicked()
+                                    {
+                                        self.settings_tab = tab;
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            match self.settings_tab {
+                                SettingsTab::Preferences => {
+                                    let mut secs = self.slideshow_interval.as_secs();
+                                    let response = ui.add(
+                                        egui::Slider::new(&mut secs, 2..=30)
+                                            .text("Slideshow interval (seconds)"),
+                                    );
+                                    if response.changed() {
+                                        self.slideshow_interval = Duration::from_secs(secs);
+                                        if let Some(show) = &mut self.slideshow {
+                                            show.set_interval(
+                                                self.slideshow_interval,
+                                                Instant::now(),
+                                            );
+                                        }
+                                        self.preferences.slideshow_interval =
+                                            self.slideshow_interval;
+                                    }
+                                    if response.drag_stopped() {
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(8.0);
+                                    let mut confirm_delete = self.preferences.confirm_delete;
+                                    if ui
+                                        .checkbox(
+                                            &mut confirm_delete,
+                                            "Ask for confirmation before deleting",
+                                        )
+                                        .changed()
+                                    {
+                                        self.preferences.confirm_delete = confirm_delete;
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(8.0);
+                                    let mut include_subfolders =
+                                        self.preferences.map_include_subfolders;
+                                    if ui
+                                        .checkbox(
+                                            &mut include_subfolders,
+                                            "Map scan includes subfolders",
+                                        )
+                                        .changed()
+                                    {
+                                        self.set_map_include_subfolders_pref(include_subfolders);
+                                        if let Some(state) = &mut self.map_state {
+                                            state.include_subfolders = include_subfolders;
+                                        }
+                                    }
+                                }
+                                SettingsTab::Appearance => {
+                                    let mut opacity = self.preferences.scrim_opacity;
+                                    let response = ui.add(
+                                        egui::Slider::new(&mut opacity, 0.0..=1.0)
+                                            .text("Backdrop dimming")
+                                            .custom_formatter(|value, _| {
+                                                format!("{:.0}%", value * 100.0)
+                                            }),
+                                    );
+                                    if response.changed() {
+                                        self.preferences.scrim_opacity = opacity;
+                                        if let Some(renderer) = self.renderer.as_mut() {
+                                            renderer.set_backdrop_alpha(opacity);
+                                        }
+                                    }
+                                    if response.drag_stopped() {
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "How much the desktop darkens behind the photo: \
+                                             0% is fully clear, 100% is solid black. Applies in \
+                                             fullscreen and windowed modes.",
+                                        )
+                                        .size(10.0)
+                                        .color(egui::Color32::from_gray(145)),
+                                    );
+                                }
+                                SettingsTab::About => {
+                                    ui.label(egui::RichText::new("picasa-rs").size(16.0).strong());
+                                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        "A fast, transparent, Picasa-inspired photo viewer \
+                                         for Windows.",
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if small_button(ui, "GitHub repository").clicked() {
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                "https://github.com/raunak51299/picasa-rs",
+                                            ));
+                                        }
+                                        if small_button(ui, "Releases").clicked() {
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                "https://github.com/raunak51299/picasa-rs/releases",
+                                            ));
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Built with Rust, wgpu (DX12), egui and winit.",
+                                        )
+                                        .size(11.0)
+                                        .color(egui::Color32::from_gray(160)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new("Licensed under the MIT License.")
+                                            .size(11.0)
+                                            .color(egui::Color32::from_gray(160)),
+                                    );
+                                }
+                            }
                         });
                 });
         }

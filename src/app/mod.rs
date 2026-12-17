@@ -182,6 +182,8 @@ pub(crate) enum UiAction {
     MinimizeWindow,
     /// Go fullscreen from the custom caption's maximize button.
     MaximizeWindow,
+    /// Open/close the Settings panel (control-bar button).
+    ToggleSettings,
 }
 
 /// Photo viewing vs. the GPS density map (`M` toggles; map state is built
@@ -190,6 +192,14 @@ pub(crate) enum UiAction {
 pub enum ViewMode {
     Photo,
     Map,
+}
+
+/// Which page of the Settings panel is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    Preferences,
+    Appearance,
+    About,
 }
 
 /// A fullscreen/windowed transition in flight: the window stays
@@ -340,6 +350,9 @@ pub struct App {
     /// Slideshow controls panel (opened by the bar's Slideshow button);
     /// playback itself lives in `slideshow`.
     show_slideshow_panel: bool,
+    /// Settings panel (opened by the control bar's Settings button).
+    show_settings: bool,
+    settings_tab: SettingsTab,
     slideshow: Option<Slideshow>,
     /// Remembered between slideshow runs.
     slideshow_interval: Duration,
@@ -569,6 +582,8 @@ impl App {
             photo_info: None,
             show_share: false,
             show_slideshow_panel: false,
+            show_settings: false,
+            settings_tab: SettingsTab::Preferences,
             slideshow: None,
             slideshow_interval: preferences.slideshow_interval,
             preferences,
@@ -1028,6 +1043,7 @@ impl App {
                 self.slideshow = None;
                 self.show_info = false;
                 self.show_share = false;
+                self.show_settings = false;
                 if self.map_state.is_none() {
                     // Timing is logged so cold-start regressions are visible:
                     // this must never run before the first toggle.

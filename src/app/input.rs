@@ -252,7 +252,9 @@ impl App {
         match code {
             KeyCode::Escape => {
                 if !repeat {
-                    if self.show_info {
+                    if self.show_settings {
+                        self.show_settings = false;
+                    } else if self.show_info {
                         self.show_info = false;
                     } else if self.show_share {
                         self.show_share = false;
@@ -808,6 +810,14 @@ impl App {
                 }
             }
             UiAction::MaximizeWindow => self.switch_to_fullscreen(),
+            UiAction::ToggleSettings => {
+                self.show_settings = !self.show_settings;
+                if self.show_settings {
+                    self.show_info = false;
+                    self.show_share = false;
+                    self.show_slideshow_panel = false;
+                }
+            }
         }
 
         self.record_activity();
