@@ -184,6 +184,8 @@ pub(crate) enum UiAction {
     MaximizeWindow,
     /// Open/close the Settings panel (control-bar button).
     ToggleSettings,
+    /// Restore every preference to its default (Settings panel button).
+    ResetPreferences,
 }
 
 /// Photo viewing vs. the GPS density map (`M` toggles; map state is built

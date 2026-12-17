@@ -10,7 +10,8 @@ Notable changes to picasa-rs. Format follows
 - A **Settings** button on the control bar opens a tabbed settings
   panel: **Preferences** (slideshow interval, delete confirmation, map
   subfolder scan), **Appearance** (backdrop dimming slider, applied
-  live), and an **About** page with the version and project links.
+  live), and an **About** page with the version and project links. A
+  Reset to defaults button at the bottom restores every preference.
 
 ### Fixed
 

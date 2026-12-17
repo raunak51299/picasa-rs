@@ -941,6 +941,11 @@ impl App {
                                     );
                                 }
                             }
+                            ui.add_space(10.0);
+                            ui.separator();
+                            if small_button(ui, "Reset to defaults").clicked() {
+                                actions.push(UiAction::ResetPreferences);
+                            }
                         });
                 });
         }

@@ -818,6 +818,21 @@ impl App {
                     self.show_slideshow_panel = false;
                 }
             }
+            UiAction::ResetPreferences => {
+                self.preferences = crate::preferences::Preferences::default();
+                self.slideshow_interval = self.preferences.slideshow_interval;
+                if let Some(show) = &mut self.slideshow {
+                    show.set_interval(self.slideshow_interval, Instant::now());
+                }
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.set_backdrop_alpha(self.preferences.scrim_opacity);
+                }
+                if let Some(state) = &mut self.map_state {
+                    state.include_subfolders = self.preferences.map_include_subfolders;
+                }
+                self.save_preferences_async();
+                self.show_toast("Preferences reset to defaults");
+            }
         }
 
         self.record_activity();

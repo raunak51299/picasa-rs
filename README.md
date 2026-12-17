@@ -174,7 +174,8 @@ Supported formats: JPEG, PNG, WebP, TIFF, BMP, GIF.
 The control bar's **Settings** button opens a panel with three tabs —
 **Preferences** (slideshow interval, delete confirmation, map subfolder
 scan), **Appearance** (backdrop dimming, applied live), and **About**
-(version and project links). The same values live in
+(version and project links); its **Reset to defaults** button restores
+every preference. The same values live in
 `%APPDATA%\picasa-rs\config.toml` (created the first time you change
 something):
 
