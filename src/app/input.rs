@@ -729,15 +729,28 @@ impl App {
         self.spawn_job(move || JobResult::ShellDone {
             ok_text: "Showing config.toml in Explorer".to_string(),
             err_text: "Could not open config folder".to_string(),
-            result: share::reveal(&path),
+            // On a fresh install the config directory may not exist yet;
+            // create it first, and let a failure toast as failure.
+            result: (|| -> anyhow::Result<()> {
+                if let Some(parent) = path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                {
+                    std::fs::create_dir_all(parent)?;
+                }
+                share::reveal(&path)
+            })(),
         });
     }
 
     fn clear_gps_cache(&mut self) {
+        // `Ok(true)` = a cache file was present and removed; `Ok(false)`
+        // = there was nothing to clear.
         let result = match crate::map::cache::cache_file_path() {
+            Some(path) if !path.exists() => Ok(false),
             Some(path) => match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(()) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(error) => Err(error),
             },
             None => Err(std::io::Error::new(
@@ -747,7 +760,8 @@ impl App {
         };
         self.refresh_storage_info();
         match result {
-            Ok(()) => self.show_toast("GPS cache cleared"),
+            Ok(true) => self.show_toast("GPS cache cleared"),
+            Ok(false) => self.show_toast("No GPS cache to clear"),
             Err(error) => self.show_toast(format!("Could not clear GPS cache: {error}")),
         }
     }

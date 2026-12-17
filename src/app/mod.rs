@@ -452,6 +452,10 @@ pub struct App {
     quit_requested: bool,
     startup_photo_ready: bool,
     startup_photo_presented: bool,
+    /// `start_windowed` as loaded at launch. Snapshotting it keeps a
+    /// mid-session toggle of the preference from shrinking the window
+    /// later: the setting applies next launch only.
+    startup_start_windowed: bool,
     /// `start_windowed` applied once at startup (after the first photo
     /// presented); guards against re-firing every frame.
     startup_windowed_applied: bool,
@@ -620,6 +624,9 @@ impl App {
 
         let now = Instant::now();
         let preferences = Preferences::load();
+        // Snapshot before `preferences` moves into the struct: only the
+        // launch-time value may trigger the startup windowed switch.
+        let startup_start_windowed = preferences.start_windowed;
 
         Ok(Self {
             nav,
@@ -686,6 +693,7 @@ impl App {
             quit_requested: false,
             startup_photo_ready: false,
             startup_photo_presented: false,
+            startup_start_windowed,
             startup_windowed_applied: false,
             proxy,
             jobs_tx,
@@ -1981,13 +1989,15 @@ impl App {
 
         // Start-windowed: once the first photo has presented, shrink to a
         // window sized around it — exactly once, so later navigation never
-        // re-triggers the switch.
-        if self.startup_photo_presented
-            && self.preferences.start_windowed
-            && !self.startup_windowed_applied
-            && self.camera.has_image()
+        // re-triggers the switch. The latch is unconditional at this first
+        // evaluation, and the switch fires only when the launch-time
+        // snapshot asked for it, so ticking the preference mid-session
+        // (it applies next launch) can never shrink this window.
+        if self.startup_photo_presented && !self.startup_windowed_applied && self.camera.has_image()
         {
-            self.switch_to_windowed();
+            if self.startup_start_windowed {
+                self.switch_to_windowed();
+            }
             self.startup_windowed_applied = true;
         }
     }

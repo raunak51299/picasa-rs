@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::preferences::WindowedBackdrop;
 
-use super::filmstrip::{filmstrip_width, thumb_spacing, thumb_stride, thumb_tile, visible_range};
+use super::filmstrip::{
+    controls_bottom_offset, filmstrip_width, thumb_spacing, thumb_stride, thumb_tile, visible_range,
+};
 use super::{
     ARROW_CLICK_PAD, ARROW_EDGE_OFFSET, ARROW_HIT_MARGIN, ARROW_SIZE, App, CAPTION_BUTTON_WIDTH,
     SettingsTab, TITLE_BAR_HEIGHT, UiAction, truncate,
@@ -76,8 +78,12 @@ impl App {
 
         if show_controls {
             let alpha = self.hud_alpha;
-            // The filmstrip is always visible underneath the control bar.
-            let bottom_offset = 96.0;
+            // Clear the filmstrip's top edge when it is shown (the edge
+            // grows with the thumb scale); hidden, the offset stays at
+            // its historical value so the bar does not reflow.
+            let filmstrip_shown = self.preferences.show_filmstrip && !self.nav.is_empty();
+            let bottom_offset =
+                controls_bottom_offset(self.preferences.filmstrip_thumb_scale, filmstrip_shown);
             let photo = self.current_photo();
             let file_name = current_path
                 .file_name()

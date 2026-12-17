@@ -22,6 +22,21 @@ pub(super) fn thumb_stride(scale: f32) -> f32 {
     THUMB_STRIDE * scale
 }
 
+/// Bottom offset (points from the screen bottom) for the control bar.
+/// When the filmstrip is shown the bar must clear the strip's top edge
+/// (tile size + 12pt anchor + 14pt of frame margin) at large scales:
+/// 44.0 reproduces the historical 96.0 at scale 1.0, preserving its
+/// 18pt clearance, and the floor keeps smaller scales at 96.0. When
+/// the strip is hidden the offset stays 96.0 at every scale, so
+/// toggling it never reflows the bar.
+pub(super) fn controls_bottom_offset(scale: f32, filmstrip_shown: bool) -> f32 {
+    if filmstrip_shown {
+        (thumb_tile(scale) + 44.0).max(96.0)
+    } else {
+        96.0
+    }
+}
+
 pub(super) fn filmstrip_width(count: usize, scale: f32) -> f32 {
     if count == 0 {
         0.0
@@ -153,6 +168,19 @@ mod tests {
         // than at 1.0x (stride 58, range 1..6 above).
         assert_eq!(visible_range(viewport(110.0, 300.0), 10, 1.5), 1..4);
         assert_eq!(visible_range(viewport(0.0, 200.0), 10, 1.5), 0..3);
+    }
+
+    #[test]
+    fn controls_bottom_offset_clears_the_scaled_filmstrip() {
+        // Hidden: no reflow at any scale.
+        assert_eq!(controls_bottom_offset(0.75, false), 96.0);
+        assert_eq!(controls_bottom_offset(1.0, false), 96.0);
+        assert_eq!(controls_bottom_offset(1.75, false), 96.0);
+        // Shown: floored at small scales, historical 96.0 at 1.0, and
+        // clear of the strip's top edge at 1.75 (91pt tile + 44pt).
+        assert_eq!(controls_bottom_offset(0.75, true), 96.0);
+        assert_eq!(controls_bottom_offset(1.0, true), 96.0);
+        assert_eq!(controls_bottom_offset(1.75, true), 135.0);
     }
 
     #[test]
