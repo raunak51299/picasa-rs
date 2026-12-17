@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use super::filmstrip::{THUMB_SPACING, THUMB_STRIDE, THUMB_TILE, filmstrip_width, visible_range};
+use crate::preferences::WindowedBackdrop;
+
+use super::filmstrip::{filmstrip_width, thumb_spacing, thumb_stride, thumb_tile, visible_range};
 use super::{
     ARROW_CLICK_PAD, ARROW_EDGE_OFFSET, ARROW_HIT_MARGIN, ARROW_SIZE, App, CAPTION_BUTTON_WIDTH,
     SettingsTab, TITLE_BAR_HEIGHT, UiAction, truncate,
@@ -304,11 +306,17 @@ impl App {
         // The filmstrip shares the control bar's fade so both disappear
         // together after the pointer goes idle.
         let filmstrip_alpha = self.hud_alpha;
-        if !self.nav.is_empty() && filmstrip_alpha > 0.01 {
+        if self.preferences.show_filmstrip && !self.nav.is_empty() && filmstrip_alpha > 0.01 {
             let alpha = filmstrip_alpha;
             let mut scroll_to_current = self.scroll_filmstrip;
             let count = self.nav.len();
-            let content_width = filmstrip_width(count);
+            // Display scale only: thumbnails are decoded at a fixed size
+            // by the loader, egui draws them into scaled rects.
+            let thumb_scale = self.preferences.filmstrip_thumb_scale;
+            let tile_size = thumb_tile(thumb_scale);
+            let spacing = thumb_spacing(thumb_scale);
+            let stride = thumb_stride(thumb_scale);
+            let content_width = filmstrip_width(count, thumb_scale);
             let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
             let mut visible = None;
 
@@ -326,7 +334,7 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(9, 7))
                         .show(ui, |ui| {
                             ui.set_opacity(alpha);
-                            ui.spacing_mut().item_spacing = egui::vec2(THUMB_SPACING, 0.0);
+                            ui.spacing_mut().item_spacing = egui::vec2(spacing, 0.0);
                             let output = egui::ScrollArea::horizontal()
                                 .id_salt("filmstrip_scroll")
                                 .scroll_bar_visibility(
@@ -335,11 +343,11 @@ impl App {
                                 .scroll_source(egui::scroll_area::ScrollSource::ALL)
                                 .on_hover_cursor(egui::CursorIcon::Grab)
                                 .on_drag_cursor(egui::CursorIcon::Grabbing)
-                                .max_height(62.0)
+                                .max_height(tile_size + 10.0 * thumb_scale)
                                 .show_viewport(ui, |ui, viewport| {
-                                    ui.set_min_size(egui::vec2(content_width, THUMB_TILE));
+                                    ui.set_min_size(egui::vec2(content_width, tile_size));
                                     let origin = ui.max_rect().min;
-                                    let range = visible_range(viewport, count);
+                                    let range = visible_range(viewport, count, thumb_scale);
 
                                     for index in range.clone() {
                                         let Some(path) = self.nav.path(index) else {
@@ -347,8 +355,8 @@ impl App {
                                         };
                                         let selected = index == current_index;
                                         let rect = egui::Rect::from_min_size(
-                                            origin + egui::vec2(index as f32 * THUMB_STRIDE, 0.0),
-                                            egui::vec2(THUMB_TILE, THUMB_TILE),
+                                            origin + egui::vec2(index as f32 * stride, 0.0),
+                                            egui::vec2(tile_size, tile_size),
                                         );
                                         let response = ui.interact(
                                             rect,
@@ -358,10 +366,10 @@ impl App {
 
                                         if let Some(texture) = self.thumbs.get(path) {
                                             let texture_size = texture.size_vec2();
-                                            let scale = (THUMB_TILE / texture_size.x.max(1.0))
-                                                .min(THUMB_TILE / texture_size.y.max(1.0))
+                                            let fit_scale = (tile_size / texture_size.x.max(1.0))
+                                                .min(tile_size / texture_size.y.max(1.0))
                                                 .min(1.0);
-                                            let draw_size = texture_size * scale;
+                                            let draw_size = texture_size * fit_scale;
                                             let draw_rect = egui::Rect::from_center_size(
                                                 rect.center(),
                                                 draw_size,
@@ -428,12 +436,8 @@ impl App {
 
                                     if scroll_to_current {
                                         let current_rect = egui::Rect::from_min_size(
-                                            origin
-                                                + egui::vec2(
-                                                    current_index as f32 * THUMB_STRIDE,
-                                                    0.0,
-                                                ),
-                                            egui::vec2(THUMB_TILE, THUMB_TILE),
+                                            origin + egui::vec2(current_index as f32 * stride, 0.0),
+                                            egui::vec2(tile_size, tile_size),
                                         );
                                         ui.scroll_to_rect(current_rect, Some(egui::Align::Center));
                                         scroll_to_current = false;
@@ -875,6 +879,55 @@ impl App {
                                             state.include_subfolders = include_subfolders;
                                         }
                                     }
+                                    ui.add_space(8.0);
+                                    let mut show_filmstrip = self.preferences.show_filmstrip;
+                                    if ui.checkbox(&mut show_filmstrip, "Show filmstrip").changed()
+                                    {
+                                        self.preferences.show_filmstrip = show_filmstrip;
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(8.0);
+                                    let mut hud_fade_secs = self.preferences.hud_fade_secs;
+                                    let response = ui.add(
+                                        egui::Slider::new(&mut hud_fade_secs, 1..=10)
+                                            .text("HUD fade-out (seconds)"),
+                                    );
+                                    if response.changed() {
+                                        self.preferences.hud_fade_secs = hud_fade_secs;
+                                        self.hud_fade =
+                                            Duration::from_secs(u64::from(hud_fade_secs));
+                                    }
+                                    if response.drag_stopped() {
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(8.0);
+                                    let mut start_windowed = self.preferences.start_windowed;
+                                    if ui
+                                        .checkbox(&mut start_windowed, "Start in windowed mode")
+                                        .changed()
+                                    {
+                                        self.preferences.start_windowed = start_windowed;
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new("(applies next launch)")
+                                            .size(10.0)
+                                            .color(egui::Color32::from_gray(145)),
+                                    );
+                                    ui.add_space(8.0);
+                                    let mut wheel_zoom_speed = self.preferences.wheel_zoom_speed;
+                                    let response = ui.add(
+                                        egui::Slider::new(&mut wheel_zoom_speed, 0.25..=3.0)
+                                            .text("Wheel zoom speed")
+                                            .custom_formatter(|value, _| format!("{:.2}×", value)),
+                                    );
+                                    if response.changed() {
+                                        self.preferences.wheel_zoom_speed = wheel_zoom_speed;
+                                    }
+                                    if response.drag_stopped() {
+                                        self.save_preferences_async();
+                                    }
                                 }
                                 SettingsTab::Appearance => {
                                     let mut opacity = self.preferences.scrim_opacity;
@@ -900,6 +953,50 @@ impl App {
                                             "How much the desktop darkens behind the photo: \
                                              0% is fully clear, 100% is solid black. Applies in \
                                              fullscreen and windowed modes.",
+                                        )
+                                        .size(10.0)
+                                        .color(egui::Color32::from_gray(145)),
+                                    );
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Windowed backdrop:");
+                                        for (backdrop, label) in [
+                                            (WindowedBackdrop::Dimmed, "Dimmed desktop"),
+                                            (WindowedBackdrop::Black, "Solid black"),
+                                            (WindowedBackdrop::White, "Solid white"),
+                                        ] {
+                                            if ui
+                                                .selectable_label(
+                                                    self.preferences.windowed_backdrop == backdrop,
+                                                    label,
+                                                )
+                                                .clicked()
+                                            {
+                                                actions
+                                                    .push(UiAction::SetWindowedBackdrop(backdrop));
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    let mut filmstrip_pct =
+                                        self.preferences.filmstrip_thumb_scale * 100.0;
+                                    let response = ui.add(
+                                        egui::Slider::new(&mut filmstrip_pct, 75.0..=175.0)
+                                            .text("Filmstrip size")
+                                            .custom_formatter(|value, _| format!("{:.0}%", value)),
+                                    );
+                                    if response.changed() {
+                                        self.preferences.filmstrip_thumb_scale =
+                                            filmstrip_pct / 100.0;
+                                    }
+                                    if response.drag_stopped() {
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Scales the filmstrip thumbnails (tile size, spacing, \
+                                             and stride). Thumbnail decoding is unchanged.",
                                         )
                                         .size(10.0)
                                         .color(egui::Color32::from_gray(145)),

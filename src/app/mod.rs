@@ -185,6 +185,8 @@ pub(crate) enum UiAction {
     ToggleSettings,
     /// Restore every preference to its default (Settings panel button).
     ResetPreferences,
+    /// Windowed backdrop style chosen in Settings (Appearance tab).
+    SetWindowedBackdrop(WindowedBackdrop),
 }
 
 /// Photo viewing vs. the GPS density map (`M` toggles; map state is built

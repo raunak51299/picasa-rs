@@ -835,6 +835,11 @@ impl App {
                 self.save_preferences_async();
                 self.show_toast("Preferences reset to defaults");
             }
+            UiAction::SetWindowedBackdrop(backdrop) => {
+                self.preferences.windowed_backdrop = backdrop;
+                self.apply_windowed_backdrop();
+                self.save_preferences_async();
+            }
         }
 
         self.record_activity();

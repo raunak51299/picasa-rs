@@ -8,20 +8,35 @@ pub(super) const THUMB_STRIDE: f32 = THUMB_TILE + THUMB_SPACING;
 pub(super) const THUMB_BUFFER: usize = 8;
 pub(super) const THUMB_RELEVANCE_RADIUS: usize = THUMB_RADIUS + 8;
 
-pub(super) fn filmstrip_width(count: usize) -> f32 {
+/// Display tile size at `scale` (1.0 = the base `THUMB_TILE`; thumbnails
+/// themselves are decoded at a fixed size, this only scales the rects).
+pub(super) fn thumb_tile(scale: f32) -> f32 {
+    THUMB_TILE * scale
+}
+
+pub(super) fn thumb_spacing(scale: f32) -> f32 {
+    THUMB_SPACING * scale
+}
+
+pub(super) fn thumb_stride(scale: f32) -> f32 {
+    THUMB_STRIDE * scale
+}
+
+pub(super) fn filmstrip_width(count: usize, scale: f32) -> f32 {
     if count == 0 {
         0.0
     } else {
-        count as f32 * THUMB_TILE + (count - 1) as f32 * THUMB_SPACING
+        count as f32 * thumb_tile(scale) + (count - 1) as f32 * thumb_spacing(scale)
     }
 }
 
-pub(super) fn visible_range(viewport: egui::Rect, count: usize) -> Range<usize> {
+pub(super) fn visible_range(viewport: egui::Rect, count: usize, scale: f32) -> Range<usize> {
     if count == 0 {
         return 0..0;
     }
-    let start = ((viewport.min.x.max(0.0) / THUMB_STRIDE).floor() as usize).min(count);
-    let end = ((viewport.max.x.max(0.0) / THUMB_STRIDE).ceil() as usize).min(count);
+    let stride = thumb_stride(scale);
+    let start = ((viewport.min.x.max(0.0) / stride).floor() as usize).min(count);
+    let end = ((viewport.max.x.max(0.0) / stride).ceil() as usize).min(count);
     start..end.max(start)
 }
 
@@ -116,26 +131,46 @@ mod tests {
 
     #[test]
     fn filmstrip_width_accounts_for_spacing() {
-        assert_eq!(filmstrip_width(0), 0.0);
-        assert_eq!(filmstrip_width(1), THUMB_TILE);
-        assert_eq!(filmstrip_width(3), THUMB_TILE * 3.0 + THUMB_SPACING * 2.0);
+        assert_eq!(filmstrip_width(0, 1.0), 0.0);
+        assert_eq!(filmstrip_width(1, 1.0), THUMB_TILE);
+        assert_eq!(
+            filmstrip_width(3, 1.0),
+            THUMB_TILE * 3.0 + THUMB_SPACING * 2.0
+        );
+    }
+
+    #[test]
+    fn scaled_layout_scales_tile_spacing_and_stride() {
+        // At 1.5x every layout measurement grows by the same factor.
+        assert_eq!(thumb_tile(1.5), THUMB_TILE * 1.5);
+        assert_eq!(thumb_spacing(1.5), THUMB_SPACING * 1.5);
+        assert_eq!(thumb_stride(1.5), THUMB_STRIDE * 1.5);
+        assert_eq!(
+            filmstrip_width(3, 1.5),
+            (THUMB_TILE * 3.0 + THUMB_SPACING * 2.0) * 1.5
+        );
+        // A 300pt viewport fits fewer, larger tiles at 1.5x (stride 87)
+        // than at 1.0x (stride 58, range 1..6 above).
+        assert_eq!(visible_range(viewport(110.0, 300.0), 10, 1.5), 1..4);
+        assert_eq!(visible_range(viewport(0.0, 200.0), 10, 1.5), 0..3);
     }
 
     #[test]
     fn visible_range_covers_every_partly_visible_tile() {
-        assert_eq!(visible_range(viewport(0.0, 100.0), 10), 0..2);
-        assert_eq!(visible_range(viewport(110.0, 300.0), 10), 1..6);
+        assert_eq!(visible_range(viewport(0.0, 100.0), 10, 1.0), 0..2);
+        assert_eq!(visible_range(viewport(110.0, 300.0), 10, 1.0), 1..6);
     }
 
     #[test]
     fn visible_range_clamps_at_the_end_of_the_folder() {
-        assert_eq!(visible_range(viewport(100.0, 300.0), 3), 1..3);
-        assert_eq!(visible_range(viewport(0.0, 10_000.0), 4), 0..4);
+        assert_eq!(visible_range(viewport(100.0, 300.0), 3, 1.0), 1..3);
+        assert_eq!(visible_range(viewport(0.0, 10_000.0), 4, 1.0), 0..4);
     }
 
     #[test]
     fn visible_range_is_empty_without_photos() {
-        assert_eq!(visible_range(viewport(0.0, 100.0), 0), 0..0);
+        assert_eq!(visible_range(viewport(0.0, 100.0), 0, 1.0), 0..0);
+        assert_eq!(visible_range(viewport(0.0, 100.0), 0, 1.5), 0..0);
     }
 
     #[test]
