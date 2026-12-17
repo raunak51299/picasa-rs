@@ -27,7 +27,7 @@ use crate::animation::Playback;
 use crate::info::{self, PhotoInfo};
 use crate::loader::{Loader, LoaderEvent};
 use crate::map::MapState;
-use crate::preferences::Preferences;
+use crate::preferences::{Preferences, WindowedBackdrop};
 use crate::preview::PreviewWindow;
 use crate::renderer::{GpuPhoto, PhotoDraw, Renderer};
 use crate::viewer::camera::{Camera, Vec2};
@@ -41,9 +41,8 @@ const PHOTO_CACHE_RADIUS: usize = 4;
 const PHOTO_CACHE_BYTE_BUDGET: u64 = 1 << 30;
 const THUMB_RADIUS: usize = 16;
 const THUMB_CACHE_LIMIT: usize = 320;
-const HUD_IDLE: Duration = Duration::from_millis(3000);
-/// Side arrows fade out sooner than the HUD (2s vs 3s), leaving the
-/// control bar and filmstrip behind.
+/// Side arrows fade out sooner than the HUD (2s vs the HUD's configurable
+/// `hud_fade`, default 3s), leaving the control bar and filmstrip behind.
 const ARROW_IDLE: Duration = Duration::from_millis(2000);
 /// Side navigation arrow geometry, in egui points (used by `ui.rs`).
 /// The hit-absorption margin extends the consumed press area well past
@@ -299,6 +298,8 @@ pub struct App {
     drag_last: Option<PhysicalPosition<f64>>,
     last_activity: Instant,
     last_frame: Instant,
+    /// Idle time before the HUD fades out (`preferences.hud_fade_secs`).
+    hud_fade: Duration,
     hud_alpha: f32,
     /// Side-arrow opacity, faded on its own shorter idle timer
     /// (`ARROW_IDLE`) toward `arrow_target`.
@@ -366,6 +367,9 @@ pub struct App {
     quit_requested: bool,
     startup_photo_ready: bool,
     startup_photo_presented: bool,
+    /// `start_windowed` applied once at startup (after the first photo
+    /// presented); guards against re-firing every frame.
+    startup_windowed_applied: bool,
     proxy: EventLoopProxy<UserEvent>,
     jobs_tx: std::sync::mpsc::Sender<JobResult>,
     jobs_rx: std::sync::mpsc::Receiver<JobResult>,
@@ -562,6 +566,7 @@ impl App {
             drag_last: None,
             last_activity: now,
             last_frame: now,
+            hud_fade: Duration::from_secs(u64::from(preferences.hud_fade_secs)),
             hud_alpha: 0.0,
             arrow_alpha: 0.0,
             hud_warmed: false,
@@ -595,6 +600,7 @@ impl App {
             quit_requested: false,
             startup_photo_ready: false,
             startup_photo_presented: false,
+            startup_windowed_applied: false,
             proxy,
             jobs_tx,
             jobs_rx,
@@ -1481,10 +1487,47 @@ impl App {
     }
 
     fn hud_target(&self) -> f32 {
-        if self.ui_hovered || self.dragging || self.last_activity.elapsed() < HUD_IDLE {
+        if self.ui_hovered || self.dragging || self.last_activity.elapsed() < self.hud_fade {
             1.0
         } else {
             0.0
+        }
+    }
+
+    /// Apply the windowed-backdrop style to the renderer for the current
+    /// window mode: windowed + solid black/white clears solid, everything
+    /// else (dimmed windowed, fullscreen) clears the solid and — in
+    /// fullscreen — restores the scrim alpha so returning from a solid
+    /// style brings dimming back.
+    fn apply_windowed_backdrop(&mut self) {
+        let windowed = self
+            .window
+            .as_ref()
+            .is_some_and(|window| window.fullscreen().is_none());
+        let solid = if windowed {
+            match self.preferences.windowed_backdrop {
+                WindowedBackdrop::Black => Some(wgpu::Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 1.0,
+                }),
+                WindowedBackdrop::White => Some(wgpu::Color {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                }),
+                WindowedBackdrop::Dimmed => None,
+            }
+        } else {
+            None
+        };
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_solid_backdrop(solid);
+            if !windowed {
+                renderer.set_backdrop_alpha(self.preferences.scrim_opacity);
+            }
         }
     }
 
@@ -1843,6 +1886,18 @@ impl App {
                 self.on_loader_event(event);
             }
         }
+
+        // Start-windowed: once the first photo has presented, shrink to a
+        // window sized around it — exactly once, so later navigation never
+        // re-triggers the switch.
+        if self.startup_photo_presented
+            && self.preferences.start_windowed
+            && !self.startup_windowed_applied
+            && self.camera.has_image()
+        {
+            self.switch_to_windowed();
+            self.startup_windowed_applied = true;
+        }
     }
 }
 
@@ -1927,7 +1982,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 log::debug!("cursor moved to {position:?}");
                 self.cursor = Some(position);
-                let hud_awake = self.last_activity.elapsed() < HUD_IDLE;
+                let hud_awake = self.last_activity.elapsed() < self.hud_fade;
                 if hud_awake || Self::cursor_wakes_hud(self.hud_anchor, position) {
                     self.record_activity();
                     self.hud_anchor = Some(position);
@@ -1984,7 +2039,9 @@ impl ApplicationHandler<UserEvent> for App {
                     && self.camera.has_image()
                 {
                     let factor = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => 1.18_f32.powf(y),
+                        MouseScrollDelta::LineDelta(_, y) => {
+                            1.18_f32.powf(y * self.preferences.wheel_zoom_speed)
+                        }
                         MouseScrollDelta::PixelDelta(position) => {
                             (position.y as f32 * 0.0025).exp()
                         }
@@ -2237,7 +2294,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
 
-        let hud_deadline = self.last_activity + HUD_IDLE;
+        let hud_deadline = self.last_activity + self.hud_fade;
         let help_deadline = self.show_help_until;
 
         let animating = self.camera.is_animating()

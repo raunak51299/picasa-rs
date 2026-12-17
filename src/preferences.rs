@@ -28,12 +28,49 @@ use crate::app::slideshow::{DEFAULT_INTERVAL, clamp_interval};
 pub const DEFAULT_SCRIM_OPACITY: f32 = 0.75;
 pub const DEFAULT_CONFIRM_DELETE: bool = true;
 
+/// Backdrop shown behind the photo in windowed mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowedBackdrop {
+    /// Translucent scrim over the desktop (the current behavior).
+    #[default]
+    Dimmed,
+    Black,
+    White,
+}
+
+impl WindowedBackdrop {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Dimmed => "dimmed",
+            Self::Black => "black",
+            Self::White => "white",
+        }
+    }
+
+    /// Parse `"dimmed"` / `"black"` / `"white"` (quoted or bare); unknown
+    /// values fall back to `Dimmed`.
+    pub fn parse(value: &str) -> Self {
+        let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+        match value {
+            "black" => Self::Black,
+            "white" => Self::White,
+            _ => Self::Dimmed,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
     pub slideshow_interval: Duration,
     pub scrim_opacity: f32,
     pub confirm_delete: bool,
     pub map_include_subfolders: bool,
+    pub show_filmstrip: bool,
+    pub hud_fade_secs: u32,
+    pub start_windowed: bool,
+    pub wheel_zoom_speed: f32,
+    pub windowed_backdrop: WindowedBackdrop,
+    pub filmstrip_thumb_scale: f32,
 }
 
 impl Default for Preferences {
@@ -43,6 +80,12 @@ impl Default for Preferences {
             scrim_opacity: DEFAULT_SCRIM_OPACITY,
             confirm_delete: DEFAULT_CONFIRM_DELETE,
             map_include_subfolders: false,
+            show_filmstrip: true,
+            hud_fade_secs: 3,
+            start_windowed: false,
+            wheel_zoom_speed: 1.0,
+            windowed_backdrop: WindowedBackdrop::Dimmed,
+            filmstrip_thumb_scale: 1.0,
         }
     }
 }
@@ -194,6 +237,64 @@ impl Preferences {
                         index + 1
                     ),
                 },
+                "show_filmstrip" => match value {
+                    "true" => preferences.show_filmstrip = true,
+                    "false" => preferences.show_filmstrip = false,
+                    _ => log::warn!(
+                        "preferences line {}: show_filmstrip must be true or false, skipping",
+                        index + 1
+                    ),
+                },
+                "hud_fade_secs" => {
+                    let secs: f64 = match value.parse::<f64>() {
+                        Ok(secs) if secs.is_finite() => secs,
+                        _ => {
+                            log::warn!(
+                                "preferences line {}: hud_fade_secs must be a finite number, skipping",
+                                index + 1
+                            );
+                            continue;
+                        }
+                    };
+                    preferences.hud_fade_secs = secs.clamp(1.0, 10.0) as u32;
+                }
+                "start_windowed" => match value {
+                    "true" => preferences.start_windowed = true,
+                    "false" => preferences.start_windowed = false,
+                    _ => log::warn!(
+                        "preferences line {}: start_windowed must be true or false, skipping",
+                        index + 1
+                    ),
+                },
+                "wheel_zoom_speed" => {
+                    let speed: f32 = match value.parse::<f32>() {
+                        Ok(speed) if speed.is_finite() => speed,
+                        _ => {
+                            log::warn!(
+                                "preferences line {}: wheel_zoom_speed must be a finite number, skipping",
+                                index + 1
+                            );
+                            continue;
+                        }
+                    };
+                    preferences.wheel_zoom_speed = speed.clamp(0.25, 3.0);
+                }
+                "windowed_backdrop" => {
+                    preferences.windowed_backdrop = WindowedBackdrop::parse(value);
+                }
+                "filmstrip_thumb_scale" => {
+                    let scale: f32 = match value.parse::<f32>() {
+                        Ok(scale) if scale.is_finite() => scale,
+                        _ => {
+                            log::warn!(
+                                "preferences line {}: filmstrip_thumb_scale must be a finite number, skipping",
+                                index + 1
+                            );
+                            continue;
+                        }
+                    };
+                    preferences.filmstrip_thumb_scale = scale.clamp(0.75, 1.75);
+                }
                 _ => {}
             }
         }
@@ -208,11 +309,23 @@ impl Preferences {
              slideshow_interval_secs = {}\n\
              scrim_opacity = {}\n\
              confirm_delete = {}\n\
-             map_include_subfolders = {}\n",
+             map_include_subfolders = {}\n\
+             show_filmstrip = {}\n\
+             hud_fade_secs = {}\n\
+             start_windowed = {}\n\
+             wheel_zoom_speed = {}\n\
+             windowed_backdrop = \"{}\"\n\
+             filmstrip_thumb_scale = {}\n",
             self.slideshow_interval.as_secs_f64(),
             self.scrim_opacity,
             self.confirm_delete,
-            self.map_include_subfolders
+            self.map_include_subfolders,
+            self.show_filmstrip,
+            self.hud_fade_secs,
+            self.start_windowed,
+            self.wheel_zoom_speed,
+            self.windowed_backdrop.as_str(),
+            self.filmstrip_thumb_scale
         )
     }
 
@@ -231,7 +344,7 @@ pub fn config_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_SCRIM_OPACITY, Preferences, temporary_path};
+    use super::{DEFAULT_SCRIM_OPACITY, Preferences, WindowedBackdrop, temporary_path};
     use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -363,6 +476,103 @@ confirm_delete = false
         .unwrap();
         assert!(!preferences.map_include_subfolders);
         assert_eq!(preferences.scrim_opacity, 0.5);
+    }
+
+    #[test]
+    fn expanded_preferences_parse_all_new_keys_and_round_trip() {
+        // Defaults preserve the pre-expansion behavior exactly.
+        let defaults = Preferences::parse("").unwrap();
+        assert!(defaults.show_filmstrip);
+        assert_eq!(defaults.hud_fade_secs, 3);
+        assert!(!defaults.start_windowed);
+        assert_eq!(defaults.wheel_zoom_speed, 1.0);
+        assert_eq!(defaults.windowed_backdrop, WindowedBackdrop::Dimmed);
+        assert_eq!(defaults.filmstrip_thumb_scale, 1.0);
+
+        let preferences = Preferences::parse(
+            "show_filmstrip = false\n\
+             hud_fade_secs = 5\n\
+             start_windowed = true\n\
+             wheel_zoom_speed = 1.75\n\
+             windowed_backdrop = \"white\"\n\
+             filmstrip_thumb_scale = 1.5\n",
+        )
+        .unwrap();
+        assert!(!preferences.show_filmstrip);
+        assert_eq!(preferences.hud_fade_secs, 5);
+        assert!(preferences.start_windowed);
+        assert_eq!(preferences.wheel_zoom_speed, 1.75);
+        assert_eq!(preferences.windowed_backdrop, WindowedBackdrop::White);
+        assert_eq!(preferences.filmstrip_thumb_scale, 1.5);
+        assert_eq!(
+            Preferences::parse(&preferences.to_toml()).unwrap(),
+            preferences
+        );
+    }
+
+    #[test]
+    fn expanded_preferences_are_clamped() {
+        assert_eq!(
+            Preferences::parse("hud_fade_secs = 0\n")
+                .unwrap()
+                .hud_fade_secs,
+            1
+        );
+        assert_eq!(
+            Preferences::parse("hud_fade_secs = 99\n")
+                .unwrap()
+                .hud_fade_secs,
+            10
+        );
+        assert_eq!(
+            Preferences::parse("hud_fade_secs = -1\n")
+                .unwrap()
+                .hud_fade_secs,
+            1
+        );
+        assert_eq!(
+            Preferences::parse("wheel_zoom_speed = 0.1\n")
+                .unwrap()
+                .wheel_zoom_speed,
+            0.25
+        );
+        assert_eq!(
+            Preferences::parse("wheel_zoom_speed = 9.0\n")
+                .unwrap()
+                .wheel_zoom_speed,
+            3.0
+        );
+        assert_eq!(
+            Preferences::parse("filmstrip_thumb_scale = 5.0\n")
+                .unwrap()
+                .filmstrip_thumb_scale,
+            1.75
+        );
+        assert_eq!(
+            Preferences::parse("filmstrip_thumb_scale = 0.1\n")
+                .unwrap()
+                .filmstrip_thumb_scale,
+            0.75
+        );
+    }
+
+    #[test]
+    fn unknown_windowed_backdrop_falls_back_to_dimmed() {
+        assert_eq!(
+            Preferences::parse("windowed_backdrop = \"purple\"\n")
+                .unwrap()
+                .windowed_backdrop,
+            WindowedBackdrop::Dimmed
+        );
+        assert_eq!(
+            Preferences::parse("windowed_backdrop = \"black\"\n")
+                .unwrap()
+                .windowed_backdrop,
+            WindowedBackdrop::Black
+        );
+        assert_eq!(WindowedBackdrop::Black.as_str(), "black");
+        assert_eq!(WindowedBackdrop::White.as_str(), "white");
+        assert_eq!(WindowedBackdrop::Dimmed.as_str(), "dimmed");
     }
 
     #[test]

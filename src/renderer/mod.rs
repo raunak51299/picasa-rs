@@ -134,6 +134,9 @@ pub struct Renderer {
     format: wgpu::TextureFormat,
     transparent: bool,
     backdrop_alpha: f64,
+    /// Solid clear color overriding the transparent/opaque backdrop when set
+    /// (windowed-mode solid black/white backdrop styles).
+    solid_backdrop: Option<wgpu::Color>,
     gamma_target: bool,
     max_texture_side: u32,
     quad: QuadPipelines,
@@ -310,6 +313,7 @@ impl Renderer {
             format,
             transparent,
             backdrop_alpha: DIM_BACKDROP_ALPHA,
+            solid_backdrop: None,
             gamma_target: !format.is_srgb(),
             max_texture_side,
             quad,
@@ -333,6 +337,11 @@ impl Renderer {
     /// Opacity of the desktop scrim behind the photo, from 0.0 to 1.0.
     pub fn set_backdrop_alpha(&mut self, alpha: f32) {
         self.backdrop_alpha = f64::from(alpha.clamp(0.0, 1.0));
+    }
+
+    /// Solid backdrop clear color, or `None` for the scrim/opaque branches.
+    pub fn set_solid_backdrop(&mut self, color: Option<wgpu::Color>) {
+        self.solid_backdrop = color;
     }
 
     /// Surface format egui draws into (for egui-wgpu paint callbacks
@@ -679,7 +688,9 @@ impl Renderer {
             self.quad.write_shadow(&self.queue, &shadow);
         }
 
-        let clear = if self.transparent {
+        let clear = if let Some(color) = self.solid_backdrop {
+            color
+        } else if self.transparent {
             wgpu::Color {
                 r: 0.0,
                 g: 0.0,

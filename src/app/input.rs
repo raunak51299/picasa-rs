@@ -821,12 +821,14 @@ impl App {
             UiAction::ResetPreferences => {
                 self.preferences = crate::preferences::Preferences::default();
                 self.slideshow_interval = self.preferences.slideshow_interval;
+                self.hud_fade = Duration::from_secs(u64::from(self.preferences.hud_fade_secs));
                 if let Some(show) = &mut self.slideshow {
                     show.set_interval(self.slideshow_interval, Instant::now());
                 }
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.set_backdrop_alpha(self.preferences.scrim_opacity);
                 }
+                self.apply_windowed_backdrop();
                 if let Some(state) = &mut self.map_state {
                     state.include_subfolders = self.preferences.map_include_subfolders;
                 }
@@ -956,7 +958,7 @@ impl App {
 
     /// Leave fullscreen and size a borderless, resizable window around the
     /// photo at its current on-screen size.
-    fn switch_to_windowed(&mut self) {
+    pub(super) fn switch_to_windowed(&mut self) {
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -1039,6 +1041,7 @@ impl App {
             deadline: Instant::now() + Duration::from_millis(350),
             presented: false,
         });
+        self.apply_windowed_backdrop();
         self.record_activity();
         window.request_redraw();
     }
@@ -1081,6 +1084,7 @@ impl App {
             window.focus_window();
         }
         self.pending_show = if visible { pending } else { None };
+        self.apply_windowed_backdrop();
         self.record_activity();
         window.request_redraw();
     }
