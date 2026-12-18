@@ -1,7 +1,7 @@
 # picasa-rs
 
 <p align="center">
-  <img src="docs/images/viewer.png" alt="picasa-rs showing a sunset pier photo fullscreen over the dimmed desktop visible in the margins, with the control bar and filmstrip" width="900">
+  <img src="docs/images/viewer.png" alt="picasa-rs showing a 3D tropical island wallpaper photo fullscreen over the dimmed desktop visible in the margins, with the control bar and filmstrip" width="900">
 </p>
 
 A fast, minimal photo viewer for Windows, inspired by the classic Picasa
