@@ -50,7 +50,10 @@ fn windowed_frame_size(photo: Vec2, monitor: Option<(u32, u32)>) -> (u32, u32) {
     width *= scale;
     height *= scale;
 
-    (width.round().max(1.0) as u32, height.round().max(1.0) as u32)
+    (
+        width.round().max(1.0) as u32,
+        height.round().max(1.0) as u32,
+    )
 }
 
 /// Windowed frame for a launch, computed before any decode: the size the
@@ -1266,10 +1269,8 @@ mod tests {
         // No readable photo: the plain 1280x800 frame.
         assert_eq!(launch_windowed_size(None, (1920, 1080)), (1280, 800));
         // A real 2x2 PNG probes to the HUD minimum frame.
-        let directory = std::env::temp_dir().join(format!(
-            "picasa-rs-launch-windowed-{}",
-            std::process::id()
-        ));
+        let directory =
+            std::env::temp_dir().join(format!("picasa-rs-launch-windowed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("tiny.png");
