@@ -823,6 +823,13 @@ impl App {
                                         let response = response
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text("Close settings (Esc)");
+                                        response.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Button,
+                                                ui.is_enabled(),
+                                                "Close settings (Esc)",
+                                            )
+                                        });
                                         let color = if response.hovered() {
                                             egui::Color32::from_gray(235)
                                         } else {
@@ -893,14 +900,7 @@ impl App {
                                         self.save_preferences_async();
                                     }
                                     ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(26.0);
-                                        ui.label(
-                                            egui::RichText::new("Applies on next launch")
-                                                .size(10.0)
-                                                .color(egui::Color32::from_gray(145)),
-                                        );
-                                    });
+                                    checkbox_helper(ui, "Applies on next launch");
                                     ui.add_space(8.0);
                                     let mut secs = self.slideshow_interval.as_secs();
                                     setting_row(ui, "Slideshow interval", |ui| {
@@ -1307,17 +1307,7 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let response = ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Reset to defaults")
-                                                    .size(11.0)
-                                                    .color(egui::Color32::from_gray(150)),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("Restore all settings to their defaults");
-                                    if response.clicked() {
+                                    if ghost_button(ui, "Reset to defaults").clicked() {
                                         actions.push(UiAction::ResetPreferences);
                                     }
                                 },
@@ -1936,24 +1926,61 @@ fn section_label(ui: &mut egui::Ui, label: &str) {
     );
 }
 
+/// Dimmed helper line aligned with the text of the checkbox above it.
+fn checkbox_helper(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let indent = ui.spacing().icon_width + ui.spacing().icon_spacing;
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        ui.label(
+            egui::RichText::new(text)
+                .size(10.0)
+                .color(egui::Color32::from_gray(145)),
+        )
+    })
+    .inner
+}
+
+/// Borderless quiet text button that brightens on hover; used for Reset.
+fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(11.0),
+        egui::Color32::PLACEHOLDER,
+    );
+    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
+    let color = if response.hovered() || response.is_pointer_button_down_on() {
+        egui::Color32::from_gray(235)
+    } else {
+        egui::Color32::from_gray(150)
+    };
+    ui.painter().galley(rect.min, galley, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Restore all settings to their defaults")
+}
+
 /// Parse the seconds field when it still carries the displayed " s" suffix.
 fn parse_seconds(text: &str) -> Option<f64> {
-    text.trim()
+    let text = text.trim();
+    let text = text
         .strip_suffix('s')
-        .unwrap_or(text.trim())
-        .trim()
-        .parse()
-        .ok()
+        .or_else(|| text.strip_suffix('S'))
+        .unwrap_or(text)
+        .trim();
+    text.parse().ok()
 }
 
 /// Parse the zoom-speed field when it still carries the displayed "×" suffix.
 fn parse_multiplier(text: &str) -> Option<f64> {
-    text.trim()
+    let text = text.trim();
+    let text = text
         .strip_suffix('×')
-        .unwrap_or(text.trim())
-        .trim()
-        .parse()
-        .ok()
+        .or_else(|| text.strip_suffix('x'))
+        .or_else(|| text.strip_suffix('X'))
+        .unwrap_or(text)
+        .trim();
+    text.parse().ok()
 }
 
 /// Parse a percent field shown in whole percent ("100%" → 100).
@@ -2106,6 +2133,68 @@ mod tests {
 
     #[test]
     fn setting_rows_share_a_fixed_label_column_and_fill_the_width() {
+        fn render(width: f32) -> (Vec<egui::Rect>, f32) {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut rows: Vec<egui::Rect> = Vec::new();
+            let mut content_width = 0.0;
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                        ui.set_min_width(width);
+                        ui.set_max_width(width);
+                        let mut secs = 4u64;
+                        setting_row(ui, "Slideshow interval", |ui| {
+                            let response =
+                                ui.add(egui::Slider::new(&mut secs, 2..=30).suffix(" s"));
+                            rows.push(response.rect);
+                            response
+                        });
+                        let mut zoom = 1.0f32;
+                        setting_row(
+                            ui,
+                            "A label long enough that it must be truncated in the column",
+                            |ui| {
+                                let response = ui.add(
+                                    egui::Slider::new(&mut zoom, 0.25..=3.0)
+                                        .custom_formatter(|value, _| format!("{:.2}×", value)),
+                                );
+                                rows.push(response.rect);
+                                response
+                            },
+                        );
+                        content_width = ui.min_rect().width();
+                    });
+            });
+            output.textures_delta.clear();
+            (rows, content_width)
+        }
+
+        for width in [320.0, 360.0] {
+            let (rows, content_width) = render(width);
+            assert_eq!(rows.len(), 2);
+            // Same label column and value-box column: the control rect starts
+            // and ends at the same x on both rows, even with an oversized label.
+            assert!((rows[0].left() - rows[1].left()).abs() < 0.01, "{rows:?}");
+            assert!((rows[0].right() - rows[1].right()).abs() < 0.01, "{rows:?}");
+            assert!(rows[0].left() >= 138.0, "{rows:?}");
+            assert!(rows[0].width() >= 160.0, "{rows:?}");
+            assert!(
+                content_width <= width + 0.01,
+                "content width {content_width} at {width}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_launch_helper_aligns_with_checkbox_text() {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -2114,59 +2203,41 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut rows: Vec<egui::Rect> = Vec::new();
-        let mut content_width = 0.0;
+        let mut checked = false;
+        let mut text_left = 0.0;
+        let mut helper_left = 0.0;
         let mut output = ctx.run_ui(input, |ui| {
-            egui::Frame::NONE
-                .inner_margin(egui::Margin::same(18))
-                .show(ui, |ui| {
-                    ui.set_min_width(320.0);
-                    ui.set_max_width(320.0);
-                    let mut secs = 4u64;
-                    setting_row(ui, "Slideshow interval", |ui| {
-                        let response = ui.add(egui::Slider::new(&mut secs, 2..=30).suffix(" s"));
-                        rows.push(response.rect);
-                        response
-                    });
-                    let mut zoom = 1.0f32;
-                    setting_row(
-                        ui,
-                        "A label long enough that it must be truncated in the column",
-                        |ui| {
-                            let response = ui.add(
-                                egui::Slider::new(&mut zoom, 0.25..=3.0)
-                                    .custom_formatter(|value, _| format!("{:.2}×", value)),
-                            );
-                            rows.push(response.rect);
-                            response
-                        },
-                    );
-                    content_width = ui.min_rect().width();
-                });
+            let response = ui.checkbox(&mut checked, "Start in windowed mode");
+            text_left = response.rect.left() + ui.spacing().icon_width + ui.spacing().icon_spacing;
+            helper_left = checkbox_helper(ui, "Applies on next launch").rect.left();
         });
         output.textures_delta.clear();
-        assert_eq!(rows.len(), 2);
-        // Same label column and value-box column: the control rect starts and
-        // ends at the same x on both rows, even with an oversized label.
-        assert!((rows[0].left() - rows[1].left()).abs() < 0.01, "{rows:?}");
-        assert!((rows[0].right() - rows[1].right()).abs() < 0.01, "{rows:?}");
-        assert!(rows[0].left() >= 138.0, "{rows:?}");
-        assert!(rows[0].width() >= 160.0, "{rows:?}");
-        assert!(content_width <= 320.01, "content width {content_width}");
+        assert!(
+            (text_left - helper_left).abs() < 0.01,
+            "checkbox text at {text_left}, helper at {helper_left}"
+        );
     }
 
     #[test]
     fn value_box_parsers_round_trip_displayed_units() {
         assert_eq!(parse_seconds("5 s"), Some(5.0));
+        assert_eq!(parse_seconds(" 5 s "), Some(5.0));
+        assert_eq!(parse_seconds("5s"), Some(5.0));
+        assert_eq!(parse_seconds("5 S"), Some(5.0));
         assert_eq!(parse_seconds("4"), Some(4.0));
         assert_eq!(parse_seconds("bogus"), None);
         assert_eq!(parse_percent_fraction("75%"), Some(0.75));
+        assert_eq!(parse_percent_fraction(" 75% "), Some(0.75));
+        assert_eq!(parse_percent_fraction("75 %"), Some(0.75));
         assert_eq!(parse_percent_fraction("75"), Some(0.75));
         assert_eq!(parse_percent_fraction("bogus"), None);
         assert_eq!(parse_percent("100%"), Some(100.0));
         assert_eq!(parse_percent("100"), Some(100.0));
         assert_eq!(parse_percent("bogus"), None);
         assert_eq!(parse_multiplier("1.25×"), Some(1.25));
+        assert_eq!(parse_multiplier(" 1.25× "), Some(1.25));
+        assert_eq!(parse_multiplier("1.25x"), Some(1.25));
+        assert_eq!(parse_multiplier("1.25 X"), Some(1.25));
         assert_eq!(parse_multiplier("0.75"), Some(0.75));
         assert_eq!(parse_multiplier("bogus"), None);
     }

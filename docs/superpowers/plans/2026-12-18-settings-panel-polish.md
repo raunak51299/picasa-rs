@@ -81,7 +81,7 @@ git commit -m "feat(settings): rename and regroup panel controls"
 
 **Interfaces:**
 - Consumes: final control order and copy from Task 1.
-- Produces: `fn setting_row(ui: &mut egui::Ui, label: &str, control: impl FnOnce(&mut egui::Ui))` and `fn section_label(ui: &mut egui::Ui, label: &str)` in `ui.rs`.
+- Produces: `fn setting_row(ui: &mut egui::Ui, label: &str, control: impl FnOnce(&mut egui::Ui) -> egui::Response)`, `fn section_label(ui: &mut egui::Ui, label: &str)`, `fn checkbox_helper(ui: &mut egui::Ui, text: &str) -> egui::Response` and `fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response` in `ui.rs`.
 
 - [x] **Step 1: Add the two layout helpers**
 
@@ -94,7 +94,7 @@ git commit -m "feat(settings): rename and regroup panel controls"
 - Wrap every slider in `setting_row`; keep toggles as `ui.checkbox`.
 - Appearance gets `section_label("Backdrop")` and `section_label("Overlay")`; Preferences stays unlabeled blocks (toggles, then sliders).
 - Panel frame inner margin 16 → 18; set `ui.spacing_mut().item_spacing.y = 9.0` inside the frame; keep 8 pt between blocks.
-- Indent the Start-in-windowed helper 26 pt (`ui.horizontal` + `add_space(26.0)`), keep gray 145 and 10 pt.
+- Indent the Start-in-windowed helper to the checkbox text offset (`ui.spacing().icon_width + ui.spacing().icon_spacing`, 18 pt with defaults), keep gray 145 and 10 pt.
 - Header: replace the text Close with a borderless painted × (22×22 hit area, 16 pt, gray 150, hover gray 235) with tooltip "Close settings (Esc)". Panel anchor `(-18, 48)` → `(-18, 56)`.
 - Reset: right-aligned borderless 11 pt text, gray 150, below the divider, tooltip "Restore all settings to their defaults"; same `UiAction::ResetPreferences`.
 
