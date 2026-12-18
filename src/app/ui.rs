@@ -799,15 +799,16 @@ impl App {
 
         if self.show_settings {
             egui::Area::new(egui::Id::unique("settings-panel"))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 48.0))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 56.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
                         .fill(egui::Color32::from_black_alpha(242))
                         .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(24)))
                         .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::same(16))
+                        .inner_margin(egui::Margin::same(18))
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 9.0;
                             ui.set_min_width(320.0);
                             ui.set_max_width(360.0);
                             ui.horizontal(|ui| {
@@ -815,7 +816,26 @@ impl App {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if small_button(ui, "Close").clicked() {
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(22.0, 22.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let response = response
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Close settings (Esc)");
+                                        let color = if response.hovered() {
+                                            egui::Color32::from_gray(235)
+                                        } else {
+                                            egui::Color32::from_gray(150)
+                                        };
+                                        ui.painter().text(
+                                            rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "×",
+                                            egui::FontId::proportional(16.0),
+                                            color,
+                                        );
+                                        if response.clicked() {
                                             actions.push(UiAction::ToggleSettings);
                                         }
                                     },
@@ -873,64 +893,81 @@ impl App {
                                         self.save_preferences_async();
                                     }
                                     ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new("Applies on next launch")
-                                            .size(10.0)
-                                            .color(egui::Color32::from_gray(145)),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(26.0);
+                                        ui.label(
+                                            egui::RichText::new("Applies on next launch")
+                                                .size(10.0)
+                                                .color(egui::Color32::from_gray(145)),
+                                        );
+                                    });
                                     ui.add_space(8.0);
                                     let mut secs = self.slideshow_interval.as_secs();
-                                    let response = ui.add(
-                                        egui::Slider::new(&mut secs, 2..=30)
-                                            .text("Slideshow interval")
-                                            .suffix(" s"),
-                                    );
-                                    if response.changed() {
-                                        self.slideshow_interval = Duration::from_secs(secs);
-                                        if let Some(show) = &mut self.slideshow {
-                                            show.set_interval(
-                                                self.slideshow_interval,
-                                                Instant::now(),
-                                            );
+                                    setting_row(ui, "Slideshow interval", |ui| {
+                                        let response = ui.add(
+                                            egui::Slider::new(&mut secs, 2..=30)
+                                                .suffix(" s")
+                                                .custom_parser(parse_seconds),
+                                        );
+                                        if response.changed() {
+                                            self.slideshow_interval =
+                                                Duration::from_secs(secs);
+                                            if let Some(show) = &mut self.slideshow {
+                                                show.set_interval(
+                                                    self.slideshow_interval,
+                                                    Instant::now(),
+                                                );
+                                            }
+                                            self.preferences.slideshow_interval =
+                                                self.slideshow_interval;
                                         }
-                                        self.preferences.slideshow_interval =
-                                            self.slideshow_interval;
-                                    }
-                                    if response.drag_stopped() {
-                                        self.save_preferences_async();
-                                    }
+                                        if response.drag_stopped() {
+                                            self.save_preferences_async();
+                                        }
+                                        response
+                                    });
                                     ui.add_space(8.0);
                                     let mut wheel_zoom_speed = self.preferences.wheel_zoom_speed;
-                                    let response = ui.add(
-                                        egui::Slider::new(&mut wheel_zoom_speed, 0.25..=3.0)
-                                            .text("Scroll zoom speed")
-                                            .custom_formatter(|value, _| format!("{:.2}×", value)),
-                                    );
-                                    if response.changed() {
-                                        self.preferences.wheel_zoom_speed = wheel_zoom_speed;
-                                    }
-                                    if response.drag_stopped() {
-                                        self.save_preferences_async();
-                                    }
+                                    setting_row(ui, "Scroll zoom speed", |ui| {
+                                        let response = ui.add(
+                                            egui::Slider::new(&mut wheel_zoom_speed, 0.25..=3.0)
+                                                .custom_formatter(|value, _| {
+                                                    format!("{:.2}×", value)
+                                                })
+                                                .custom_parser(parse_multiplier),
+                                        );
+                                        if response.changed() {
+                                            self.preferences.wheel_zoom_speed =
+                                                wheel_zoom_speed;
+                                        }
+                                        if response.drag_stopped() {
+                                            self.save_preferences_async();
+                                        }
+                                        response
+                                    });
                                 }
                                 SettingsTab::Appearance => {
+                                    section_label(ui, "Backdrop");
                                     let mut opacity = self.preferences.scrim_opacity;
-                                    let response = ui.add(
-                                        egui::Slider::new(&mut opacity, 0.0..=1.0)
-                                            .text("Backdrop dimming")
-                                            .custom_formatter(|value, _| {
-                                                format!("{:.0}%", value * 100.0)
-                                            }),
-                                    );
-                                    if response.changed() {
-                                        self.preferences.scrim_opacity = opacity;
-                                        if let Some(renderer) = self.renderer.as_mut() {
-                                            renderer.set_backdrop_alpha(opacity);
+                                    setting_row(ui, "Backdrop dimming", |ui| {
+                                        let response = ui.add(
+                                            egui::Slider::new(&mut opacity, 0.0..=1.0)
+                                                .custom_formatter(|value, _| {
+                                                    format!("{:.0}%", value * 100.0)
+                                                })
+                                                .custom_parser(parse_percent_fraction),
+                                        );
+                                        if response.changed() {
+                                            self.preferences.scrim_opacity = opacity;
+                                            if let Some(renderer) = self.renderer.as_mut() {
+                                                renderer.set_backdrop_alpha(opacity);
+                                            }
                                         }
-                                    }
-                                    if response.drag_stopped() {
-                                        self.save_preferences_async();
-                                    }
+                                        if response.drag_stopped() {
+                                            self.save_preferences_async();
+                                        }
+                                        response
+                                    });
                                     ui.add_space(6.0);
                                     ui.label(
                                         egui::RichText::new(
@@ -961,7 +998,7 @@ impl App {
                                             }
                                         }
                                     });
-                                    ui.add_space(8.0);
+                                    section_label(ui, "Overlay");
                                     let mut show_filmstrip = self.preferences.show_filmstrip;
                                     if ui.checkbox(&mut show_filmstrip, "Show filmstrip").changed()
                                     {
@@ -970,34 +1007,42 @@ impl App {
                                     }
                                     ui.add_space(8.0);
                                     let mut hud_fade_secs = self.preferences.hud_fade_secs;
-                                    let response = ui.add(
-                                        egui::Slider::new(&mut hud_fade_secs, 1..=10)
-                                            .text("Overlay fade-out")
-                                            .suffix(" s"),
-                                    );
-                                    if response.changed() {
-                                        self.preferences.hud_fade_secs = hud_fade_secs;
-                                        self.hud_fade =
-                                            Duration::from_secs(u64::from(hud_fade_secs));
-                                    }
-                                    if response.drag_stopped() {
-                                        self.save_preferences_async();
-                                    }
+                                    setting_row(ui, "Overlay fade-out", |ui| {
+                                        let response = ui.add(
+                                            egui::Slider::new(&mut hud_fade_secs, 1..=10)
+                                                .suffix(" s")
+                                                .custom_parser(parse_seconds),
+                                        );
+                                        if response.changed() {
+                                            self.preferences.hud_fade_secs = hud_fade_secs;
+                                            self.hud_fade =
+                                                Duration::from_secs(u64::from(hud_fade_secs));
+                                        }
+                                        if response.drag_stopped() {
+                                            self.save_preferences_async();
+                                        }
+                                        response
+                                    });
                                     ui.add_space(8.0);
                                     let mut filmstrip_pct =
                                         self.preferences.filmstrip_thumb_scale * 100.0;
-                                    let response = ui.add(
-                                        egui::Slider::new(&mut filmstrip_pct, 75.0..=175.0)
-                                            .text("Filmstrip size")
-                                            .custom_formatter(|value, _| format!("{:.0}%", value)),
-                                    );
-                                    if response.changed() {
-                                        self.preferences.filmstrip_thumb_scale =
-                                            filmstrip_pct / 100.0;
-                                    }
-                                    if response.drag_stopped() {
-                                        self.save_preferences_async();
-                                    }
+                                    setting_row(ui, "Filmstrip size", |ui| {
+                                        let response = ui.add(
+                                            egui::Slider::new(&mut filmstrip_pct, 75.0..=175.0)
+                                                .custom_formatter(|value, _| {
+                                                    format!("{:.0}%", value)
+                                                })
+                                                .custom_parser(parse_percent),
+                                        );
+                                        if response.changed() {
+                                            self.preferences.filmstrip_thumb_scale =
+                                                filmstrip_pct / 100.0;
+                                        }
+                                        if response.drag_stopped() {
+                                            self.save_preferences_async();
+                                        }
+                                        response
+                                    });
                                     ui.add_space(6.0);
                                     ui.label(
                                         egui::RichText::new(
@@ -1259,9 +1304,24 @@ impl App {
                             }
                             ui.add_space(10.0);
                             ui.separator();
-                            if small_button(ui, "Reset to defaults").clicked() {
-                                actions.push(UiAction::ResetPreferences);
-                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let response = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Reset to defaults")
+                                                    .size(11.0)
+                                                    .color(egui::Color32::from_gray(150)),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Restore all settings to their defaults");
+                                    if response.clicked() {
+                                        actions.push(UiAction::ResetPreferences);
+                                    }
+                                },
+                            );
                         });
                 });
         }
@@ -1830,6 +1890,83 @@ fn small_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
+/// Horizontal settings row: a fixed-width label column on the left and the
+/// control on the right. Slider rows share one value-box width so their
+/// tracks line up across rows.
+fn setting_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    control: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) {
+    const LABEL_WIDTH: f32 = 138.0;
+    const VALUE_WIDTH: f32 = 60.0;
+    ui.horizontal(|ui| {
+        let label_response = ui
+            .allocate_ui_with_layout(
+                egui::vec2(LABEL_WIDTH, ui.spacing().interact_size.y),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(LABEL_WIDTH);
+                    ui.add(egui::Label::new(egui::RichText::new(label).size(12.0)).truncate())
+                },
+            )
+            .inner;
+        let control_width = ui.available_width();
+        ui.spacing_mut().interact_size.x = VALUE_WIDTH;
+        ui.spacing_mut().slider_width =
+            (control_width - VALUE_WIDTH - ui.spacing().item_spacing.x).max(40.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(control_width, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let response = control(ui);
+                let _ = response.labelled_by(label_response.id);
+            },
+        );
+    });
+}
+
+/// Dimmed uppercase heading above a group of related settings.
+fn section_label(ui: &mut egui::Ui, label: &str) {
+    ui.add_space(10.0);
+    ui.label(
+        egui::RichText::new(label.to_uppercase())
+            .size(10.0)
+            .color(egui::Color32::from_gray(140)),
+    );
+}
+
+/// Parse the seconds field when it still carries the displayed " s" suffix.
+fn parse_seconds(text: &str) -> Option<f64> {
+    text.trim()
+        .strip_suffix('s')
+        .unwrap_or(text.trim())
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Parse the zoom-speed field when it still carries the displayed "×" suffix.
+fn parse_multiplier(text: &str) -> Option<f64> {
+    text.trim()
+        .strip_suffix('×')
+        .unwrap_or(text.trim())
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Parse a percent field shown in whole percent ("100%" → 100).
+fn parse_percent(text: &str) -> Option<f64> {
+    let text = text.trim();
+    text.strip_suffix('%').unwrap_or(text).trim().parse().ok()
+}
+
+/// Parse a percent field for a 0..=1 value ("75%" → 0.75).
+fn parse_percent_fraction(text: &str) -> Option<f64> {
+    parse_percent(text).map(|percent| percent / 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1965,5 +2102,72 @@ mod tests {
         for screen_height in [200.0, 300.0, 480.0, 1080.0] {
             assert!(info_panel_scroll_height(screen_height) < info_panel_height(screen_height));
         }
+    }
+
+    #[test]
+    fn setting_rows_share_a_fixed_label_column_and_fill_the_width() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut rows: Vec<egui::Rect> = Vec::new();
+        let mut content_width = 0.0;
+        let mut output = ctx.run_ui(input, |ui| {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_min_width(320.0);
+                    ui.set_max_width(320.0);
+                    let mut secs = 4u64;
+                    setting_row(ui, "Slideshow interval", |ui| {
+                        let response = ui.add(egui::Slider::new(&mut secs, 2..=30).suffix(" s"));
+                        rows.push(response.rect);
+                        response
+                    });
+                    let mut zoom = 1.0f32;
+                    setting_row(
+                        ui,
+                        "A label long enough that it must be truncated in the column",
+                        |ui| {
+                            let response = ui.add(
+                                egui::Slider::new(&mut zoom, 0.25..=3.0)
+                                    .custom_formatter(|value, _| format!("{:.2}×", value)),
+                            );
+                            rows.push(response.rect);
+                            response
+                        },
+                    );
+                    content_width = ui.min_rect().width();
+                });
+        });
+        output.textures_delta.clear();
+        assert_eq!(rows.len(), 2);
+        // Same label column and value-box column: the control rect starts and
+        // ends at the same x on both rows, even with an oversized label.
+        assert!((rows[0].left() - rows[1].left()).abs() < 0.01, "{rows:?}");
+        assert!((rows[0].right() - rows[1].right()).abs() < 0.01, "{rows:?}");
+        assert!(rows[0].left() >= 138.0, "{rows:?}");
+        assert!(rows[0].width() >= 160.0, "{rows:?}");
+        assert!(content_width <= 320.01, "content width {content_width}");
+    }
+
+    #[test]
+    fn value_box_parsers_round_trip_displayed_units() {
+        assert_eq!(parse_seconds("5 s"), Some(5.0));
+        assert_eq!(parse_seconds("4"), Some(4.0));
+        assert_eq!(parse_seconds("bogus"), None);
+        assert_eq!(parse_percent_fraction("75%"), Some(0.75));
+        assert_eq!(parse_percent_fraction("75"), Some(0.75));
+        assert_eq!(parse_percent_fraction("bogus"), None);
+        assert_eq!(parse_percent("100%"), Some(100.0));
+        assert_eq!(parse_percent("100"), Some(100.0));
+        assert_eq!(parse_percent("bogus"), None);
+        assert_eq!(parse_multiplier("1.25×"), Some(1.25));
+        assert_eq!(parse_multiplier("0.75"), Some(0.75));
+        assert_eq!(parse_multiplier("bogus"), None);
     }
 }
