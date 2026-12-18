@@ -83,7 +83,7 @@ git commit -m "feat(settings): rename and regroup panel controls"
 - Consumes: final control order and copy from Task 1.
 - Produces: `fn setting_row(ui: &mut egui::Ui, label: &str, control: impl FnOnce(&mut egui::Ui) -> egui::Response)`, `fn section_label(ui: &mut egui::Ui, label: &str)`, `fn checkbox_helper(ui: &mut egui::Ui, text: &str) -> egui::Response` and `fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response` in `ui.rs`.
 
-- [x] **Step 1: Add the two layout helpers**
+- [x] **Step 1: Add the layout and chrome helpers**
 
 `setting_row`: one horizontal row, label in a fixed-width left column (138 pt) at 12 pt, control filling the right side. Set `ui.spacing_mut().slider_width` inside the control so the track fills the remaining width minus the value box.
 

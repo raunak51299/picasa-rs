@@ -1947,13 +1947,19 @@ fn ghost_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         egui::FontId::proportional(11.0),
         egui::Color32::PLACEHOLDER,
     );
-    let (rect, response) = ui.allocate_exact_size(galley.size(), egui::Sense::click());
+    let height = ui.spacing().interact_size.y.max(galley.size().y);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(galley.size().x, height), egui::Sense::click());
     let color = if response.hovered() || response.is_pointer_button_down_on() {
         egui::Color32::from_gray(235)
     } else {
         egui::Color32::from_gray(150)
     };
-    ui.painter().galley(rect.min, galley, color);
+    ui.painter().galley(
+        egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
