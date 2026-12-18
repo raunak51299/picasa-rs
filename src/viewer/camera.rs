@@ -404,6 +404,38 @@ mod tests {
     }
 
     #[test]
+    fn contains_screen_point_tracks_the_fitted_photo() {
+        let camera = camera(); // 1200x900 viewport, 1000x800 image at fit 0.9
+        assert!(camera.contains_screen_point(Vec2::new(600.0, 450.0)));
+        assert!(camera.contains_screen_point(Vec2::new(200.0, 450.0)));
+        assert!(!camera.contains_screen_point(Vec2::new(100.0, 450.0)));
+        assert!(!camera.contains_screen_point(Vec2::new(600.0, 50.0)));
+    }
+
+    #[test]
+    fn contains_screen_point_respects_rotation_pan_and_zoom() {
+        // Rotated 90°: (260, 650) is inside the unrotated bounds but
+        // outside the rotated photo; (800, 790) is inside the rotated one.
+        let mut rotated = camera();
+        rotated.set_rotation(FRAC_PI_2);
+        assert!(rotated.contains_screen_point(Vec2::new(800.0, 790.0)));
+        assert!(!rotated.contains_screen_point(Vec2::new(260.0, 650.0)));
+
+        // Panned by (120, 60): the old left-edge point falls off the
+        // photo, the new centre is on it.
+        let mut panned = camera();
+        panned.pan_by(Vec2::new(120.0, 60.0));
+        assert!(panned.contains_screen_point(Vec2::new(720.0, 510.0)));
+        assert!(!panned.contains_screen_point(Vec2::new(200.0, 450.0)));
+
+        // Zoomed 2x past fit: a point outside the fitted photo is on it.
+        let mut zoomed = camera();
+        zoomed.set_target_scale_at(zoomed.target_scale * 2.0, Vec2::new(600.0, 450.0));
+        settle(&mut zoomed);
+        assert!(zoomed.contains_screen_point(Vec2::new(100.0, 450.0)));
+    }
+
+    #[test]
     fn pan_at_fit_size_moves_the_image() {
         // Picasa-style: a fitted photo can be dragged anywhere, not only
         // once it is zoomed in past the viewport size.

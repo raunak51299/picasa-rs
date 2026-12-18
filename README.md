@@ -85,6 +85,7 @@ keyboard-first:
 | Drag | Pan — this also works at fit size, like in Picasa |
 | Double-click, `1`, or `0` | Toggle fit ↔ actual pixels (1:1), or reset the view |
 | `R` / `L` | Rotate the view 90° (this session only — files are never rewritten) |
+| Right-click the photo | Windows file context menu for that photo (Open with, Print, Properties, installed shell actions; the classic menu, as in Explorer's "Show more options") |
 
 ### Panels and actions
 

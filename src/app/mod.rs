@@ -449,6 +449,10 @@ pub struct App {
     drag_hover: bool,
     modifiers: ModifiersState,
     last_click: Option<(Instant, PhysicalPosition<f64>)>,
+    /// Set on right-button press when the photo context menu is eligible;
+    /// consumed on the matching release, which is when the menu shows
+    /// (tracking on button-down would be cancelled by the button-up).
+    secondary_armed: bool,
     quit_requested: bool,
     startup_photo_ready: bool,
     startup_photo_presented: bool,
@@ -690,6 +694,7 @@ impl App {
             drag_hover: false,
             modifiers: ModifiersState::empty(),
             last_click: None,
+            secondary_armed: false,
             quit_requested: false,
             startup_photo_ready: false,
             startup_photo_presented: false,
@@ -2183,6 +2188,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cursor = None;
                 self.dragging = false;
                 self.drag_last = None;
+                self.secondary_armed = false;
                 let was_resize_cursor = self.resize_cursor.take().is_some();
                 self.ui_hovered = false;
                 if let Some(window) = &self.window {
@@ -2250,6 +2256,13 @@ impl ApplicationHandler<UserEvent> for App {
                                 window.set_cursor(CursorIcon::Default);
                             }
                         }
+                    }
+                } else if button == MouseButton::Right {
+                    match state {
+                        ElementState::Pressed => {
+                            self.handle_secondary_press(response.consumed);
+                        }
+                        ElementState::Released => self.handle_secondary_release(),
                     }
                 }
             }

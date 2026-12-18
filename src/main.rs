@@ -13,6 +13,7 @@
 
 mod animation;
 mod app;
+mod context_menu;
 mod delete;
 mod info;
 mod loader;
@@ -200,9 +201,25 @@ fn run() -> Result<()> {
     let mut app = app::App::new(initial.path, initial.listing, proxy)?;
     log::info!("startup[{:.1}ms]: app state ready", startup_ms());
 
+    // OLE on the UI thread: the shell context menu's Cut/Copy/Print verbs
+    // need it (plain COM init is not enough). winit also initializes OLE
+    // for drag-and-drop; a second init just bumps the refcount (`S_FALSE`
+    // is success), paired with the uninit after `run_app`.
+    #[cfg(windows)]
+    let ole_initialized = unsafe { windows::Win32::System::Ole::OleInitialize(None) }.is_ok();
+    #[cfg(windows)]
+    if !ole_initialized {
+        log::warn!("OleInitialize failed; shell context menu actions may be limited");
+    }
+
     event_loop
         .run_app(&mut app)
         .context("the window event loop terminated with an error")?;
+
+    #[cfg(windows)]
+    if ole_initialized {
+        unsafe { windows::Win32::System::Ole::OleUninitialize() };
+    }
 
     Ok(())
 }

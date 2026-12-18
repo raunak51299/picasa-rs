@@ -74,6 +74,41 @@ pub(super) fn launch_windowed_size(path: Option<&Path>, monitor: (u32, u32)) -> 
     windowed_frame_size(photo, Some(monitor))
 }
 
+/// Whether a right press should open the Windows file context menu for the
+/// current photo: the press must not have been consumed by egui (HUD,
+/// filmstrip, arrows, title bar, panels/dialogs), the viewer must be in
+/// Photo mode with a loaded photo, the point must land on the oriented
+/// photo bounds, and no delete confirmation may be pending. Pure so the
+/// policy is unit-testable without a window or GPU.
+pub(super) fn photo_context_menu_eligible(
+    consumed: bool,
+    view_mode: ViewMode,
+    has_current_path: bool,
+    has_image: bool,
+    point_inside_photo: bool,
+    pending_delete: bool,
+) -> bool {
+    !consumed
+        && view_mode == ViewMode::Photo
+        && has_current_path
+        && has_image
+        && point_inside_photo
+        && !pending_delete
+}
+
+#[cfg(windows)]
+fn window_hwnd(window: &winit::window::Window) -> isize {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        win32.hwnd.get()
+    } else {
+        0
+    }
+}
+
 /// Intercept `SC_MAXIMIZE` so going fullscreen skips the OS maximize
 /// animation, which stretches a snapshot of the windowed surface
 /// non-uniformly (caption bar included) to the maximized rect for a
@@ -161,9 +196,19 @@ unsafe extern "system" fn maximize_subclass_proc(
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, DefWindowProcW, GetSystemMetrics, GetWindowRect, PostMessageW, SM_CXEDGE,
-        SM_CXSIZE, SM_CYCAPTION, SM_CYSIZEFRAME, WM_NCLBUTTONDBLCLK, WM_NULL, WM_SYSCOMMAND,
-        WNDPROC,
+        SM_CXSIZE, SM_CYCAPTION, SM_CYSIZEFRAME, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
+        WM_MENUCHAR, WM_MENUSELECT, WM_NCLBUTTONDBLCLK, WM_NULL, WM_SYSCOMMAND, WNDPROC,
     };
+
+    // While a shell context menu is tracked, its owner-draw/submenu
+    // messages must reach the hosting `IContextMenu` object.
+    if matches!(
+        msg,
+        WM_DRAWITEM | WM_MEASUREITEM | WM_INITMENUPOPUP | WM_MENUCHAR | WM_MENUSELECT
+    ) && let Some(result) = crate::context_menu::forward_menu_message(msg, wparam, lparam)
+    {
+        return result as windows_sys::Win32::Foundation::LRESULT;
+    }
 
     if msg == WM_NCLBUTTONDBLCLK {
         let point = (
@@ -979,6 +1024,68 @@ impl App {
 }
 
 impl App {
+    /// Path the photo context menu would target right now, if eligible.
+    fn secondary_menu_target(&self, consumed: bool) -> Option<PathBuf> {
+        let point = self.cursor_point()?;
+        photo_context_menu_eligible(
+            consumed,
+            self.view_mode,
+            self.nav.current_path().is_some(),
+            self.camera.has_image(),
+            self.camera.contains_screen_point(point),
+            self.pending_delete.is_some(),
+        )
+        .then(|| self.nav.current_path().map(Path::to_path_buf))?
+    }
+
+    /// Right-button press: only arm the menu. Eligibility is judged here,
+    /// while egui's consumed flag still reflects the press, but the menu
+    /// itself opens on release — tracking a popup on button-down would
+    /// be cancelled by the following button-up (Windows sends its
+    /// `WM_CONTEXTMENU` on release for the same reason).
+    pub(super) fn handle_secondary_press(&mut self, consumed: bool) {
+        self.secondary_armed = self.secondary_menu_target(consumed).is_some();
+    }
+
+    /// Right-button release: show the armed menu (rechecking that the
+    /// pointer is still over the photo). Deliberately separate from
+    /// `handle_primary_press` — a right-click must never start a pan or
+    /// drop fullscreen into windowed mode. `TrackPopupMenuEx` blocks in
+    /// its own modal loop, so the slideshow cannot advance behind the
+    /// menu; deferring additionally keeps it from firing immediately on
+    /// return.
+    pub(super) fn handle_secondary_release(&mut self) {
+        if !std::mem::take(&mut self.secondary_armed) {
+            return;
+        }
+        let Some(path) = self.secondary_menu_target(false) else {
+            return;
+        };
+
+        self.last_click = None;
+        self.dragging = false;
+        self.drag_last = None;
+        self.record_activity();
+        if let Some(show) = &mut self.slideshow {
+            show.defer(Instant::now());
+        }
+
+        #[cfg(windows)]
+        let hwnd = self.window.as_ref().map_or(0, |window| window_hwnd(window));
+        #[cfg(not(windows))]
+        let hwnd = 0isize;
+        if let Err(error) = crate::context_menu::show_file_context_menu(hwnd, &path) {
+            log::warn!(
+                "could not open the file context menu for {}: {error:#}",
+                path.display()
+            );
+            self.show_toast(format!("Could not open the file menu: {error:#}"));
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
     pub(super) fn handle_primary_press(&mut self, _event_loop: &ActiveEventLoop) {
         let Some(position) = self.cursor else {
             return;
@@ -1229,9 +1336,13 @@ fn edge_resize_direction(width: f32, height: f32, point: Vec2) -> Option<ResizeD
 
 #[cfg(test)]
 mod tests {
-    use super::{edge_resize_direction, launch_windowed_size, windowed_frame_size};
+    use super::{
+        edge_resize_direction, launch_windowed_size, photo_context_menu_eligible,
+        windowed_frame_size,
+    };
     #[cfg(windows)]
     use super::{is_caption_dblclick, is_sc_maximize};
+    use crate::app::ViewMode;
     use crate::viewer::camera::Vec2;
     use winit::window::ResizeDirection;
 
@@ -1347,5 +1458,25 @@ mod tests {
     fn zero_sized_windows_have_no_edges() {
         assert_eq!(edge_resize_direction(0.0, 600.0, Vec2::new(0.0, 0.0)), None);
         assert_eq!(edge_resize_direction(800.0, 0.0, Vec2::new(0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn photo_context_menu_requires_every_condition() {
+        // (consumed, view_mode, has_path, has_image, inside, pending_delete)
+        let eligible = |consumed, view_mode, has_path, has_image, inside, pending| {
+            photo_context_menu_eligible(consumed, view_mode, has_path, has_image, inside, pending)
+        };
+        assert!(eligible(false, ViewMode::Photo, true, true, true, false));
+        // egui consumed the press (HUD/filmstrip/dialog): no menu.
+        assert!(!eligible(true, ViewMode::Photo, true, true, true, false));
+        // Map mode keeps its own right-click behavior.
+        assert!(!eligible(false, ViewMode::Map, true, true, true, false));
+        // Nothing to show a menu for.
+        assert!(!eligible(false, ViewMode::Photo, false, true, true, false));
+        assert!(!eligible(false, ViewMode::Photo, true, false, true, false));
+        // Backdrop / outside the oriented photo bounds.
+        assert!(!eligible(false, ViewMode::Photo, true, true, false, false));
+        // A pending delete confirmation owns the screen.
+        assert!(!eligible(false, ViewMode::Photo, true, true, true, true));
     }
 }
