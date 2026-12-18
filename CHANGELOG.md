@@ -5,8 +5,14 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
 ### Added
 
+- Right-clicking the photo itself opens the native Windows file context
+  menu for that image (Open with, Print, Properties, installed shell
+  actions — the classic menu, as in Explorer's "Show more options").
+  Right-clicks on the backdrop, HUD, filmstrip, and panels are unchanged.
 - A **Settings** button on the control bar opens a tabbed settings
   panel: **Preferences** (slideshow interval, delete confirmation, map
   subfolder scan), **Appearance** (backdrop dimming slider, applied
