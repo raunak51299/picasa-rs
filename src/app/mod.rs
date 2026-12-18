@@ -711,21 +711,53 @@ impl App {
             return Ok(());
         }
 
-        let (position, size) = match event_loop.primary_monitor() {
-            Some(monitor) => {
-                let size = monitor.size();
-                (
-                    Some(monitor.position()),
-                    PhysicalSize::new(
-                        size.width.saturating_sub(1).max(1),
-                        size.height.saturating_sub(1).max(1),
-                    ),
-                )
-            }
+        let (monitor_position, monitor_size) = match event_loop.primary_monitor() {
+            Some(monitor) => (Some(monitor.position()), monitor.size()),
             None => (None, PhysicalSize::new(1280, 800)),
         };
 
+        // Start-windowed: create the window at its final photo-sized rect
+        // from the very first frame. The mid-session switch is deferred
+        // until after the first photo presents (it sizes around the
+        // decoded image), but applying that at launch would show the
+        // monitor fullscreen first and then jump into the window.
+        let launch_windowed = self.startup_start_windowed.then(|| {
+            let (width, height) = input::launch_windowed_size(
+                self.nav.current_path(),
+                (monitor_size.width, monitor_size.height),
+            );
+            let position = match monitor_position {
+                Some(monitor_position) => PhysicalPosition::new(
+                    monitor_position.x + (monitor_size.width as i32 - width as i32) / 2,
+                    monitor_position.y + (monitor_size.height as i32 - height as i32) / 2,
+                ),
+                None => PhysicalPosition::new(0, 0),
+            };
+            (position, PhysicalSize::new(width, height))
+        });
+        let (position, size) = match &launch_windowed {
+            Some((position, size)) => (Some(*position), *size),
+            None => (
+                monitor_position,
+                PhysicalSize::new(
+                    monitor_size.width.saturating_sub(1).max(1),
+                    monitor_size.height.saturating_sub(1).max(1),
+                ),
+            ),
+        };
+
+        // The native preview matches the final window rect (windowed
+        // launch included), so the hand-off to the GPU window changes
+        // neither size nor position. A solid-black windowed launch paints
+        // the same opaque black the GPU clear will use.
         let preview_position = position.unwrap_or(PhysicalPosition::new(0, 0));
+        let preview_alpha = if launch_windowed.is_some()
+            && matches!(self.preferences.windowed_backdrop, WindowedBackdrop::Black)
+        {
+            255
+        } else {
+            self.preferences.scrim_alpha()
+        };
         if let Some(path) = self.nav.current_path() {
             match PreviewWindow::show(
                 path,
@@ -733,7 +765,7 @@ impl App {
                 preview_position.y,
                 size.width,
                 size.height,
-                self.preferences.scrim_alpha(),
+                preview_alpha,
             ) {
                 Ok(preview) => self.preview = Some(preview),
                 Err(error) => log::warn!("could not show the startup preview: {error:#}"),
@@ -745,9 +777,19 @@ impl App {
             .with_decorations(false)
             .with_transparent(true)
             .with_visible(false)
-            .with_resizable(false)
-            .with_fullscreen(Some(Fullscreen::Borderless(None)))
             .with_inner_size(size);
+        attributes = if launch_windowed.is_some() {
+            attributes
+                .with_resizable(true)
+                .with_min_inner_size(PhysicalSize::new(
+                    input::WINDOWED_MIN_WIDTH,
+                    input::WINDOWED_MIN_HEIGHT,
+                ))
+        } else {
+            attributes
+                .with_resizable(false)
+                .with_fullscreen(Some(Fullscreen::Borderless(None)))
+        };
         if let Some(position) = position {
             attributes = attributes.with_position(position);
         }
@@ -801,13 +843,29 @@ impl App {
 
         log::info!("startup[{:.1}ms]: egui state ready", crate::startup_ms());
 
+        // The camera viewport must match the surface the first frame
+        // presents into; the OS may clamp the requested windowed size, so
+        // read the real one back for a windowed launch.
+        let camera_size = match &launch_windowed {
+            Some(_) => window.inner_size(),
+            None => size,
+        };
         self.camera
-            .set_viewport(size.width as f32, size.height as f32);
+            .set_viewport(camera_size.width as f32, camera_size.height as f32);
         let fit_box = self.camera.fit_box();
 
         self.window = Some(window.clone());
         self.renderer = Some(renderer);
         self.egui_state = Some(egui_state);
+
+        if launch_windowed.is_some() {
+            // Created windowed: the one-shot startup switch is already in
+            // effect (the render() evaluation is for fullscreen launches
+            // only), and the windowed backdrop style applies from the
+            // first frame.
+            self.startup_windowed_applied = true;
+            self.apply_windowed_backdrop();
+        }
 
         if let Some(loader) = &self.loader {
             loader.set_fit_target(fit_box.0, fit_box.1);

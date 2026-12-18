@@ -9,13 +9,67 @@ use winit::keyboard::KeyCode;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection};
 
 use crate::delete;
+use crate::loader::decoder;
 use crate::share;
-use crate::viewer::camera::Vec2;
+use crate::viewer::camera::{Camera, Vec2};
 
 use super::slideshow::{Slideshow, stepped_interval};
 use super::{
     App, HELP_DURATION, JobResult, PendingShow, TOAST_DURATION, Toast, UiAction, ViewMode, truncate,
 };
+
+/// Smallest windowed frame: the HUD layout needs this much room. Also the
+/// window's minimum inner size in windowed mode.
+pub(super) const WINDOWED_MIN_WIDTH: u32 = 480;
+pub(super) const WINDOWED_MIN_HEIGHT: u32 = 360;
+
+/// Photo-sized windowed frame: the photo's on-screen extents fitted inside
+/// 90% of the monitor (room for the title bar and taskbar), then grown to
+/// the HUD minimums — but never back past the monitor cap on a small
+/// screen. Shared by the launch-time windowed creation and the
+/// fullscreen→windowed switch so both pick the same geometry.
+fn windowed_frame_size(photo: Vec2, monitor: Option<(u32, u32)>) -> (u32, u32) {
+    let mut width = photo.x.max(1.0);
+    let mut height = photo.y.max(1.0);
+    let (max_width, max_height) = match monitor {
+        Some((monitor_width, monitor_height)) => (
+            (monitor_width as f32 * 0.90).max(1.0),
+            (monitor_height as f32 * 0.90).max(1.0),
+        ),
+        None => (f32::INFINITY, f32::INFINITY),
+    };
+    let fit = (max_width / width).min(max_height / height).min(1.0);
+    width *= fit;
+    height *= fit;
+
+    let minimum_scale = (WINDOWED_MIN_WIDTH as f32 / width)
+        .max(WINDOWED_MIN_HEIGHT as f32 / height)
+        .max(1.0);
+    let cap_scale = (max_width / width).min(max_height / height);
+    let scale = minimum_scale.min(cap_scale.max(1.0));
+    width *= scale;
+    height *= scale;
+
+    (width.round().max(1.0) as u32, height.round().max(1.0) as u32)
+}
+
+/// Windowed frame for a launch, computed before any decode: the size the
+/// fullscreen→windowed switch would pick for the current photo, from its
+/// header dimensions. Falls back to a 1280x800 frame when the header
+/// cannot be read.
+pub(super) fn launch_windowed_size(path: Option<&Path>, monitor: (u32, u32)) -> (u32, u32) {
+    let photo = path
+        .and_then(decoder::probe_dimensions)
+        .map(|(width, height)| {
+            let mut camera = Camera::default();
+            camera.set_viewport(monitor.0 as f32, monitor.1 as f32);
+            camera.set_image(width as f32, height as f32);
+            let half = camera.screen_half_size();
+            Vec2::new(half.x * 2.0, half.y * 2.0)
+        })
+        .unwrap_or(Vec2::new(1280.0, 800.0));
+    windowed_frame_size(photo, Some(monitor))
+}
 
 /// Intercept `SC_MAXIMIZE` so going fullscreen skips the OS maximize
 /// animation, which stretches a snapshot of the windowed surface
@@ -1052,36 +1106,13 @@ impl App {
             .current_monitor()
             .or_else(|| window.primary_monitor());
         let half_size = self.camera.screen_half_size();
-        let mut width = (half_size.x * 2.0).max(1.0);
-        let mut height = (half_size.y * 2.0).max(1.0);
-
-        // Fit inside 90% of the monitor first (room for the native title
-        // bar and taskbar), then grow to the HUD minimums — but never back
-        // past the monitor cap on a small screen.
-        const MIN_WIDTH: f32 = 480.0;
-        const MIN_HEIGHT: f32 = 360.0;
-        let (max_width, max_height) = match &monitor {
-            Some(monitor) => {
+        let (width, height) = windowed_frame_size(
+            Vec2::new(half_size.x * 2.0, half_size.y * 2.0),
+            monitor.as_ref().map(|monitor| {
                 let size = monitor.size();
-                (
-                    (size.width as f32 * 0.90).max(1.0),
-                    (size.height as f32 * 0.90).max(1.0),
-                )
-            }
-            None => (f32::INFINITY, f32::INFINITY),
-        };
-        let fit = (max_width / width).min(max_height / height).min(1.0);
-        width *= fit;
-        height *= fit;
-
-        let minimum_scale = (MIN_WIDTH / width).max(MIN_HEIGHT / height).max(1.0);
-        let cap_scale = (max_width / width).min(max_height / height);
-        let scale = minimum_scale.min(cap_scale.max(1.0));
-        width *= scale;
-        height *= scale;
-
-        let width = width.round().max(1.0) as u32;
-        let height = height.round().max(1.0) as u32;
+                (size.width, size.height)
+            }),
+        );
 
         window.set_fullscreen(None);
         // Windowed mode keeps the borderless transparent frame; the
@@ -1091,7 +1122,10 @@ impl App {
         // below (flat redirection-surface margins), which is why the
         // window is created with no redirection bitmap.
         window.set_resizable(true);
-        window.set_min_inner_size(Some(PhysicalSize::new(MIN_WIDTH as u32, MIN_HEIGHT as u32)));
+        window.set_min_inner_size(Some(PhysicalSize::new(
+            WINDOWED_MIN_WIDTH,
+            WINDOWED_MIN_HEIGHT,
+        )));
         if window
             .request_inner_size(PhysicalSize::new(width, height))
             .is_none()
@@ -1192,11 +1226,59 @@ fn edge_resize_direction(width: f32, height: f32, point: Vec2) -> Option<ResizeD
 
 #[cfg(test)]
 mod tests {
-    use super::edge_resize_direction;
+    use super::{edge_resize_direction, launch_windowed_size, windowed_frame_size};
     #[cfg(windows)]
     use super::{is_caption_dblclick, is_sc_maximize};
     use crate::viewer::camera::Vec2;
     use winit::window::ResizeDirection;
+
+    #[test]
+    fn windowed_frame_fits_the_photo_with_hud_minimums() {
+        // A photo already under the 90% cap keeps its fitted size.
+        assert_eq!(
+            windowed_frame_size(Vec2::new(1690.0, 864.0), Some((1920, 1080))),
+            (1690, 864)
+        );
+        // A tiny photo grows to the HUD minimum width.
+        assert_eq!(
+            windowed_frame_size(Vec2::new(100.0, 100.0), Some((1920, 1080))),
+            (480, 480)
+        );
+        // A large photo is capped at 90% of the monitor.
+        assert_eq!(
+            windowed_frame_size(Vec2::new(8000.0, 6000.0), Some((1920, 1080))),
+            (1296, 972)
+        );
+        // On a small monitor the minimums never exceed the cap.
+        assert_eq!(
+            windowed_frame_size(Vec2::new(100.0, 100.0), Some((500, 400))),
+            (360, 360)
+        );
+        // Unknown monitor: no cap, still at least the minimums.
+        assert_eq!(
+            windowed_frame_size(Vec2::new(100.0, 100.0), None),
+            (480, 480)
+        );
+    }
+
+    #[test]
+    fn launch_windowed_size_uses_header_dimensions_and_falls_back() {
+        // No readable photo: the plain 1280x800 frame.
+        assert_eq!(launch_windowed_size(None, (1920, 1080)), (1280, 800));
+        // A real 2x2 PNG probes to the HUD minimum frame.
+        let directory = std::env::temp_dir().join(format!(
+            "picasa-rs-launch-windowed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("tiny.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([200, 0, 0, 255]))
+            .save(&path)
+            .unwrap();
+        assert_eq!(launch_windowed_size(Some(&path), (1920, 1080)), (480, 480));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[cfg(windows)]
     #[test]
