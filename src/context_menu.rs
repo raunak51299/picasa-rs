@@ -43,20 +43,24 @@ pub(crate) fn show_file_context_menu(hwnd: isize, path: &Path) -> anyhow::Result
     let pidl = Pidl(pidl);
 
     // SAFETY: `pidl.0` is a valid absolute PIDL owned by `pidl` for the
-    // whole block; `child` receives the child PIDL, freed below.
+    // whole block. `child` receives the PIDL relative to the parent: per
+    // the `SHBindToParent` docs it does NOT allocate a new PIDL (the
+    // pointer addresses the tail of `pidl`), so it is used while `pidl`
+    // lives and never freed.
     let (folder, child) = unsafe {
         let mut child: *mut windows::Win32::UI::Shell::Common::ITEMIDLIST = core::ptr::null_mut();
         let folder: IShellFolder = SHBindToParent(pidl.0, Some(&mut child))
             .context("could not bind to the parent folder")?;
-        (folder, Pidl(child))
+        (folder, child)
     };
-    if child.0.is_null() {
+    if child.is_null() {
         anyhow::bail!("could not resolve {} in its folder", path.display());
     }
 
-    // SAFETY: `child.0` is valid for the call; the returned `IContextMenu`
-    // owns its own reference and outlives the child PIDL.
-    let child_ptr: *const windows::Win32::UI::Shell::Common::ITEMIDLIST = child.0;
+    // SAFETY: `child` is valid for the call (it addresses the tail of
+    // `pidl`, which outlives this call); the returned `IContextMenu` owns
+    // its own reference.
+    let child_ptr: *const windows::Win32::UI::Shell::Common::ITEMIDLIST = child;
     let menu: IContextMenu = unsafe { folder.GetUIObjectOf(hwnd, &[child_ptr], None) }
         .context("could not get the file context menu")?;
 
@@ -183,7 +187,7 @@ thread_local! {
     static ACTIVE_MENU: std::cell::RefCell<Option<ActiveMenu>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Owned absolute (or child) PIDL; freed with `ILFree` on drop.
+/// Owned absolute PIDL; freed with `ILFree` on drop.
 #[cfg(windows)]
 struct Pidl(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
 
@@ -191,8 +195,9 @@ struct Pidl(*mut windows::Win32::UI::Shell::Common::ITEMIDLIST);
 impl Drop for Pidl {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            // SAFETY: `self.0` came from `ILCreateFromPathW` or
-            // `SHBindToParent` and is freed exactly once here.
+            // SAFETY: `self.0` came from `ILCreateFromPathW` and is freed
+            // exactly once here. (The relative PIDL from `SHBindToParent`
+            // is NOT owned and must never reach this guard.)
             unsafe { windows::Win32::UI::Shell::ILFree(Some(self.0)) };
         }
     }
