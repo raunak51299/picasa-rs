@@ -208,7 +208,7 @@ pub enum ViewMode {
 enum SettingsTab {
     Preferences,
     Appearance,
-    Controls,
+    Shortcuts,
     About,
 }
 

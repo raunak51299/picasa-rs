@@ -826,7 +826,7 @@ impl App {
                                 for (tab, label) in [
                                     (SettingsTab::Preferences, "Preferences"),
                                     (SettingsTab::Appearance, "Appearance"),
-                                    (SettingsTab::Controls, "Controls"),
+                                    (SettingsTab::Shortcuts, "Shortcuts"),
                                     (SettingsTab::About, "About"),
                                 ] {
                                     if ui
@@ -840,10 +840,50 @@ impl App {
                             ui.separator();
                             match self.settings_tab {
                                 SettingsTab::Preferences => {
+                                    let mut confirm_delete = self.preferences.confirm_delete;
+                                    if ui
+                                        .checkbox(&mut confirm_delete, "Confirm before deleting")
+                                        .changed()
+                                    {
+                                        self.preferences.confirm_delete = confirm_delete;
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(8.0);
+                                    let mut include_subfolders =
+                                        self.preferences.map_include_subfolders;
+                                    if ui
+                                        .checkbox(
+                                            &mut include_subfolders,
+                                            "Include subfolders in map scan",
+                                        )
+                                        .changed()
+                                    {
+                                        self.set_map_include_subfolders_pref(include_subfolders);
+                                        if let Some(state) = &mut self.map_state {
+                                            state.include_subfolders = include_subfolders;
+                                        }
+                                    }
+                                    ui.add_space(8.0);
+                                    let mut start_windowed = self.preferences.start_windowed;
+                                    if ui
+                                        .checkbox(&mut start_windowed, "Start in windowed mode")
+                                        .changed()
+                                    {
+                                        self.preferences.start_windowed = start_windowed;
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new("Applies on next launch")
+                                            .size(10.0)
+                                            .color(egui::Color32::from_gray(145)),
+                                    );
+                                    ui.add_space(8.0);
                                     let mut secs = self.slideshow_interval.as_secs();
                                     let response = ui.add(
                                         egui::Slider::new(&mut secs, 2..=30)
-                                            .text("Slideshow interval (seconds)"),
+                                            .text("Slideshow interval")
+                                            .suffix(" s"),
                                     );
                                     if response.changed() {
                                         self.slideshow_interval = Duration::from_secs(secs);
@@ -860,73 +900,10 @@ impl App {
                                         self.save_preferences_async();
                                     }
                                     ui.add_space(8.0);
-                                    let mut confirm_delete = self.preferences.confirm_delete;
-                                    if ui
-                                        .checkbox(
-                                            &mut confirm_delete,
-                                            "Ask for confirmation before deleting",
-                                        )
-                                        .changed()
-                                    {
-                                        self.preferences.confirm_delete = confirm_delete;
-                                        self.save_preferences_async();
-                                    }
-                                    ui.add_space(8.0);
-                                    let mut include_subfolders =
-                                        self.preferences.map_include_subfolders;
-                                    if ui
-                                        .checkbox(
-                                            &mut include_subfolders,
-                                            "Map scan includes subfolders",
-                                        )
-                                        .changed()
-                                    {
-                                        self.set_map_include_subfolders_pref(include_subfolders);
-                                        if let Some(state) = &mut self.map_state {
-                                            state.include_subfolders = include_subfolders;
-                                        }
-                                    }
-                                    ui.add_space(8.0);
-                                    let mut show_filmstrip = self.preferences.show_filmstrip;
-                                    if ui.checkbox(&mut show_filmstrip, "Show filmstrip").changed()
-                                    {
-                                        self.preferences.show_filmstrip = show_filmstrip;
-                                        self.save_preferences_async();
-                                    }
-                                    ui.add_space(8.0);
-                                    let mut hud_fade_secs = self.preferences.hud_fade_secs;
-                                    let response = ui.add(
-                                        egui::Slider::new(&mut hud_fade_secs, 1..=10)
-                                            .text("HUD fade-out (seconds)"),
-                                    );
-                                    if response.changed() {
-                                        self.preferences.hud_fade_secs = hud_fade_secs;
-                                        self.hud_fade =
-                                            Duration::from_secs(u64::from(hud_fade_secs));
-                                    }
-                                    if response.drag_stopped() {
-                                        self.save_preferences_async();
-                                    }
-                                    ui.add_space(8.0);
-                                    let mut start_windowed = self.preferences.start_windowed;
-                                    if ui
-                                        .checkbox(&mut start_windowed, "Start in windowed mode")
-                                        .changed()
-                                    {
-                                        self.preferences.start_windowed = start_windowed;
-                                        self.save_preferences_async();
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        egui::RichText::new("(applies next launch)")
-                                            .size(10.0)
-                                            .color(egui::Color32::from_gray(145)),
-                                    );
-                                    ui.add_space(8.0);
                                     let mut wheel_zoom_speed = self.preferences.wheel_zoom_speed;
                                     let response = ui.add(
                                         egui::Slider::new(&mut wheel_zoom_speed, 0.25..=3.0)
-                                            .text("Wheel zoom speed")
+                                            .text("Scroll zoom speed")
                                             .custom_formatter(|value, _| format!("{:.2}×", value)),
                                     );
                                     if response.changed() {
@@ -985,6 +962,28 @@ impl App {
                                         }
                                     });
                                     ui.add_space(8.0);
+                                    let mut show_filmstrip = self.preferences.show_filmstrip;
+                                    if ui.checkbox(&mut show_filmstrip, "Show filmstrip").changed()
+                                    {
+                                        self.preferences.show_filmstrip = show_filmstrip;
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(8.0);
+                                    let mut hud_fade_secs = self.preferences.hud_fade_secs;
+                                    let response = ui.add(
+                                        egui::Slider::new(&mut hud_fade_secs, 1..=10)
+                                            .text("Overlay fade-out")
+                                            .suffix(" s"),
+                                    );
+                                    if response.changed() {
+                                        self.preferences.hud_fade_secs = hud_fade_secs;
+                                        self.hud_fade =
+                                            Duration::from_secs(u64::from(hud_fade_secs));
+                                    }
+                                    if response.drag_stopped() {
+                                        self.save_preferences_async();
+                                    }
+                                    ui.add_space(8.0);
                                     let mut filmstrip_pct =
                                         self.preferences.filmstrip_thumb_scale * 100.0;
                                     let response = ui.add(
@@ -1009,7 +1008,7 @@ impl App {
                                         .color(egui::Color32::from_gray(145)),
                                     );
                                 }
-                                SettingsTab::Controls => {
+                                SettingsTab::Shortcuts => {
                                     egui::ScrollArea::vertical()
                                         .id_salt("settings-controls-scroll")
                                         .max_height(340.0)
@@ -1563,7 +1562,7 @@ impl App {
     }
 }
 
-/// One labelled group of shortcut rows on the Settings Controls tab,
+/// One labelled group of shortcut rows on the Settings Shortcuts tab,
 /// styled like the About tab's small labels.
 fn controls_group(ui: &mut egui::Ui, heading: &str, rows: &[(&str, &str)]) {
     ui.label(
