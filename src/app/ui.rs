@@ -1285,14 +1285,23 @@ impl App {
                             }
                             ui.add_space(10.0);
                             ui.separator();
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ghost_button(ui, "Reset to defaults").clicked() {
-                                        actions.push(UiAction::ResetPreferences);
-                                    }
-                                },
-                            );
+                            ui.add_space(6.0);
+                            // Bound the row height with `horizontal` (like
+                            // the panel headers above): a bare
+                            // `with_layout(Center)` here would center the
+                            // button in all the panel's leftover height,
+                            // stranding it far below the separator on
+                            // short tabs like Preferences.
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ghost_button(ui, "Reset to defaults").clicked() {
+                                            actions.push(UiAction::ResetPreferences);
+                                        }
+                                    },
+                                );
+                            });
                         });
                 });
         }
