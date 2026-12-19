@@ -132,6 +132,11 @@ pub(crate) enum JobResult {
     },
     /// A job panicked on its worker thread.
     Failed(String),
+    /// The manual update check finished: `Ok(Some)` carries a newer
+    /// release, `Ok(None)` means already up to date.
+    UpdateChecked {
+        result: Result<Option<crate::update::ReleaseInfo>>,
+    },
 }
 
 /// What a finished folder scan should do with its listing.
@@ -193,6 +198,10 @@ pub(crate) enum UiAction {
     ClearGpsCache,
     /// Delete the contents of the map tiles directory (Settings About tab).
     ClearMapTiles,
+    /// Ask GitHub for the latest release (Settings About tab).
+    CheckForUpdates,
+    /// Open the available release's page in the browser (About tab).
+    OpenLatestRelease,
 }
 
 /// Photo viewing vs. the GPS density map (`M` toggles; map state is built
@@ -210,6 +219,17 @@ enum SettingsTab {
     Appearance,
     Shortcuts,
     About,
+}
+
+/// Outcome shown next to the About tab's "Check for updates" button.
+/// Manual only: nothing is fetched until the user asks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate,
+    Available { tag: String, url: String },
+    Failed(String),
 }
 
 /// Cached on-disk sizes for the Settings About tab. Computed only when
@@ -441,6 +461,8 @@ pub struct App {
     /// About-tab storage sizes, refreshed when Settings opens and after a
     /// clear (see `StorageInfo`).
     storage_info: Option<StorageInfo>,
+    /// Last manual update-check outcome (Settings About tab).
+    update_status: UpdateStatus,
     slideshow: Option<Slideshow>,
     /// Remembered between slideshow runs.
     slideshow_interval: Duration,
@@ -688,6 +710,7 @@ impl App {
             show_settings: false,
             settings_tab: SettingsTab::Preferences,
             storage_info: None,
+            update_status: UpdateStatus::Idle,
             slideshow: None,
             slideshow_interval: preferences.slideshow_interval,
             preferences,
@@ -1504,6 +1527,19 @@ impl App {
                 JobResult::AnimationResized { animation } => {
                     self.finish_animation_resize(*animation)
                 }
+                JobResult::UpdateChecked { result } => match result {
+                    Ok(Some(info)) => {
+                        self.update_status = UpdateStatus::Available {
+                            tag: info.tag,
+                            url: info.url,
+                        };
+                    }
+                    Ok(None) => self.update_status = UpdateStatus::UpToDate,
+                    Err(error) => {
+                        log::warn!("update check failed: {error:#}");
+                        self.update_status = UpdateStatus::Failed(format!("{error:#}"));
+                    }
+                },
                 JobResult::Failed(message) => {
                     log::warn!("background job failed: {message}");
                     self.show_toast(format!("Background operation failed: {message}"));

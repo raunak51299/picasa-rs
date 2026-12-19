@@ -25,6 +25,7 @@ mod rotate;
 mod share;
 #[cfg(windows)]
 mod single_instance;
+mod update;
 mod viewer;
 
 use std::path::{Path, PathBuf};

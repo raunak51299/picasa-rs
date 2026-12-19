@@ -823,6 +823,23 @@ impl App {
         });
     }
 
+    /// Manual update check (Settings About tab): one in flight at a time,
+    /// result lands in `update_status` via `JobResult::UpdateChecked`.
+    fn check_for_updates(&mut self) {
+        if matches!(self.update_status, super::UpdateStatus::Checking) {
+            return;
+        }
+        self.update_status = super::UpdateStatus::Checking;
+        let spawned = self.spawn_job(|| JobResult::UpdateChecked {
+            result: crate::update::check_latest(env!("CARGO_PKG_VERSION")),
+        });
+        if !spawned {
+            // `spawn_job` already toasted the thread failure.
+            self.update_status =
+                super::UpdateStatus::Failed("could not start the update check".to_string());
+        }
+    }
+
     fn open_config_folder(&mut self) {
         let Some(path) = crate::preferences::config_path() else {
             self.show_toast("Could not open config folder: config path unavailable");
@@ -992,6 +1009,13 @@ impl App {
             UiAction::OpenConfigFolder => self.open_config_folder(),
             UiAction::ClearGpsCache => self.clear_gps_cache(),
             UiAction::ClearMapTiles => self.clear_map_tiles(),
+            UiAction::CheckForUpdates => self.check_for_updates(),
+            UiAction::OpenLatestRelease => {
+                if let super::UpdateStatus::Available { url, .. } = &self.update_status {
+                    let url = url.clone();
+                    self.egui_ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
             UiAction::ResetPreferences => {
                 self.preferences = crate::preferences::Preferences::default();
                 self.slideshow_interval = self.preferences.slideshow_interval;

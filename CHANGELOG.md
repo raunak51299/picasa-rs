@@ -5,6 +5,12 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- Settings → About has a **Check for updates** button: it asks GitHub for
+  the latest release and, when a newer version exists, offers a button
+  that opens the release page. Manual only — nothing is fetched at startup.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

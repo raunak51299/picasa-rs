@@ -1171,6 +1171,65 @@ impl App {
                                     ui.label(egui::RichText::new("picasa-rs").size(16.0).strong());
                                     ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
                                     ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let checking = matches!(
+                                            self.update_status,
+                                            super::UpdateStatus::Checking
+                                        );
+                                        // Same styling as `small_button`, with enablement.
+                                        let button = egui::Button::new(
+                                            egui::RichText::new("Check for updates").size(12.0),
+                                        )
+                                        .fill(egui::Color32::from_white_alpha(14))
+                                        .corner_radius(egui::CornerRadius::same(9))
+                                        .min_size(egui::vec2(0.0, 24.0));
+                                        if ui.add_enabled(!checking, button).clicked() {
+                                            actions.push(UiAction::CheckForUpdates);
+                                        }
+                                        match &self.update_status {
+                                            super::UpdateStatus::Idle => {}
+                                            super::UpdateStatus::Checking => {
+                                                ui.label(
+                                                    egui::RichText::new("Checking…")
+                                                        .size(11.0)
+                                                        .color(egui::Color32::from_gray(170)),
+                                                );
+                                            }
+                                            super::UpdateStatus::UpToDate => {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "You're up to date (v{})",
+                                                        env!("CARGO_PKG_VERSION")
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(egui::Color32::from_gray(170)),
+                                                );
+                                            }
+                                            super::UpdateStatus::Available { tag, .. } => {
+                                                if small_button(
+                                                    ui,
+                                                    &format!(
+                                                        "{tag} available — open release page"
+                                                    ),
+                                                )
+                                                .clicked()
+                                                {
+                                                    actions.push(UiAction::OpenLatestRelease);
+                                                }
+                                            }
+                                            super::UpdateStatus::Failed(message) => {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Update check failed: {}",
+                                                        truncate(message, 64)
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(egui::Color32::from_rgb(220, 130, 120)),
+                                                );
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(8.0);
                                     ui.label(
                                         "A fast, transparent, Picasa-inspired photo viewer \
                                          for Windows.",
