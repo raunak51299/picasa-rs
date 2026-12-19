@@ -968,16 +968,6 @@ impl App {
                                         }
                                         response
                                     });
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "How much the desktop darkens behind the photo: \
-                                             0% is fully clear, 100% is solid black. Applies in \
-                                             fullscreen and windowed modes.",
-                                        )
-                                        .size(10.0)
-                                        .color(egui::Color32::from_gray(145)),
-                                    );
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label("Windowed backdrop:");
@@ -1043,15 +1033,6 @@ impl App {
                                         }
                                         response
                                     });
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "Scales the filmstrip thumbnails (tile size, spacing, \
-                                             and stride). Thumbnail decoding is unchanged.",
-                                        )
-                                        .size(10.0)
-                                        .color(egui::Color32::from_gray(145)),
-                                    );
                                 }
                                 SettingsTab::Shortcuts => {
                                     egui::ScrollArea::vertical()
