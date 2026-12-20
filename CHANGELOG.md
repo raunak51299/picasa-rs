@@ -5,6 +5,14 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-20
+
+### Added
+
+- Launching the viewer with no argument and no images in the current
+  folder now opens a native file picker (starting in Pictures) instead
+  of an error dialog; cancelling exits silently.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added
