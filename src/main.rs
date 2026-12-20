@@ -184,7 +184,28 @@ fn run() -> Result<()> {
         }
     }
 
-    let initial = resolve_initial_image(&args)?;
+    let initial = match resolve_initial_image(&args) {
+        Ok(initial) => initial,
+        // Bare launch (double-clicked exe, or run from an empty folder):
+        // instead of the fatal "no images" error, let the user pick a
+        // photo. Explicitly supplied bad paths still error below.
+        Err(_error) if no_path_supplied(&args) => match pick_image_file() {
+            Some(path) => InitialImage {
+                path,
+                listing: None,
+            },
+            None => {
+                #[cfg(windows)]
+                {
+                    log::info!("no photo selected; exiting");
+                    return Ok(());
+                }
+                #[cfg(not(windows))]
+                return Err(_error);
+            }
+        },
+        Err(error) => return Err(error),
+    };
 
     let event_loop = EventLoop::<UserEvent>::with_user_event()
         .build()
@@ -299,6 +320,14 @@ fn initial_from_directory(directory: &Path) -> Result<InitialImage> {
     })
 }
 
+/// Whether the launch supplied no path argument (bare double-click or
+/// flags only) — the case where the file picker may replace a failed
+/// current-directory fallback.
+fn no_path_supplied(args: &[std::ffi::OsString]) -> bool {
+    args.iter()
+        .all(|arg| arg.to_string_lossy().starts_with('-'))
+}
+
 fn resolve_initial_image(args: &[std::ffi::OsString]) -> Result<InitialImage> {
     let candidate = args
         .iter()
@@ -328,6 +357,70 @@ fn resolve_initial_image(args: &[std::ffi::OsString]) -> Result<InitialImage> {
     let cwd = std::env::current_dir().context("could not read the current directory")?;
     initial_from_directory(&cwd)
         .context("no image supplied and no supported images found in the current directory")
+}
+
+/// Native open-file dialog used when the viewer is launched bare (e.g.
+/// double-clicked) with no image in the current directory. Returns the
+/// chosen supported image, or `None` when the user cancels (or picks
+/// something unsupported via the all-files filter).
+#[cfg(windows)]
+fn pick_image_file() -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+        OPENFILENAMEW,
+    };
+    use windows::core::{PCWSTR, PWSTR};
+
+    let patterns: Vec<String> = loader::decoder::SUPPORTED_EXTENSIONS
+        .iter()
+        .map(|extension| format!("*.{extension}"))
+        .collect();
+    let patterns = patterns.join(";");
+    // Double-null terminated filter: label\0patterns\0label\0patterns\0\0.
+    let filter_text = format!("Image files ({patterns})\0{patterns}\0All files (*.*)\0*.*\0\0");
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
+    let title: Vec<u16> = "Open a photo\0".encode_utf16().collect();
+    let initial_dir = std::env::var_os("USERPROFILE")
+        .map(|profile| PathBuf::from(profile).join("Pictures"))
+        .filter(|dir| dir.is_dir())
+        .map(|dir| {
+            dir.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        });
+
+    let mut buffer = vec![0u16; 4096];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: PCWSTR::from_raw(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR::from_raw(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrInitialDir: initial_dir
+            .as_ref()
+            .map_or(PCWSTR::null(), |dir| PCWSTR::from_raw(dir.as_ptr())),
+        lpstrTitle: PCWSTR::from_raw(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
+        ..Default::default()
+    };
+    // SAFETY: `dialog` is fully initialized above; the string buffers it
+    // points at outlive the call, and `lpstrFile`/`nMaxFile` describe the
+    // writable `buffer`.
+    let chosen = unsafe { GetOpenFileNameW(&mut dialog) };
+    if !chosen.as_bool() {
+        return None;
+    }
+    let end = buffer.iter().position(|ch| *ch == 0)?;
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..end]));
+    (path.is_file() && loader::decoder::is_supported(&path)).then_some(path)
+}
+
+#[cfg(not(windows))]
+fn pick_image_file() -> Option<PathBuf> {
+    None
 }
 
 #[cfg(test)]
@@ -371,5 +464,16 @@ mod tests {
         assert_eq!(initial.path, file);
         assert!(initial.listing.is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bare_launch_has_no_path_supplied() {
+        assert!(no_path_supplied(&[]));
+        assert!(no_path_supplied(&[OsString::from("--help")]));
+        assert!(!no_path_supplied(&[OsString::from("photo.jpg")]));
+        assert!(!no_path_supplied(&[
+            OsString::from("--watched"),
+            OsString::from("photo.jpg")
+        ]));
     }
 }
