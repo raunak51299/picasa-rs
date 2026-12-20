@@ -5,11 +5,20 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-20
+
 ### Added
 
 - Settings → About has a **Check for updates** button: it asks GitHub for
   the latest release and, when a newer version exists, offers a button
   that opens the release page. Manual only — nothing is fetched at startup.
+
+### Fixed
+
+- Settings panel polish: removed the Appearance tab's helper texts under
+  the backdrop-dimming and filmstrip-size sliders, and the **Reset to
+  defaults** row now sits directly under its separator instead of being
+  centered in the panel's leftover height on short tabs.
 
 ## [0.4.0] - 2026-12-18
 
