@@ -407,6 +407,16 @@ impl App {
                                         }
 
                                         if selected {
+                                            // Inside, not Outside: the
+                                            // expanded rect already sits
+                                            // 1pt past the tile, so an
+                                            // outside stroke reached 3pt
+                                            // past it and crossed the
+                                            // filmstrip pill's rounded
+                                            // corners at the strip ends
+                                            // (1-2 photo folders), looking
+                                            // cut off. Inside keeps the
+                                            // ring within +1pt of the tile.
                                             ui.painter().rect_stroke(
                                                 rect.expand(1.0),
                                                 7.0,
@@ -414,7 +424,7 @@ impl App {
                                                     2.0,
                                                     egui::Color32::from_rgb(118, 186, 255),
                                                 ),
-                                                egui::StrokeKind::Outside,
+                                                egui::StrokeKind::Inside,
                                             );
                                         } else if response.hovered() {
                                             ui.painter().rect_stroke(
