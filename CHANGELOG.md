@@ -5,6 +5,12 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- `Ctrl+S` saves the current rotation permanently to the file:
+  losslessly via the EXIF orientation tag for JPEGs, and by
+  re-encoding for other still formats.
+
 ## [0.1.1] - 2026-12-20
 
 ### Added

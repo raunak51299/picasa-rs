@@ -109,6 +109,12 @@ pub(crate) enum JobResult {
         name: String,
         result: Result<()>,
     },
+    /// A permanent rotation save (`Ctrl+S`) finished.
+    RotationSaved {
+        path: PathBuf,
+        name: String,
+        result: Result<()>,
+    },
     InfoLoaded {
         path: PathBuf,
         // Boxed to keep the enum small; PhotoInfo carries every EXIF field.
@@ -379,8 +385,8 @@ pub struct App {
     egui_state: Option<egui_winit::State>,
     pub(crate) loader: Option<Loader>,
     camera: Camera,
-    /// Quarter turns applied to each photo for this run only. The file's EXIF
-    /// orientation is never rewritten.
+    /// Quarter turns applied to each photo for this run only, until
+    /// `Ctrl+S` saves them into the file (see `save_rotation`).
     session_rotation: HashMap<PathBuf, u8>,
     photos: HashMap<PathBuf, GpuPhoto>,
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
@@ -449,6 +455,8 @@ pub struct App {
     /// Deletes with a recycle operation in flight; a second Delete for
     /// the same path must not spawn a duplicate shell operation.
     deletes_in_flight: HashSet<PathBuf>,
+    /// Rotation saves (`Ctrl+S`) in flight, for the same reason.
+    rotation_saves_in_flight: HashSet<PathBuf>,
     show_info: bool,
     photo_info: Option<PhotoInfo>,
     show_share: bool,
@@ -703,6 +711,7 @@ impl App {
             toast_visible: false,
             pending_delete: None,
             deletes_in_flight: HashSet::new(),
+            rotation_saves_in_flight: HashSet::new(),
             show_info: false,
             photo_info: None,
             show_share: false,
@@ -1503,6 +1512,9 @@ impl App {
                     result,
                 } => self.finish_shell(ok_text, err_text, result),
                 JobResult::Deleted { path, name, result } => self.finish_delete(path, name, result),
+                JobResult::RotationSaved { path, name, result } => {
+                    self.finish_rotation_saved(path, name, result)
+                }
                 JobResult::InfoLoaded { path, info } => {
                     if self.nav.current_path() == Some(path.as_path()) {
                         self.photo_info = Some(*info);

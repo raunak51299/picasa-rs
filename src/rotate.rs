@@ -1,20 +1,15 @@
 //! JPEG EXIF metadata helpers.
 //!
-//! Rotation is a session-only view transform; this module only reads
-//! orientation tags.
+//! Reading orientation tags for display, and rewriting them losslessly
+//! so a session rotation can be saved into the file (`Ctrl+S`) without
+//! touching the compressed pixels or any other metadata.
 
-#[cfg(test)]
 use std::io::Cursor;
 use std::path::Path;
 
-#[cfg(test)]
-use anyhow::bail;
-use anyhow::{Context, Result};
-#[cfg(test)]
+use anyhow::{Context, Result, bail};
 use exif::experimental::Writer;
-#[cfg(test)]
-use exif::{Field, Value};
-use exif::{In, Reader, Tag};
+use exif::{Field, In, Reader, Tag, Value};
 
 /// Read the primary orientation from a JPEG or TIFF container.
 /// Test-only since `read_orientation_file` became the production path.
@@ -46,7 +41,6 @@ fn orientation_value(exif: &exif::Exif) -> u16 {
 
 /// Replace (or add) the EXIF APP1 segment of a JPEG, preserving all other
 /// segments and the compressed scan data byte for byte.
-#[cfg(test)]
 pub fn rewrite_jpeg_orientation(data: &[u8], orientation: u16) -> Result<Vec<u8>> {
     let orientation = orientation.clamp(1, 8);
     let has_exif = exif_tiff_range(data).is_some();
@@ -97,7 +91,6 @@ pub fn rewrite_jpeg_orientation(data: &[u8], orientation: u16) -> Result<Vec<u8>
 }
 
 /// Byte range of the TIFF structure inside the first EXIF APP1 segment.
-#[cfg(test)]
 fn exif_tiff_range(data: &[u8]) -> Option<std::ops::Range<usize>> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         return None;
@@ -129,7 +122,6 @@ fn exif_tiff_range(data: &[u8]) -> Option<std::ops::Range<usize>> {
 
 /// Overwrite the primary-IFD orientation value. Returns false when the tag is
 /// absent or the structure is not a well-formed single SHORT value.
-#[cfg(test)]
 fn patch_orientation_in_place(data: &mut [u8], orientation: u16) -> bool {
     let Some(range) = exif_tiff_range(data) else {
         return false;
@@ -189,7 +181,6 @@ fn patch_orientation_in_place(data: &mut [u8], orientation: u16) -> bool {
     false
 }
 
-#[cfg(test)]
 fn read_fields(data: &[u8]) -> Result<Vec<Field>> {
     let reader = Reader::new();
     let exif = reader
@@ -200,7 +191,6 @@ fn read_fields(data: &[u8]) -> Result<Vec<Field>> {
 
 /// Insert `app1` as the only EXIF APP1 segment of a JPEG, replacing any
 /// existing EXIF payload and preserving every other segment.
-#[cfg(test)]
 pub fn insert_exif_segment(data: &[u8], app1: &[u8]) -> Result<Vec<u8>> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
         bail!("not a JPEG file");

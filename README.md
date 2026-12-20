@@ -84,7 +84,8 @@ keyboard-first:
 | `↑` / `↓` | Zoom in/out around the centre |
 | Drag | Pan — this also works at fit size, like in Picasa |
 | Double-click, `1`, or `0` | Toggle fit ↔ actual pixels (1:1), or reset the view |
-| `R` / `L` | Rotate the view 90° (this session only — files are never rewritten) |
+| `R` / `L` | Rotate the view 90° (this session only) |
+| `Ctrl+S` | Save the rotation permanently to the file (JPEGs via a lossless EXIF orientation rewrite) |
 | Right-click the photo | Windows file context menu for that photo (Open with, Print, Properties, installed shell actions; the classic menu, as in Explorer's "Show more options") |
 
 ### Panels and actions
@@ -263,7 +264,8 @@ src/
   single_instance.rs mutex + named-pipe hand-off between launches
   delete.rs          Recycle Bin via the shell
   info.rs            EXIF reading/formatting for the info panel
-  rotate.rs          JPEG EXIF orientation reading
+  rotate.rs          JPEG EXIF orientation read/write (lossless saves)
+  save_rotation.rs   permanent rotation saves (Ctrl+S)
   share.rs           clipboard, Explorer, open, print
   preferences.rs     config.toml load/save
   animation.rs       animated GIF/WebP playback timing

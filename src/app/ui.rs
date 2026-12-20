@@ -1081,6 +1081,10 @@ impl App {
                                                         "R / L",
                                                         "Rotate the view 90° (this session only)",
                                                     ),
+                                                    (
+                                                        "Ctrl + S",
+                                                        "Save the rotation permanently to the file",
+                                                    ),
                                                 ],
                                             );
                                             controls_group(

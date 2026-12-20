@@ -401,9 +401,18 @@ impl App {
                     self.on_current_changed();
                 }
             }
-            KeyCode::Space | KeyCode::KeyS => {
+            KeyCode::Space => {
                 if !repeat {
                     self.toggle_slideshow();
+                }
+            }
+            KeyCode::KeyS => {
+                if !repeat {
+                    if self.modifiers.control_key() {
+                        self.save_rotation_current();
+                    } else {
+                        self.toggle_slideshow();
+                    }
                 }
             }
             KeyCode::Digit0 | KeyCode::Numpad0 => {
@@ -918,7 +927,8 @@ impl App {
         self.camera.zoom_at(self.viewport_center(), 0.8);
     }
 
-    /// Rotate the current photo for this session only. The file is untouched.
+    /// Rotate the current photo for this session. `Ctrl+S` makes the
+    /// rotation permanent by saving it into the file.
     fn rotate_view(&mut self, clockwise: bool) {
         let Some(path) = self.nav.current_path().map(Path::to_path_buf) else {
             return;
@@ -936,6 +946,102 @@ impl App {
             -std::f32::consts::FRAC_PI_2
         });
         self.request_window();
+    }
+
+    /// Save the current photo's session rotation into its file
+    /// (`Ctrl+S`): JPEGs get a lossless EXIF orientation rewrite, other
+    /// stills are re-encoded rotated. Runs on a worker thread.
+    fn save_rotation_current(&mut self) {
+        let Some(path) = self.nav.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        let turns = self.session_rotation.get(&path).copied().unwrap_or(0);
+        if turns == 0 {
+            self.toast = Some(Toast {
+                text: "Photo is not rotated — nothing to save".to_string(),
+                until: Instant::now() + TOAST_DURATION,
+            });
+            return;
+        }
+        if !self.rotation_saves_in_flight.insert(path.clone()) {
+            self.toast = Some(Toast {
+                text: "Saving rotation…".to_string(),
+                until: Instant::now() + TOAST_DURATION,
+            });
+            return;
+        }
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let guard_path = path.clone();
+        let spawned = self.spawn_job(move || {
+            // Convert a panic inside the save into a RotationSaved
+            // failure so finish_rotation_saved always runs and clears
+            // the in-flight guard (same pattern as delete_path).
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::save_rotation::save_rotation(&path, turns)
+            })) {
+                Ok(result) => result,
+                Err(payload) => Err(anyhow::anyhow!(
+                    "saving the rotation panicked: {}",
+                    super::jobs_panic_message(payload)
+                )),
+            };
+            JobResult::RotationSaved { result, path, name }
+        });
+        if !spawned {
+            self.rotation_saves_in_flight.remove(&guard_path);
+        }
+    }
+
+    pub(super) fn finish_rotation_saved(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        result: anyhow::Result<()>,
+    ) {
+        self.rotation_saves_in_flight.remove(&path);
+        match result {
+            Ok(()) => {
+                // The file now displays rotated on its own: drop the
+                // session turn and every cache entry derived from the
+                // old bytes, then reload if it is still on screen.
+                self.session_rotation.remove(&path);
+                self.photos.remove(&path);
+                self.thumbs.remove(&path);
+                self.failed_full.remove(&path);
+                self.failed_thumb.remove(&path);
+                self.failed_animation.remove(&path);
+                self.no_animation.remove(&path);
+                if self
+                    .animation
+                    .as_ref()
+                    .is_some_and(|show| show.path() == path)
+                {
+                    self.animation = None;
+                }
+                log::info!("saved rotation to {}", path.display());
+                self.toast = Some(Toast {
+                    text: format!("Saved rotation to {name}"),
+                    until: Instant::now() + TOAST_DURATION,
+                });
+                if self.nav.current_path() == Some(path.as_path()) {
+                    self.on_current_changed();
+                }
+            }
+            Err(error) => {
+                // Keep the session rotation so the user can retry.
+                self.toast = Some(Toast {
+                    text: truncate(&format!("Could not save rotation: {error:#}"), 150),
+                    until: Instant::now() + TOAST_DURATION,
+                });
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
     }
 
     pub(super) fn apply_action(&mut self, action: UiAction) {

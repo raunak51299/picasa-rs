@@ -1096,6 +1096,15 @@ fn read_orientation(path: &Path) -> Option<u8> {
     }
 }
 
+/// Decode a still image at full resolution with its EXIF orientation
+/// already applied to the pixels (for permanent rotation saves, where
+/// the saved file must display upright on its own).
+pub(crate) fn decode_oriented_rgba(path: &Path) -> Result<RgbaImage> {
+    let raw = decode_rgba(path)?;
+    let orientation = orientation_or_default(path);
+    Ok(orient_rgba(&raw, orientation))
+}
+
 /// Orientation for display, defaulting to upright with a debug log when
 /// the EXIF read fails (the decode itself already succeeded).
 fn orientation_or_default(path: &Path) -> u8 {

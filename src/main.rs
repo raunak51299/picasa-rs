@@ -22,6 +22,7 @@ mod preferences;
 mod preview;
 mod renderer;
 mod rotate;
+mod save_rotation;
 mod share;
 #[cfg(windows)]
 mod single_instance;
@@ -278,6 +279,7 @@ CONTROLS:
     Ctrl + Enter        open with the default application
     Ctrl + P            print with the registered print handler
     R / L               rotate the view clockwise / counter-clockwise (session only)
+    Ctrl + S            save the rotation permanently to the file
     Ctrl + Left/Right   rotate the view clockwise / counter-clockwise
     H                   show help
     F5                  refresh the folder listing and retry failed images
