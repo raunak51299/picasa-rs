@@ -34,6 +34,8 @@ winit = "0.30"
 lto = "thin"
 codegen-units = 1
 strip = true
+opt-level = 3
+panic = "abort"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Imaging", "Win32_Networking_WinInet", "Win32_System_Com", "Win32_System_Ole", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
