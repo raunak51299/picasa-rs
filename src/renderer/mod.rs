@@ -17,6 +17,21 @@ use quad_pipeline::{PhotoUniforms, QuadPipelines, ShadowUniforms};
 const DIM_BACKDROP_ALPHA: f64 = 0.75;
 const PHOTO_TEXTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
+/// Device limits this viewer actually needs, derived from the
+/// adapter's: wgpu's defaults everywhere (no storage buffers or push
+/// constants are used anywhere, including egui-wgpu), except the 2D
+/// texture dimension, which keeps the adapter's maximum so large
+/// photos are not silently capped at the 8192px default on adapters
+/// that support more. Requesting the adapter maximum for everything
+/// (`adapter.limits()`) also permits absurd buffer/texture-array
+/// sizes the driver then has to budget bookkeeping for.
+fn requested_limits(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
+    wgpu::Limits {
+        max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d,
+        ..wgpu::Limits::default()
+    }
+}
+
 /// One GPU texture level (a photo's fit or full level), with its sampled
 /// bind group. `opaque` is true when every texel's alpha is 255, which
 /// fill/blend decisions downstream may rely on.
@@ -218,10 +233,12 @@ impl Renderer {
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("picasa-rs-device"),
-            // Ask for everything the adapter offers instead of wgpu's
-            // WebGPU defaults (8192px), so large textures are not silently
-            // capped on adapters that support more.
-            required_limits: adapter.limits(),
+            required_limits: requested_limits(&adapter.limits()),
+            // Our allocations are upload-once/read-many textures and a
+            // handful of tiny uniform buffers: tell wgpu to budget
+            // memory for that pattern instead of its latency-tuned
+            // default.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         }))
         .context("could not create a wgpu device")?;
@@ -829,8 +846,32 @@ fn has_drawable_area(size: PhysicalSize<u32>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_drawable_area, rgba_is_opaque, select_level, texture_buffer_problem};
+    use super::{
+        has_drawable_area, requested_limits, rgba_is_opaque, select_level, texture_buffer_problem,
+    };
     use winit::dpi::PhysicalSize;
+
+    #[test]
+    fn requested_limits_keep_only_the_texture_ceiling_from_the_adapter() {
+        let adapter = wgpu::Limits {
+            max_texture_dimension_2d: 16384,
+            max_buffer_size: 1 << 62,
+            max_storage_buffer_binding_size: 1 << 30,
+            ..wgpu::Limits::default()
+        };
+        let requested = requested_limits(&adapter);
+        // The one raised ceiling: large photos stay uncapped.
+        assert_eq!(requested.max_texture_dimension_2d, 16384);
+        // Everything else falls back to wgpu's conservative defaults
+        // rather than the adapter's permissive maxima.
+        let defaults = wgpu::Limits::default();
+        assert_eq!(requested.max_buffer_size, defaults.max_buffer_size);
+        assert_eq!(
+            requested.max_storage_buffer_binding_size,
+            defaults.max_storage_buffer_binding_size
+        );
+        assert_eq!(requested.max_bind_groups, defaults.max_bind_groups);
+    }
 
     #[test]
     fn a_minimized_window_has_no_drawable_area() {
