@@ -39,9 +39,25 @@ impl App {
                 )
             })
             .collect();
-        for path in budget_targets(&sized, current, PHOTO_CACHE_BYTE_BUDGET) {
-            self.photos.remove(&path);
+        let dropped = budget_targets(&sized, current, PHOTO_CACHE_BYTE_BUDGET);
+        let dropped_bytes: u64 = sized
+            .iter()
+            .filter(|(path, _, _)| dropped.contains(path))
+            .map(|(_, _, bytes)| *bytes)
+            .sum();
+        for path in &dropped {
+            self.photos.remove(path);
         }
+        let retained: u64 = sized
+            .iter()
+            .map(|(_, _, bytes)| *bytes)
+            .sum::<u64>()
+            .saturating_sub(dropped_bytes);
+        log::info!(
+            "photo cache: {} photos, {retained} bytes retained (budget {PHOTO_CACHE_BYTE_BUDGET}), {} thumbnails",
+            self.photos.len(),
+            self.thumbs.len()
+        );
     }
 
     pub(super) fn evict_thumb_cache(&mut self) {

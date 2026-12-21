@@ -351,6 +351,10 @@ impl Shared {
             }
             if *reserved + estimate <= DECODE_MEMORY_BUDGET {
                 *reserved += estimate;
+                log::info!(
+                    "decode memory: {} bytes in flight (budget {DECODE_MEMORY_BUDGET})",
+                    *reserved
+                );
                 return Ok(Some(DecodeReservationGuard {
                     shared: self,
                     bytes: estimate,
