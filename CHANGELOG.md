@@ -5,6 +5,13 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-21
+
+### Changed
+
+- Bottom control bar redesigned with icon buttons, a segmented
+  Fit / 1:1 control, and fixed-width metadata fields.
+
 ## [0.1.2] - 2026-12-21
 
 ### Added
