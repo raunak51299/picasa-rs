@@ -560,6 +560,10 @@ impl Renderer {
     /// pop the camera framing; `texture_width`/`texture_height` keep
     /// describing the fit level.
     pub fn add_full_level(&self, photo: &mut GpuPhoto, full: FullImage) -> Result<()> {
+        // The full level keeps its mip chain: it is also drawn
+        // minified on the way back out from 1:1 toward fit, where a
+        // mip-less level aliases badly (measured 5.6x high-frequency
+        // energy at 26% zoom in Step 2b of the RAM work).
         photo.full = Some(self.create_texture(full)?);
         Ok(())
     }
