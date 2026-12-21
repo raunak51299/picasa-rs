@@ -1,7 +1,7 @@
 //! Parallel header-only EXIF scanner: walk, parse GPS/DateTime/Orientation
 //! from headers (never decode pixels), stream batches to the UI thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::app::UserEvent;
 use crate::info::{exif_datetime_to_unix, gps_coordinates};
 use crate::loader::decoder;
-use crate::map::cache::{CacheEntry, GeoData, load_cache, save_cache};
+use crate::map::cache::{CacheEntry, GeoData, GpsCache, StoredEntry, load_cache, save_cache};
 use crate::map::spatial::{GeoPhoto, latlon_to_mercator};
 
 /// Messages streamed from the scanner thread to the UI thread.
@@ -148,10 +148,7 @@ pub fn parse_header(path: &Path) -> Option<GeoData> {
 
 /// Resolve one file against the cache: hit → cached geo (no file read);
 /// miss → parse headers and return the fresh cache entry to merge.
-fn process_one(
-    path: &Path,
-    cache: &HashMap<PathBuf, CacheEntry>,
-) -> (Option<CacheEntry>, Option<GeoPhoto>) {
+fn process_one(path: &Path, cache: &GpsCache) -> (Option<CacheEntry>, Option<GeoPhoto>) {
     let Ok(metadata) = std::fs::metadata(path) else {
         return (None, None);
     };
@@ -245,7 +242,7 @@ fn run(request: ScanRequest, tx: mpsc::Sender<ScanMsg>) {
     if request.cancel.load(Ordering::Relaxed) {
         return;
     }
-    let mut cache_map: HashMap<PathBuf, CacheEntry> = request
+    let mut cache_map: GpsCache = request
         .cache_path
         .as_ref()
         .map(|path| load_cache(path))
@@ -293,7 +290,20 @@ fn run(request: ScanRequest, tx: mpsc::Sender<ScanMsg>) {
         wake(&request.proxy);
     }
     for entry in std::mem::take(&mut *lock(&updates)) {
-        cache_map.insert(entry.path.clone(), entry);
+        let CacheEntry {
+            path,
+            file_size,
+            mtime,
+            geo,
+        } = entry;
+        cache_map.insert(
+            path,
+            StoredEntry {
+                file_size,
+                mtime,
+                geo,
+            },
+        );
     }
     // Prune to this scan's working set: entries for photos in other
     // folders (or since deleted) would otherwise accumulate forever —
@@ -345,7 +355,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{ScanMsg, ScanRequest, collect_files, parse_header, process_one};
-    use crate::map::cache::{CacheEntry, GeoData};
+    use crate::map::cache::{GeoData, StoredEntry};
 
     /// Minimal JPEG whose APP1 TIFF carries IFD0 (Orientation +
     /// Exif/GPS pointers), an EXIF IFD (DateTimeOriginal 2024:02:29
@@ -539,11 +549,10 @@ mod tests {
         let path = dir.join("cached.jpg");
         std::fs::write(&path, b"not a jpeg at all").unwrap();
         let metadata = std::fs::metadata(&path).unwrap();
-        let mut cache: HashMap<PathBuf, CacheEntry> = HashMap::new();
+        let mut cache: crate::map::cache::GpsCache = HashMap::new();
         cache.insert(
             path.clone(),
-            CacheEntry {
-                path: path.clone(),
+            StoredEntry {
                 file_size: metadata.len(),
                 mtime: super::mtime_secs(&metadata),
                 geo: Some(GeoData {
@@ -634,11 +643,10 @@ mod tests {
         std::fs::write(dir.join("a.jpg"), gps_jpeg_bytes()).unwrap();
         let cache_path = dir.join("gps_cache.bin");
         // Stale entry for a photo in some other folder (or since deleted).
-        let mut seeded = HashMap::new();
+        let mut seeded: crate::map::cache::GpsCache = HashMap::new();
         seeded.insert(
             dir.join("gone.jpg"),
-            CacheEntry {
-                path: dir.join("gone.jpg"),
+            StoredEntry {
                 file_size: 10,
                 mtime: 100,
                 geo: Some(GeoData {

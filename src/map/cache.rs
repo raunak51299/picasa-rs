@@ -104,7 +104,7 @@ pub fn spawn_tile_cache_cleanup(dir: PathBuf) -> Option<std::thread::JoinHandle<
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct GeoData {
     pub lat: f64,
     pub lon: f64,
@@ -119,6 +119,37 @@ pub struct CacheEntry {
     pub mtime: i64,
     /// `None` = file seen, no usable GPS (negative entry: skip re-parsing).
     pub geo: Option<GeoData>,
+}
+
+/// In-memory cache value: everything known about one file except its
+/// path, which lives solely as the map key. `CacheEntry` (the on-disk
+/// shape) stores the path twice — as key and inside the value — so
+/// keeping it in RAM would duplicate a heap allocation per entry for
+/// no benefit; the path is materialized only while writing the file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StoredEntry {
+    pub file_size: u64,
+    pub mtime: i64,
+    pub geo: Option<GeoData>,
+}
+
+/// The GPS cache in memory: path → stored entry (no duplicated paths).
+pub type GpsCache = HashMap<PathBuf, StoredEntry>;
+
+fn strip_paths(entries: HashMap<PathBuf, CacheEntry>) -> GpsCache {
+    entries
+        .into_iter()
+        .map(|(path, entry)| {
+            (
+                path,
+                StoredEntry {
+                    file_size: entry.file_size,
+                    mtime: entry.mtime,
+                    geo: entry.geo,
+                },
+            )
+        })
+        .collect()
 }
 
 /// `%LOCALAPPDATA%\picasa-rs\gps_cache.bin`, falling back to the Roaming
@@ -254,9 +285,9 @@ fn load_inner_with_cap(path: &Path, cap: u64) -> Result<HashMap<PathBuf, CacheEn
 
 /// Load the cache, falling back to empty (with a warning) on any failure —
 /// a corrupt cache must never block photo viewing.
-pub fn load_cache(path: &Path) -> HashMap<PathBuf, CacheEntry> {
+pub fn load_cache(path: &Path) -> GpsCache {
     match load_inner(path) {
-        Ok(entries) => entries,
+        Ok(entries) => strip_paths(entries),
         Err(error) => {
             log::warn!("could not load GPS cache {}: {error:#}", path.display());
             HashMap::new()
@@ -264,9 +295,32 @@ pub fn load_cache(path: &Path) -> HashMap<PathBuf, CacheEntry> {
     }
 }
 
+/// Borrowing view that serializes a [`GpsCache`] in exactly the legacy
+/// `HashMap<PathBuf, CacheEntry>` payload shape (path stored as both
+/// key and value field), constructing each `CacheEntry` on the fly so
+/// saving needs no full-map clone either.
+struct CacheMapRef<'a>(&'a GpsCache);
+
+impl Serialize for CacheMapRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (path, entry) in self.0 {
+            let full = CacheEntry {
+                path: path.clone(),
+                file_size: entry.file_size,
+                mtime: entry.mtime,
+                geo: entry.geo,
+            };
+            map.serialize_entry(path, &full)?;
+        }
+        map.end()
+    }
+}
+
 /// Atomically write the whole cache (tmp file + sync + rename, the
 /// `preferences` save pattern) so a crash never truncates it.
-pub fn save_cache(path: &Path, entries: &HashMap<PathBuf, CacheEntry>) -> Result<()> {
+pub fn save_cache(path: &Path, entries: &GpsCache) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -277,7 +331,7 @@ pub fn save_cache(path: &Path, entries: &HashMap<PathBuf, CacheEntry>) -> Result
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&VERSION_CURRENT.to_le_bytes());
     // Encode the map by reference: no full-map clone on every save.
-    let payload = bincode::serde::encode_to_vec(entries, bincode::config::standard())
+    let payload = bincode::serde::encode_to_vec(CacheMapRef(entries), bincode::config::standard())
         .context("could not encode GPS cache")?;
     bytes.extend_from_slice(&payload);
 
@@ -309,8 +363,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        CacheEntry, GeoData, MAX_CACHE_BYTES, load_cache, load_inner_with_cap, plan_tile_eviction,
-        save_cache,
+        GeoData, GpsCache, MAX_CACHE_BYTES, StoredEntry, load_cache, load_inner_with_cap,
+        plan_tile_eviction, save_cache,
     };
 
     #[test]
@@ -389,12 +443,11 @@ mod tests {
         )
     }
 
-    fn sample_entries() -> HashMap<PathBuf, CacheEntry> {
+    fn sample_entries() -> GpsCache {
         let mut entries = HashMap::new();
         entries.insert(
             PathBuf::from("a.jpg"),
-            CacheEntry {
-                path: PathBuf::from("a.jpg"),
+            StoredEntry {
                 file_size: 1234,
                 mtime: 1_700_000_000,
                 geo: Some(GeoData {
@@ -407,8 +460,7 @@ mod tests {
         );
         entries.insert(
             PathBuf::from("b.jpg"),
-            CacheEntry {
-                path: PathBuf::from("b.jpg"),
+            StoredEntry {
                 file_size: 42,
                 mtime: 0,
                 geo: None,
@@ -460,6 +512,28 @@ mod tests {
     }
 
     #[test]
+    fn saved_payload_is_still_the_legacy_hashmap_of_entries() {
+        // The in-memory cache dropped its duplicated paths, but the
+        // file must stay decodable as the v2 HashMap<PathBuf,
+        // CacheEntry> payload (entry.path == key for every entry).
+        let (_temp_dir, path) = temp_path("legacy-payload");
+        let entries = sample_entries();
+        save_cache(&path, &entries).unwrap();
+
+        let decoded = load_inner_with_cap(&path, MAX_CACHE_BYTES).unwrap();
+        assert_eq!(decoded.len(), entries.len());
+        for (key, entry) in &decoded {
+            assert_eq!(&entry.path, key);
+            let stored = entries.get(key).expect("key must round-trip");
+            assert_eq!(entry.file_size, stored.file_size);
+            assert_eq!(entry.mtime, stored.mtime);
+            assert_eq!(entry.geo, stored.geo);
+        }
+        // And the public loader returns the de-duplicated shape.
+        assert_eq!(load_cache(&path), entries);
+    }
+
+    #[test]
     fn corrupt_and_wrong_version_load_empty() {
         let (_temp_dir, path) = temp_path("corrupt");
         std::fs::write(&path, b"garbage-data").unwrap();
@@ -507,53 +581,46 @@ mod tests {
             timestamp: 1_709_208_000,
             orientation: 6,
         };
-        let mut entries = HashMap::new();
+        let mut entries: GpsCache = HashMap::new();
         let mut insert = |name: &str, geo: Option<GeoData>| {
             entries.insert(
                 PathBuf::from(name),
-                CacheEntry {
-                    path: PathBuf::from(name),
+                StoredEntry {
                     file_size: 10,
                     mtime: 100,
                     geo,
                 },
             );
         };
-        insert("valid.jpg", Some(valid.clone()));
+        insert("valid.jpg", Some(valid));
         insert("negative.jpg", None);
         insert(
             "nan.jpg",
             Some(GeoData {
                 lat: f64::NAN,
-                ..valid.clone()
+                ..valid
             }),
         );
-        insert(
-            "lat-out-of-range.jpg",
-            Some(GeoData {
-                lat: 91.0,
-                ..valid.clone()
-            }),
-        );
+        insert("lat-out-of-range.jpg", Some(GeoData { lat: 91.0, ..valid }));
         insert(
             "lon-out-of-range.jpg",
             Some(GeoData {
                 lon: -181.0,
-                ..valid.clone()
+                ..valid
             }),
         );
         insert(
             "bad-orientation.jpg",
             Some(GeoData {
                 orientation: 9,
-                ..valid.clone()
+                ..valid
             }),
         );
         insert(
             "extreme-timestamp.jpg",
             Some(GeoData {
                 timestamp: i64::MAX,
-                ..valid.clone()
+                ..valid
             }),
         );
         save_cache(&path, &entries).unwrap();
