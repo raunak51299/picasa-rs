@@ -5,6 +5,8 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
 ### Added
 
 - `Ctrl+S` saves the current rotation permanently to the file:
@@ -13,6 +15,11 @@ Notable changes to picasa-rs. Format follows
 - Memory budgets are tunable in Settings → Preferences (and
   `config.toml`): photo cache size (default 512 MiB), decode
   memory budget (default 512 MiB), and cache radius (default 4).
+
+### Fixed
+
+- The filmstrip selection highlight no longer spills past the
+  strip's rounded corners in one- or two-photo folders.
 
 ## [0.1.1] - 2026-12-20
 
