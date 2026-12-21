@@ -12,15 +12,8 @@ use super::{
     SettingsTab, TITLE_BAR_HEIGHT, UiAction, truncate,
 };
 
-/// Fixed widths for the control bar's dynamic readouts, so photos with
-/// different names, sizes, or angles cannot resize the bar. The name
-/// slot is kept modest (long names truncate, with the full text on
-/// hover) so the left end doesn't outweigh the rest of the pill.
-const NAME_READOUT_WIDTH: f32 = 150.0;
-const DIMENSIONS_READOUT_WIDTH: f32 = 96.0;
-const INDEX_READOUT_WIDTH: f32 = 76.0;
-const ZOOM_READOUT_WIDTH: f32 = 64.0;
-const ROTATION_READOUT_WIDTH: f32 = 40.0;
+/// Fixed width of the slideshow panel's interval readout, so changing
+/// values do not resize the panel.
 const INTERVAL_READOUT_WIDTH: f32 = 30.0;
 
 impl App {
@@ -94,11 +87,7 @@ impl App {
                 .map(|photo| format!("{} × {}", photo.display_width, photo.display_height))
                 .unwrap_or_else(|| "—".to_string());
             let zoom = if self.camera.has_image() {
-                if self.camera.fit_mode {
-                    format!("Fit {:.0}%", self.camera.zoom_percent())
-                } else {
-                    format!("{:.0}%", self.camera.zoom_percent())
-                }
+                format!("{:.0}%", self.camera.zoom_percent())
             } else {
                 "—".to_string()
             };
@@ -110,60 +99,56 @@ impl App {
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_black_alpha((190.0 * alpha) as u8))
+                        .fill(egui::Color32::from_rgba_unmultiplied(
+                            24,
+                            25,
+                            28,
+                            (226.0 * alpha) as u8,
+                        ))
                         .stroke(egui::Stroke::new(
                             1.0,
-                            egui::Color32::from_white_alpha((22.0 * alpha) as u8),
+                            egui::Color32::from_white_alpha((31.0 * alpha) as u8),
                         ))
-                        .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .shadow(egui::Shadow {
+                            offset: [0, 4],
+                            blur: 18,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha((110.0 * alpha) as u8),
+                        })
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(14, 8))
                         .show(ui, |ui| {
                             ui.set_opacity(alpha);
                             // In a photo-sized window the single HUD row can be
                             // wider than the window. Wrap it instead of letting
                             // the edges clip.
-                            ui.set_max_width((ctx.content_rect().width() - 32.0).max(200.0));
-                            ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.set_max_width((ctx.content_rect().width() - 40.0).max(200.0));
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             ui.horizontal_wrapped(|ui| {
-                                name_readout(ui, &file_name);
-                                readout(
-                                    ui,
-                                    DIMENSIONS_READOUT_WIDTH,
-                                    Some(
-                                        egui::RichText::new(dimensions)
-                                            .size(12.0)
-                                            .color(egui::Color32::from_gray(160)),
-                                    ),
-                                );
-                                ui.separator();
-                                readout(
-                                    ui,
-                                    INDEX_READOUT_WIDTH,
-                                    Some(
-                                        egui::RichText::new(index_label)
-                                            .size(12.0)
-                                            .color(egui::Color32::from_gray(185)),
-                                    ),
-                                );
-                                readout(
-                                    ui,
-                                    ROTATION_READOUT_WIDTH,
-                                    (rotation != 0).then(|| {
-                                        egui::RichText::new(format!("{rotation}°"))
-                                            .size(12.0)
-                                            .color(egui::Color32::from_gray(185))
-                                    }),
-                                );
-                                ui.separator();
+                                hud_icon_glyph(ui, HudIcon::Image, egui::Color32::from_gray(190));
+                                hud_name(ui, &file_name);
+                                hud_muted_text(ui, "•");
+                                hud_muted_slot(ui, HUD_DIMENSIONS_WIDTH, &dimensions);
+                                hud_muted_text(ui, "•");
+                                hud_muted_slot(ui, HUD_INDEX_WIDTH, &index_label);
+                                hud_divider(ui);
 
                                 // Playback and interval controls live in the
                                 // panel this button opens, not on the bar.
-                                if small_button(ui, "Slideshow").clicked() {
+                                if hud_pill_button(
+                                    ui,
+                                    HudIcon::Play,
+                                    "Slideshow",
+                                    HudButtonStyle::Neutral,
+                                )
+                                .on_hover_text("Slideshow (S or Space)")
+                                .clicked()
+                                {
                                     actions.push(UiAction::ToggleSlideshowPanel);
                                 }
-                                ui.separator();
+                                hud_divider(ui);
 
-                                if small_button(ui, "−").clicked() {
+                                if hud_icon_button(ui, HudIcon::Minus, "Zoom out (−)").clicked() {
                                     actions.push(UiAction::ZoomOut);
                                 }
 
@@ -175,54 +160,66 @@ impl App {
                                 } else {
                                     (10.0, 400.0)
                                 };
-                                let mut zoom_value = if self.camera.has_image() {
+                                let zoom_value = if self.camera.has_image() {
                                     self.camera.zoom_percent().clamp(min_zoom, max_zoom)
                                 } else {
                                     100.0
                                 };
-                                ui.spacing_mut().slider_width = 90.0;
-                                let slider =
-                                    egui::Slider::new(&mut zoom_value, min_zoom..=max_zoom)
-                                        .logarithmic(true)
-                                        .show_value(false);
-                                if ui.add(slider).changed() {
-                                    actions.push(UiAction::SetZoom(zoom_value / 100.0));
+                                if let Some(value) =
+                                    hud_zoom_slider(ui, zoom_value, min_zoom, max_zoom)
+                                {
+                                    actions.push(UiAction::SetZoom(value / 100.0));
                                 }
 
-                                if small_button(ui, "+").clicked() {
+                                if hud_icon_button(ui, HudIcon::Plus, "Zoom in (+)").clicked() {
                                     actions.push(UiAction::ZoomIn);
                                 }
-                                // Zoom feedback lives with the zoom
-                                // controls, not next to the photo index.
-                                readout(
-                                    ui,
-                                    ZOOM_READOUT_WIDTH,
-                                    Some(
-                                        egui::RichText::new(zoom)
-                                            .size(12.0)
-                                            .color(egui::Color32::from_gray(185)),
-                                    ),
-                                );
+                                hud_value_pill(ui, &zoom);
 
-                                if small_button(ui, "Fit").clicked() {
-                                    actions.push(UiAction::Fit);
+                                let actual_size = self.camera.has_image()
+                                    && !self.camera.fit_mode
+                                    && (self.camera.zoom_percent() - 100.0).abs() < 0.5;
+                                match hud_segmented(
+                                    ui,
+                                    [("Fit", "Fit to window (0)"), ("1:1", "Actual size (1)")],
+                                    if self.camera.fit_mode {
+                                        Some(0)
+                                    } else if actual_size {
+                                        Some(1)
+                                    } else {
+                                        None
+                                    },
+                                ) {
+                                    Some(0) => actions.push(UiAction::Fit),
+                                    Some(_) => actions.push(UiAction::ActualSize),
+                                    None => {}
                                 }
-                                if small_button(ui, "1:1").clicked() {
-                                    actions.push(UiAction::ActualSize);
-                                }
-                                if small_button(ui, "↺")
-                                    .on_hover_text("Rotate counter-clockwise (session only)")
-                                    .clicked()
+                                let rotation_hint = if rotation == 0 {
+                                    String::new()
+                                } else {
+                                    format!(" — now {rotation}°")
+                                };
+                                if hud_icon_button(
+                                    ui,
+                                    HudIcon::RotateCcw,
+                                    &format!(
+                                        "Rotate counter-clockwise (L, session only){rotation_hint}"
+                                    ),
+                                )
+                                .clicked()
                                 {
                                     actions.push(UiAction::RotateView(false));
                                 }
-                                if small_button(ui, "↻")
-                                    .on_hover_text("Rotate clockwise (session only)")
-                                    .clicked()
+                                if hud_icon_button(
+                                    ui,
+                                    HudIcon::RotateCw,
+                                    &format!("Rotate clockwise (R, session only){rotation_hint}"),
+                                )
+                                .clicked()
                                 {
                                     actions.push(UiAction::RotateView(true));
                                 }
-                                ui.separator();
+                                hud_divider(ui);
                                 if let Some(scope) = &self.map_scope {
                                     ui.label(
                                         egui::RichText::new(format!(
@@ -235,22 +232,30 @@ impl App {
                                     if small_button(ui, "Clear").clicked() {
                                         actions.push(UiAction::ClearMapFilter);
                                     }
-                                    ui.separator();
+                                    hud_divider(ui);
                                 }
-                                if small_button(ui, "Map").clicked() {
+                                if hud_icon_button(ui, HudIcon::Pin, "Map (M)").clicked() {
                                     actions.push(UiAction::ToggleMap);
                                 }
-                                if small_button(ui, "Share").clicked() {
+                                if hud_icon_button(ui, HudIcon::Share, "Share (C)").clicked() {
                                     actions.push(UiAction::ToggleShare);
                                 }
-                                if small_button(ui, "Info").clicked() {
+                                if hud_icon_button(ui, HudIcon::Info, "Info (I)").clicked() {
                                     actions.push(UiAction::ToggleInfo);
                                 }
-                                if small_button(ui, "Settings").clicked() {
+                                if hud_icon_button(ui, HudIcon::Gear, "Settings").clicked() {
                                     actions.push(UiAction::ToggleSettings);
                                 }
-                                ui.separator();
-                                if delete_button(ui).clicked() {
+                                hud_divider(ui);
+                                if hud_pill_button(
+                                    ui,
+                                    HudIcon::Trash,
+                                    "Delete",
+                                    HudButtonStyle::Destructive,
+                                )
+                                .on_hover_text("Delete (Del)")
+                                .clicked()
+                                {
                                     actions.push(UiAction::Delete);
                                 }
                             });
@@ -1782,20 +1787,6 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.end_row();
 }
 
-/// Draw the file name in a fixed-width slot. A truncated `Label` shows its full
-/// text on hover by default, which reveals the whole name.
-fn name_readout(ui: &mut egui::Ui, name: &str) {
-    let height = ui.spacing().interact_size.y;
-    let (rect, _) =
-        ui.allocate_exact_size(egui::vec2(NAME_READOUT_WIDTH, height), egui::Sense::hover());
-    let mut label_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    label_ui.add(egui::Label::new(egui::RichText::new(name).size(13.0).strong()).truncate());
-}
-
 /// Draw a readout in a fixed-width, right-aligned slot so changing values do
 /// not resize the control bar.
 fn readout(ui: &mut egui::Ui, width: f32, text: Option<egui::RichText>) {
@@ -1846,42 +1837,427 @@ fn info_panel_scroll_height(screen_height: f32) -> f32 {
     (info_panel_height(screen_height) - 32.0 - 30.0).max(80.0)
 }
 
-/// The bar's Delete button: like `small_button`, but with a muted-red
-/// hover fill so it stays visually separate from Info while remaining
-/// quiet at rest. Painted by hand because `egui::Button` cannot switch
-/// its fill on hover.
-fn delete_button(ui: &mut egui::Ui) -> egui::Response {
-    let label = "Delete";
-    let font = egui::FontId::proportional(12.0);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HudIcon {
+    Image,
+    Play,
+    Minus,
+    Plus,
+    RotateCcw,
+    RotateCw,
+    Pin,
+    Share,
+    Info,
+    Gear,
+    Trash,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HudButtonStyle {
+    Neutral,
+    Destructive,
+}
+
+const HUD_ROW_HEIGHT: f32 = 26.0;
+const HUD_NAME_WIDTH: f32 = 170.0;
+const HUD_DIMENSIONS_WIDTH: f32 = 96.0;
+const HUD_INDEX_WIDTH: f32 = 90.0;
+const HUD_ICON_COLOR: egui::Color32 = egui::Color32::from_gray(205);
+
+/// Strokes `icon` centred on `center` within roughly a 16px box.
+fn paint_hud_icon(
+    painter: &egui::Painter,
+    icon: HudIcon,
+    center: egui::Pos2,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(1.5, color);
+    let p = |x: f32, y: f32| center + egui::vec2(x, y);
+    let line = |a: egui::Pos2, b: egui::Pos2| {
+        painter.line_segment([a, b], stroke);
+    };
+    let poly = |points: Vec<egui::Pos2>| {
+        painter.add(egui::Shape::line(points, stroke));
+    };
+    match icon {
+        HudIcon::Image => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, egui::vec2(12.0, 15.0)),
+                2.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            poly(vec![
+                p(-4.0, 4.5),
+                p(-1.0, 0.5),
+                p(1.0, 3.0),
+                p(2.5, 1.5),
+                p(4.0, 4.5),
+            ]);
+            painter.circle_filled(p(-2.0, -3.5), 1.4, color);
+        }
+        HudIcon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(-4.0, -6.0), p(-4.0, 6.0), p(6.0, 0.0)],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        HudIcon::Minus => line(p(-5.0, 0.0), p(5.0, 0.0)),
+        HudIcon::Plus => {
+            line(p(-5.0, 0.0), p(5.0, 0.0));
+            line(p(0.0, -5.0), p(0.0, 5.0));
+        }
+        HudIcon::RotateCcw | HudIcon::RotateCw => {
+            let mirror = if icon == HudIcon::RotateCw { 1.0 } else { -1.0 };
+            let radius = 6.5_f32;
+            let at = |angle: f32| p(mirror * radius * angle.cos(), radius * angle.sin());
+            let (start, sweep) = (-60.0_f32.to_radians(), 300.0_f32.to_radians());
+            let steps = 24;
+            poly(
+                (0..=steps)
+                    .map(|i| at(start + sweep * i as f32 / steps as f32))
+                    .collect(),
+            );
+            let end = start + sweep;
+            let tip = at(end);
+            let tangent = egui::vec2(-mirror * end.sin(), end.cos()).normalized();
+            let normal = egui::vec2(-tangent.y, tangent.x);
+            let head = tip + tangent * 2.5;
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    head,
+                    tip - tangent * 2.5 + normal * 3.4,
+                    tip - tangent * 2.5 - normal * 3.4,
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        HudIcon::Pin => {
+            painter.circle_stroke(p(0.0, -2.5), 4.8, stroke);
+            line(p(-3.6, 1.0), p(0.0, 7.0));
+            line(p(3.6, 1.0), p(0.0, 7.0));
+            painter.circle_filled(p(0.0, -2.5), 1.5, color);
+        }
+        HudIcon::Share => {
+            poly(vec![
+                p(-4.0, -1.0),
+                p(-6.0, -1.0),
+                p(-6.0, 6.5),
+                p(6.0, 6.5),
+                p(6.0, -1.0),
+                p(4.0, -1.0),
+            ]);
+            line(p(0.0, 3.5), p(0.0, -7.0));
+            poly(vec![p(-3.5, -3.5), p(0.0, -7.0), p(3.5, -3.5)]);
+        }
+        HudIcon::Info => {
+            painter.circle_stroke(center, 7.5, stroke);
+            painter.circle_filled(p(0.0, -3.2), 1.0, color);
+            line(p(0.0, -0.5), p(0.0, 4.2));
+        }
+        HudIcon::Gear => {
+            painter.circle_stroke(center, 2.6, stroke);
+            painter.circle_stroke(center, 5.4, stroke);
+            for tooth in 0..8 {
+                let direction = egui::Vec2::angled(tooth as f32 * std::f32::consts::FRAC_PI_4);
+                painter.line_segment(
+                    [center + direction * 5.4, center + direction * 7.6],
+                    egui::Stroke::new(2.2, color),
+                );
+            }
+        }
+        HudIcon::Trash => {
+            line(p(-6.0, -4.0), p(6.0, -4.0));
+            poly(vec![
+                p(-2.0, -4.0),
+                p(-2.0, -6.5),
+                p(2.0, -6.5),
+                p(2.0, -4.0),
+            ]);
+            poly(vec![p(-4.5, -4.0), p(-3.7, 6.5), p(3.7, 6.5), p(4.5, -4.0)]);
+            line(p(-1.5, -1.0), p(-1.5, 4.0));
+            line(p(1.5, -1.0), p(1.5, 4.0));
+        }
+    }
+}
+
+/// A non-interactive icon, e.g. the file glyph before the name.
+fn hud_icon_glyph(ui: &mut egui::Ui, icon: HudIcon, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, HUD_ROW_HEIGHT), egui::Sense::hover());
+    paint_hud_icon(ui.painter(), icon, rect.center(), color);
+}
+
+/// A borderless icon button that lights up on hover; the tooltip carries the
+/// action name and its shortcut.
+fn hud_icon_button(ui: &mut egui::Ui, icon: HudIcon, tooltip: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(HUD_ROW_HEIGHT, HUD_ROW_HEIGHT),
+        egui::Sense::click(),
+    );
+    let hovered = response.hovered();
+    if hovered {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(8),
+            egui::Color32::from_white_alpha(22),
+        );
+    }
+    let color = if hovered {
+        egui::Color32::WHITE
+    } else {
+        HUD_ICON_COLOR
+    };
+    paint_hud_icon(ui.painter(), icon, rect.center(), color);
+    response
+        .on_hover_text(tooltip)
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Rounded button with an icon and a label. The destructive style carries a
+/// muted red tint so it reads as separate from the neutral controls.
+fn hud_pill_button(
+    ui: &mut egui::Ui,
+    icon: HudIcon,
+    label: &str,
+    style: HudButtonStyle,
+) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
     let text_width = ui
         .painter()
         .layout_no_wrap(label.into(), font.clone(), egui::Color32::WHITE)
         .rect
         .width();
-    // Same metrics as `small_button`: text plus button padding, 24px tall.
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(text_width + 16.0, 24.0), egui::Sense::click());
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(12.0 + 14.0 + 6.0 + text_width + 12.0, HUD_ROW_HEIGHT),
+        egui::Sense::click(),
+    );
     let hovered = response.hovered();
-    let fill = if hovered {
-        egui::Color32::from_rgba_unmultiplied(190, 52, 52, 160)
-    } else {
-        egui::Color32::from_white_alpha(14)
+    let (fill, border, text_color) = match (style, hovered) {
+        (HudButtonStyle::Neutral, false) => (
+            egui::Color32::from_white_alpha(18),
+            egui::Color32::from_white_alpha(38),
+            egui::Color32::from_gray(238),
+        ),
+        (HudButtonStyle::Neutral, true) => (
+            egui::Color32::from_white_alpha(34),
+            egui::Color32::from_white_alpha(60),
+            egui::Color32::WHITE,
+        ),
+        (HudButtonStyle::Destructive, false) => (
+            egui::Color32::from_rgba_unmultiplied(200, 58, 66, 190),
+            egui::Color32::from_rgba_unmultiplied(236, 100, 106, 200),
+            egui::Color32::WHITE,
+        ),
+        (HudButtonStyle::Destructive, true) => (
+            egui::Color32::from_rgba_unmultiplied(222, 70, 78, 225),
+            egui::Color32::from_rgba_unmultiplied(255, 130, 134, 240),
+            egui::Color32::WHITE,
+        ),
     };
-    let text_color = if hovered {
-        egui::Color32::from_rgb(255, 232, 232)
-    } else {
-        egui::Color32::from_rgb(232, 234, 240)
-    };
-    let painter = ui.painter().with_clip_rect(rect);
-    painter.rect_filled(rect, egui::CornerRadius::same(9), fill);
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        egui::CornerRadius::same(8),
+        fill,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    paint_hud_icon(
+        painter,
+        icon,
+        egui::pos2(rect.left() + 12.0 + 7.0, rect.center().y),
+        text_color,
+    );
     painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
+        egui::pos2(rect.left() + 12.0 + 14.0 + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
         label,
         font,
         text_color,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 1px vertical rule separating logical groups of the bar.
+fn hud_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 20.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 0.0, egui::Color32::from_white_alpha(31));
+}
+
+/// Muted text in a fixed-width slot so changing values do not resize the bar.
+fn hud_muted_slot(ui: &mut egui::Ui, width: f32, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HUD_ROW_HEIGHT), egui::Sense::hover());
+    ui.painter().with_clip_rect(rect).text(
+        egui::pos2(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        text,
+        egui::FontId::proportional(13.0),
+        egui::Color32::from_gray(150),
+    );
+}
+
+fn hud_muted_text(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(13.0)
+            .color(egui::Color32::from_gray(150)),
+    );
+}
+
+/// File name in a fixed-width slot so the bar keeps one width from photo to
+/// photo; longer names end in an ellipsis. A truncated `Label` shows its full
+/// text on hover by default, which reveals the whole name, so it is drawn in
+/// a child ui instead.
+fn hud_name(ui: &mut egui::Ui, name: &str) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(HUD_NAME_WIDTH, HUD_ROW_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let mut label_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    label_ui.add(
+        egui::Label::new(
+            egui::RichText::new(name)
+                .size(13.0)
+                .strong()
+                .color(egui::Color32::WHITE),
+        )
+        .truncate(),
+    );
+}
+
+/// Fixed-width rounded badge, so a changing value does not resize the bar.
+fn hud_value_pill(ui: &mut egui::Ui, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(52.0, HUD_ROW_HEIGHT), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(8),
+        egui::Color32::from_white_alpha(20),
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(13.0),
+        egui::Color32::from_gray(225),
+    );
+}
+
+/// Two-option toggle; the active option gets a raised pill. Returns the
+/// index clicked this frame. `active` is `None` when neither applies.
+fn hud_segmented(
+    ui: &mut egui::Ui,
+    options: [(&str, &str); 2],
+    active: Option<usize>,
+) -> Option<usize> {
+    const SEGMENT_WIDTH: f32 = 38.0;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(SEGMENT_WIDTH * 2.0 + 4.0, HUD_ROW_HEIGHT),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect(
+        rect,
+        egui::CornerRadius::same(8),
+        egui::Color32::from_black_alpha(70),
+        egui::Stroke::new(1.0, egui::Color32::from_white_alpha(31)),
+        egui::StrokeKind::Inside,
+    );
+    let mut clicked = None;
+    for (index, (label, tooltip)) in options.into_iter().enumerate() {
+        let segment = egui::Rect::from_min_size(
+            rect.min + egui::vec2(2.0 + SEGMENT_WIDTH * index as f32, 2.0),
+            egui::vec2(SEGMENT_WIDTH, HUD_ROW_HEIGHT - 4.0),
+        );
+        let response = ui
+            .interact(
+                segment,
+                ui.scope_id().with(("hud-segment", index)),
+                egui::Sense::click(),
+            )
+            .on_hover_text(tooltip)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let is_active = active == Some(index);
+        if is_active || response.hovered() {
+            ui.painter().rect_filled(
+                segment,
+                egui::CornerRadius::same(6),
+                egui::Color32::from_white_alpha(if is_active { 38 } else { 14 }),
+            );
+        }
+        ui.painter().text(
+            segment.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(13.0),
+            if is_active {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_gray(160)
+            },
+        );
+        if response.clicked() {
+            clicked = Some(index);
+        }
+    }
+    clicked
+}
+
+/// Thin logarithmic zoom slider with a filled active portion and a round
+/// thumb. Returns the new value (in percent) when the user changed it.
+fn hud_zoom_slider(ui: &mut egui::Ui, value: f32, min: f32, max: f32) -> Option<f32> {
+    const WIDTH: f32 = 120.0;
+    const THUMB_RADIUS: f32 = 7.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(WIDTH, HUD_ROW_HEIGHT),
+        egui::Sense::click_and_drag(),
+    );
+    let (log_min, log_max) = (min.max(0.01).ln(), max.max(min + 0.01).ln());
+    let track_left = rect.left() + THUMB_RADIUS;
+    let track_right = rect.right() - THUMB_RADIUS;
+    let mut changed = None;
+    if (response.is_pointer_button_down_on() || response.dragged())
+        && let Some(pos) = response.interact_pointer_pos()
+    {
+        let t = ((pos.x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
+        let new_value = (log_min + t * (log_max - log_min)).exp();
+        if (new_value - value).abs() > f32::EPSILON {
+            changed = Some(new_value.clamp(min, max));
+        }
+    }
+    let shown = changed.unwrap_or(value).clamp(min, max);
+    let t = ((shown.ln() - log_min) / (log_max - log_min)).clamp(0.0, 1.0);
+    let thumb_x = track_left + t * (track_right - track_left);
+    let y = rect.center().y;
+    let painter = ui.painter();
+    let track = egui::Rect::from_min_max(
+        egui::pos2(track_left, y - 1.5),
+        egui::pos2(track_right, y + 1.5),
+    );
+    painter.rect_filled(track, 1.5, egui::Color32::from_white_alpha(46));
+    painter.rect_filled(
+        egui::Rect::from_min_max(track.min, egui::pos2(thumb_x, track.max.y)),
+        1.5,
+        egui::Color32::from_gray(190),
+    );
+    let thumb_stroke = if response.hovered() || response.dragged() {
+        egui::Color32::WHITE
+    } else {
+        egui::Color32::from_gray(225)
+    };
+    painter.circle(
+        egui::pos2(thumb_x, y),
+        THUMB_RADIUS - 1.0,
+        egui::Color32::from_gray(172),
+        egui::Stroke::new(1.5, thumb_stroke),
+    );
+    changed
 }
 
 #[derive(Clone, Copy)]
@@ -2133,17 +2509,8 @@ fn parse_percent_fraction(text: &str) -> Option<f64> {
 mod tests {
     use super::*;
 
-    struct Row<'a> {
-        name: &'a str,
-        dimensions: &'a str,
-        index: &'a str,
-        zoom: &'a str,
-        rotation: i32,
-    }
-
-    /// Width of a control row built from the same fixed-width readouts as the
-    /// real bar.
-    fn row_width(row: &Row<'_>) -> f32 {
+    /// Width a HUD widget takes in a fresh row.
+    fn widget_width(mut add: impl FnMut(&mut egui::Ui)) -> f32 {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -2155,33 +2522,8 @@ mod tests {
         let mut width = 0.0;
         let mut output = ctx.run_ui(input, |ui| {
             width = ui
-                .horizontal_wrapped(|ui| {
-                    name_readout(ui, row.name);
-                    readout(
-                        ui,
-                        DIMENSIONS_READOUT_WIDTH,
-                        Some(egui::RichText::new(row.dimensions).size(12.0)),
-                    );
-                    ui.separator();
-                    readout(
-                        ui,
-                        INDEX_READOUT_WIDTH,
-                        Some(egui::RichText::new(row.index).size(12.0)),
-                    );
-                    readout(
-                        ui,
-                        ROTATION_READOUT_WIDTH,
-                        (row.rotation != 0)
-                            .then(|| egui::RichText::new(format!("{}°", row.rotation)).size(12.0)),
-                    );
-                    ui.separator();
-                    // Zoom readout sits with the zoom controls on the
-                    // real bar (the slider itself is not replicated here).
-                    readout(
-                        ui,
-                        ZOOM_READOUT_WIDTH,
-                        Some(egui::RichText::new(row.zoom).size(12.0)),
-                    );
+                .horizontal(|ui| {
+                    add(ui);
                     ui.min_rect().width()
                 })
                 .inner;
@@ -2191,22 +2533,26 @@ mod tests {
     }
 
     #[test]
-    fn readout_slots_keep_the_bar_width_static() {
-        let short = Row {
-            name: "photo-0001.jpg",
-            dimensions: "1600 × 1200",
-            index: "1 / 400",
-            zoom: "Fit 72%",
-            rotation: 0,
+    fn zoom_pill_keeps_the_bar_width_static() {
+        assert_eq!(
+            widget_width(|ui| hud_value_pill(ui, "7%")),
+            widget_width(|ui| hud_value_pill(ui, "1600%"))
+        );
+    }
+
+    #[test]
+    fn metadata_slots_keep_the_bar_width_static() {
+        let row = |name: &str, dimensions: &str, index: &str| {
+            widget_width(|ui| {
+                hud_name(ui, name);
+                hud_muted_slot(ui, HUD_DIMENSIONS_WIDTH, dimensions);
+                hud_muted_slot(ui, HUD_INDEX_WIDTH, index);
+            })
         };
-        let long = Row {
-            name: "a-very-long-photo-name-that-must-be-truncated.jpg",
-            dimensions: "99999 × 99999",
-            index: "99999 / 99999",
-            zoom: "Fit 1600%",
-            rotation: 359,
-        };
-        assert_eq!(row_width(&short), row_width(&long));
+        let short = row("a.jpg", "800 × 600", "1 / 3");
+        let long = row(&"x".repeat(300), "99999 × 99999", "99999 / 99999");
+        assert_eq!(short, long);
+        assert!(short > HUD_NAME_WIDTH, "{short}");
     }
 
     #[test]
