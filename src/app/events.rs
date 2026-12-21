@@ -145,10 +145,10 @@ impl App {
                     return;
                 };
                 let is_current = index == self.nav.current();
-                let gpu = match renderer.create_photo_from_fit(&full) {
+                let gpu = match renderer.create_photo_from_fit(full) {
                     Ok(gpu) => gpu,
                     Err(error) => {
-                        log::error!("could not upload {}: {error:#}", full.path.display());
+                        log::error!("could not upload {}: {error:#}", path.display());
                         let message = format!("{error:#}");
                         // Mirror the Error handler's ordering: record the
                         // failure first (only when no copy is loaded — a
@@ -241,7 +241,7 @@ impl App {
                                 full
                             };
                         let photo = self.photos.get_mut(&path).expect("entry checked above");
-                        renderer.add_full_level(photo, &full)
+                        renderer.add_full_level(photo, full)
                     };
                     match result {
                         Ok(()) => self.evict_photo_cache(),

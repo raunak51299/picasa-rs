@@ -394,19 +394,21 @@ impl Renderer {
 
     /// Create a GPU texture (with mipmaps and sampled bind group) from any
     /// decoded image's raw RGBA pixels. Used for both the fit and full
-    /// levels of a photo.
-    pub fn create_texture(&self, img: &FullImage) -> Result<PhotoTexture> {
+    /// levels of a photo. Takes the image by value so the CPU pixel
+    /// buffer is dropped the moment the upload copies it to the GPU
+    /// (see `create_texture_rgba`) instead of lingering in the caller.
+    pub fn create_texture(&self, img: FullImage) -> Result<PhotoTexture> {
         if let Some(problem) =
             texture_buffer_problem(img.width, img.height, img.width, img.height, img.rgba.len())
         {
             anyhow::bail!("photo {}x{} rejected: {problem}", img.width, img.height);
         }
-        self.create_texture_rgba(&img.rgba, img.width, img.height, "photo_texture")
+        self.create_texture_rgba(img.rgba, img.width, img.height, "photo_texture")
     }
 
     fn create_texture_rgba(
         &self,
-        rgba: &[u8],
+        rgba: Vec<u8>,
         width: u32,
         height: u32,
         label: &'static str,
@@ -442,7 +444,7 @@ impl Renderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            rgba,
+            &rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(4 * width),
@@ -450,6 +452,11 @@ impl Renderer {
             },
             size,
         );
+        // write_texture copies into a staging buffer before returning,
+        // so the CPU pixels are dead weight from here on: free them
+        // before mip generation instead of holding tens of MB during it.
+        let opaque = rgba_is_opaque(&rgba);
+        drop(rgba);
 
         let t_upload = t0.elapsed();
         self.mipmaps
@@ -485,7 +492,7 @@ impl Renderer {
         Ok(PhotoTexture {
             width,
             height,
-            opaque: rgba_is_opaque(rgba),
+            opaque,
             _texture: texture,
             bind_group,
         })
@@ -497,15 +504,23 @@ impl Renderer {
     /// image (and a later full level never pops it). The UV transform
     /// depends only on orientation, so it comes from a tiny `FullImage`
     /// shim carrying the source dimensions and no pixels.
-    pub fn create_photo_from_fit(&self, fit: &DecodedFit) -> Result<GpuPhoto> {
-        let texture =
-            self.create_texture_rgba(&fit.rgba, fit.width, fit.height, "photo_texture")?;
+    pub fn create_photo_from_fit(&self, fit: DecodedFit) -> Result<GpuPhoto> {
+        let DecodedFit {
+            path,
+            rgba,
+            width,
+            height,
+            source_width,
+            source_height,
+            orientation,
+        } = fit;
+        let texture = self.create_texture_rgba(rgba, width, height, "photo_texture")?;
         let shim = FullImage {
-            path: fit.path.clone(),
+            path,
             rgba: Vec::new(),
-            width: fit.source_width,
-            height: fit.source_height,
-            orientation: fit.orientation,
+            width: source_width,
+            height: source_height,
+            orientation,
         };
         let (uv_row0, uv_row1, uv_offset) = shim.uv_transform();
         let (display_width, display_height) = shim.display_size();
@@ -513,8 +528,8 @@ impl Renderer {
         Ok(GpuPhoto {
             display_width,
             display_height,
-            texture_width: fit.width,
-            texture_height: fit.height,
+            texture_width: width,
+            texture_height: height,
             uv_row0,
             uv_row1,
             uv_offset,
@@ -527,7 +542,7 @@ impl Renderer {
     /// Display dimensions are left untouched so a late full level can never
     /// pop the camera framing; `texture_width`/`texture_height` keep
     /// describing the fit level.
-    pub fn add_full_level(&self, photo: &mut GpuPhoto, full: &FullImage) -> Result<()> {
+    pub fn add_full_level(&self, photo: &mut GpuPhoto, full: FullImage) -> Result<()> {
         photo.full = Some(self.create_texture(full)?);
         Ok(())
     }
