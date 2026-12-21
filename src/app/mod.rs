@@ -36,9 +36,8 @@ use crate::viewer::navigation::Navigation;
 use self::slideshow::Slideshow;
 
 const FULL_PREFETCH_RADIUS: usize = 3;
-const PHOTO_CACHE_RADIUS: usize = 4;
-/// Upper bound on cached photo textures (about 1 GiB of GPU memory).
-const PHOTO_CACHE_BYTE_BUDGET: u64 = 1 << 30;
+// Photo-cache retention (radius + byte budget) lives in preferences
+// (`photo_cache_radius`, `photo_cache_budget_mb`); see `cache.rs`.
 const THUMB_RADIUS: usize = 16;
 const THUMB_CACHE_LIMIT: usize = 320;
 /// Side arrows fade out sooner than the HUD (2s vs the HUD's configurable
@@ -661,6 +660,7 @@ impl App {
         // Snapshot before `preferences` moves into the struct: only the
         // launch-time value may trigger the startup windowed switch.
         let startup_start_windowed = preferences.start_windowed;
+        loader.set_decode_budget(preferences.decode_budget_bytes());
 
         Ok(Self {
             nav,
@@ -1301,6 +1301,10 @@ impl App {
     }
 
     pub(crate) fn save_preferences_async(&mut self) {
+        // Budget edits apply live, without a restart.
+        if let Some(loader) = &self.loader {
+            loader.set_decode_budget(self.preferences.decode_budget_bytes());
+        }
         let preferences = self.preferences.clone();
         self.spawn_job(move || {
             preferences.save();

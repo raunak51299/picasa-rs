@@ -5,7 +5,7 @@ use std::time::Instant;
 use crate::loader::LoaderEvent;
 use crate::loader::decoder;
 
-use super::{App, PHOTO_CACHE_RADIUS, TOAST_DURATION, Toast, truncate};
+use super::{App, TOAST_DURATION, Toast, truncate};
 
 /// A loader error must not poison state when a decode of the same kind for
 /// the same path has already succeeded: priority upgrades can run two
@@ -137,7 +137,10 @@ impl App {
                     return;
                 }
 
-                if !self.nav.is_near(index, PHOTO_CACHE_RADIUS + 1) {
+                if !self
+                    .nav
+                    .is_near(index, self.preferences.photo_cache_radius + 1)
+                {
                     return;
                 }
 

@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use super::filmstrip::range_distance;
-use super::{App, PHOTO_CACHE_BYTE_BUDGET, PHOTO_CACHE_RADIUS, THUMB_CACHE_LIMIT};
+use super::{App, THUMB_CACHE_LIMIT};
 
 impl App {
     pub(super) fn evict_photo_cache(&mut self) {
@@ -14,7 +14,7 @@ impl App {
             .keys()
             .map(|path| (path.clone(), self.nav.index_of(path).unwrap_or(usize::MAX)))
             .collect();
-        let limit = PHOTO_CACHE_RADIUS * 2 + 1;
+        let limit = self.preferences.photo_cache_radius * 2 + 1;
         for path in eviction_targets(&entries, current, None, limit) {
             self.photos.remove(&path);
         }
@@ -39,7 +39,8 @@ impl App {
                 )
             })
             .collect();
-        let dropped = budget_targets(&sized, current, PHOTO_CACHE_BYTE_BUDGET);
+        let budget = self.preferences.photo_cache_budget_bytes();
+        let dropped = budget_targets(&sized, current, budget);
         let dropped_bytes: u64 = sized
             .iter()
             .filter(|(path, _, _)| dropped.contains(path))
@@ -54,7 +55,7 @@ impl App {
             .sum::<u64>()
             .saturating_sub(dropped_bytes);
         log::info!(
-            "photo cache: {} photos, {retained} bytes retained (budget {PHOTO_CACHE_BYTE_BUDGET}), {} thumbnails",
+            "photo cache: {} photos, {retained} bytes retained (budget {budget}), {} thumbnails",
             self.photos.len(),
             self.thumbs.len()
         );

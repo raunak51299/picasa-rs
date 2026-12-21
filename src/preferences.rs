@@ -71,6 +71,13 @@ pub struct Preferences {
     pub wheel_zoom_speed: f32,
     pub windowed_backdrop: WindowedBackdrop,
     pub filmstrip_thumb_scale: f32,
+    /// Byte budget for cached photo textures, in MiB.
+    pub photo_cache_budget_mb: u64,
+    /// In-flight decode reservation budget, in MiB.
+    pub decode_budget_mb: u64,
+    /// How many neighbouring photos the photo cache retains on each
+    /// side of the current one.
+    pub photo_cache_radius: usize,
 }
 
 impl Default for Preferences {
@@ -86,6 +93,9 @@ impl Default for Preferences {
             wheel_zoom_speed: 1.0,
             windowed_backdrop: WindowedBackdrop::Dimmed,
             filmstrip_thumb_scale: 1.0,
+            photo_cache_budget_mb: 512,
+            decode_budget_mb: 512,
+            photo_cache_radius: 4,
         }
     }
 }
@@ -295,6 +305,21 @@ impl Preferences {
                     };
                     preferences.filmstrip_thumb_scale = scale.clamp(0.75, 1.75);
                 }
+                "photo_cache_budget_mb" => {
+                    if let Ok(megabytes) = value.parse::<u64>() {
+                        preferences.photo_cache_budget_mb = megabytes.clamp(32, 4096);
+                    }
+                }
+                "decode_budget_mb" => {
+                    if let Ok(megabytes) = value.parse::<u64>() {
+                        preferences.decode_budget_mb = megabytes.clamp(32, 2048);
+                    }
+                }
+                "photo_cache_radius" => {
+                    if let Ok(radius) = value.parse::<usize>() {
+                        preferences.photo_cache_radius = radius.min(16);
+                    }
+                }
                 _ => {}
             }
         }
@@ -315,7 +340,10 @@ impl Preferences {
              start_windowed = {}\n\
              wheel_zoom_speed = {}\n\
              windowed_backdrop = \"{}\"\n\
-             filmstrip_thumb_scale = {}\n",
+             filmstrip_thumb_scale = {}\n\
+             photo_cache_budget_mb = {}\n\
+             decode_budget_mb = {}\n\
+             photo_cache_radius = {}\n",
             self.slideshow_interval.as_secs_f64(),
             self.scrim_opacity,
             self.confirm_delete,
@@ -325,8 +353,21 @@ impl Preferences {
             self.start_windowed,
             self.wheel_zoom_speed,
             self.windowed_backdrop.as_str(),
-            self.filmstrip_thumb_scale
+            self.filmstrip_thumb_scale,
+            self.photo_cache_budget_mb,
+            self.decode_budget_mb,
+            self.photo_cache_radius
         )
+    }
+
+    /// Photo-cache byte budget (`photo_cache_budget_mb`, in bytes).
+    pub fn photo_cache_budget_bytes(&self) -> u64 {
+        self.photo_cache_budget_mb.saturating_mul(1024 * 1024)
+    }
+
+    /// Decode reservation budget (`decode_budget_mb`, in bytes).
+    pub fn decode_budget_bytes(&self) -> u64 {
+        self.decode_budget_mb.saturating_mul(1024 * 1024)
     }
 
     /// Backdrop alpha as the 0-255 value used by the native startup preview.
@@ -554,6 +595,42 @@ confirm_delete = false
                 .filmstrip_thumb_scale,
             0.75
         );
+    }
+
+    #[test]
+    fn memory_budget_preferences_parse_round_trip_and_clamp() {
+        // Defaults: 512 MiB photo cache, 512 MiB decode budget, radius 4.
+        let defaults = Preferences::parse("").unwrap();
+        assert_eq!(defaults.photo_cache_budget_mb, 512);
+        assert_eq!(defaults.decode_budget_mb, 512);
+        assert_eq!(defaults.photo_cache_radius, 4);
+        assert_eq!(defaults.photo_cache_budget_bytes(), 512 * 1024 * 1024);
+        assert_eq!(defaults.decode_budget_bytes(), 512 * 1024 * 1024);
+
+        // Round-trip through TOML.
+        let custom = Preferences::parse(
+            "photo_cache_budget_mb = 1024\ndecode_budget_mb = 256\nphoto_cache_radius = 7\n",
+        )
+        .unwrap();
+        assert_eq!(Preferences::parse(&custom.to_toml()).unwrap(), custom);
+
+        // Clamped to the supported ranges.
+        let clamped = Preferences::parse(
+            "photo_cache_budget_mb = 8\ndecode_budget_mb = 99999\nphoto_cache_radius = 99\n",
+        )
+        .unwrap();
+        assert_eq!(clamped.photo_cache_budget_mb, 32);
+        assert_eq!(clamped.decode_budget_mb, 2048);
+        assert_eq!(clamped.photo_cache_radius, 16);
+
+        // Malformed values are skipped, keeping the current value.
+        let malformed = Preferences::parse(
+            "photo_cache_budget_mb = lots\ndecode_budget_mb = -5\nphoto_cache_radius = soon\n",
+        )
+        .unwrap();
+        assert_eq!(malformed.photo_cache_budget_mb, 512);
+        assert_eq!(malformed.decode_budget_mb, 512);
+        assert_eq!(malformed.photo_cache_radius, 4);
     }
 
     #[test]

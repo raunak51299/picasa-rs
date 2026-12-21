@@ -33,7 +33,10 @@ const STALE_THUMB_RADIUS: usize = 48;
 /// allocating; a single image larger than the whole budget is rejected
 /// without decoding. Individual decoders additionally keep their own
 /// 512 MiB limit (see `decoder::decode_rgba`).
-const DECODE_MEMORY_BUDGET: u64 = 768 * 1024 * 1024;
+/// Default in-flight decode reservation budget (512 MiB). The live
+/// value is the `decode_budget` atomic in `Shared`, seeded from this
+/// and tunable via preferences (`decode_budget_mb`).
+const DECODE_MEMORY_BUDGET: u64 = 512 * 1024 * 1024;
 /// Placeholder fit target used until the window/viewport exists and the
 /// real fit box (viewport × fit fractions) is pushed via
 /// [`Loader::set_fit_target`].
@@ -325,6 +328,9 @@ struct Shared {
     /// pool is saturated.
     decode_reserved: Mutex<u64>,
     decode_budget_wait: Condvar,
+    /// Live reservation budget in bytes, seeded from
+    /// `DECODE_MEMORY_BUDGET` and tunable via preferences.
+    decode_budget: AtomicU64,
 }
 
 impl Shared {
@@ -337,11 +343,15 @@ impl Shared {
     /// so shutdown is noticed promptly) until the pool has room. An estimate
     /// larger than the whole budget is rejected outright; during shutdown
     /// the decode proceeds untracked and its cancellation token stops it.
+    fn decode_budget(&self) -> u64 {
+        self.decode_budget.load(AtomicOrdering::Relaxed).max(1)
+    }
+
     fn reserve_bytes(
         &self,
         estimate: u64,
     ) -> Result<Option<DecodeReservationGuard<'_>>, ReserveError> {
-        if estimate > DECODE_MEMORY_BUDGET {
+        if estimate > self.decode_budget() {
             return Err(ReserveError::TooLarge);
         }
         let mut reserved = lock(&self.decode_reserved);
@@ -349,10 +359,13 @@ impl Shared {
             if self.queue.is_shutdown() {
                 return Ok(None);
             }
-            if *reserved + estimate <= DECODE_MEMORY_BUDGET {
+            // Re-read per iteration: a budget raised while this worker
+            // waits (preferences) takes effect without a restart.
+            let budget = self.decode_budget();
+            if *reserved + estimate <= budget {
                 *reserved += estimate;
                 log::info!(
-                    "decode memory: {} bytes in flight (budget {DECODE_MEMORY_BUDGET})",
+                    "decode memory: {} bytes in flight (budget {budget})",
                     *reserved
                 );
                 return Ok(Some(DecodeReservationGuard {
@@ -466,6 +479,7 @@ impl Loader {
             fit_target_h: AtomicU32::new(DEFAULT_FIT_TARGET.1),
             decode_reserved: Mutex::new(0),
             decode_budget_wait: Condvar::new(),
+            decode_budget: AtomicU64::new(DECODE_MEMORY_BUDGET),
         });
 
         let worker_count = std::thread::available_parallelism()
@@ -509,6 +523,16 @@ impl Loader {
             events.push(event);
         }
         events
+    }
+
+    /// Replace the in-flight decode budget (bytes) and wake waiting
+    /// workers so a raised budget takes effect immediately.
+    pub fn set_decode_budget(&self, bytes: u64) {
+        self.shared
+            .decode_budget
+            .store(bytes.max(1), AtomicOrdering::Relaxed);
+        let _guard = lock(&self.shared.decode_reserved);
+        self.shared.decode_budget_wait.notify_all();
     }
 
     pub fn set_current(&self, index: usize) {
@@ -910,6 +934,7 @@ mod tests {
             fit_target_h: AtomicU32::new(1080),
             decode_reserved: Mutex::new(0),
             decode_budget_wait: Condvar::new(),
+            decode_budget: AtomicU64::new(DECODE_MEMORY_BUDGET),
         };
 
         // A single frame larger than the whole budget is rejected without
@@ -928,6 +953,47 @@ mod tests {
     }
 
     #[test]
+    fn decode_budget_can_be_tuned_down_and_up() {
+        let shared = Shared {
+            queue: Arc::new(JobQueue::new()),
+            in_flight: Mutex::new(HashMap::new()),
+            current_index: AtomicUsize::new(0),
+            thumb_viewport: AtomicU64::new(0),
+            sequence: AtomicU64::new(0),
+            max_texture_dim: AtomicU32::new(8192),
+            fit_target_w: AtomicU32::new(1920),
+            fit_target_h: AtomicU32::new(1080),
+            decode_reserved: Mutex::new(0),
+            decode_budget_wait: Condvar::new(),
+            decode_budget: AtomicU64::new(DECODE_MEMORY_BUDGET),
+        };
+
+        // At the default budget a 200 MB reservation is fine...
+        let held = shared.reserve_bytes(200 * 1024 * 1024).unwrap();
+        assert!(held.is_some());
+        drop(held);
+
+        // ...but after tuning the budget down to 100 MB the same
+        // estimate exceeds the whole budget and is refused outright.
+        shared
+            .decode_budget
+            .store(100 * 1024 * 1024, AtomicOrdering::Relaxed);
+        assert!(matches!(
+            shared.reserve_bytes(200 * 1024 * 1024),
+            Err(ReserveError::TooLarge)
+        ));
+        assert_eq!(*lock(&shared.decode_reserved), 0);
+
+        // Raising it again admits the reservation once more.
+        shared
+            .decode_budget
+            .store(1024 * 1024 * 1024, AtomicOrdering::Relaxed);
+        let held = shared.reserve_bytes(200 * 1024 * 1024).unwrap();
+        assert!(held.is_some());
+        drop(held);
+    }
+
+    #[test]
     fn animation_jobs_reserve_the_full_animation_cap() {
         let shared = Shared {
             queue: Arc::new(JobQueue::new()),
@@ -940,6 +1006,7 @@ mod tests {
             fit_target_h: AtomicU32::new(1080),
             decode_reserved: Mutex::new(0),
             decode_budget_wait: Condvar::new(),
+            decode_budget: AtomicU64::new(DECODE_MEMORY_BUDGET),
         };
 
         // Even with an unreadable header (no probe), an animation job must

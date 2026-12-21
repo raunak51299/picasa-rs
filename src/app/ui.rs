@@ -937,6 +937,61 @@ impl App {
                                         response
                                     });
                                     ui.add_space(8.0);
+                                    section_label(ui, "Memory");
+                                    let mut photo_cache_mb = self.preferences.photo_cache_budget_mb;
+                                    setting_row(ui, "Photo cache size", |ui| {
+                                        let response = ui.add(
+                                            egui::Slider::new(&mut photo_cache_mb, 32..=4096)
+                                                .suffix(" MB")
+                                                .custom_parser(parse_megabytes),
+                                        );
+                                        if response.changed() {
+                                            self.preferences.photo_cache_budget_mb = photo_cache_mb;
+                                        }
+                                        if response.drag_stopped() {
+                                            self.save_preferences_async();
+                                            self.evict_photo_cache();
+                                        }
+                                        response
+                                    });
+                                    ui.add_space(4.0);
+                                    let mut decode_mb = self.preferences.decode_budget_mb;
+                                    setting_row(ui, "Decode memory budget", |ui| {
+                                        let response = ui.add(
+                                            egui::Slider::new(&mut decode_mb, 32..=2048)
+                                                .suffix(" MB")
+                                                .custom_parser(parse_megabytes),
+                                        );
+                                        if response.changed() {
+                                            self.preferences.decode_budget_mb = decode_mb;
+                                            if let Some(loader) = &self.loader {
+                                                loader.set_decode_budget(
+                                                    self.preferences.decode_budget_bytes(),
+                                                );
+                                            }
+                                        }
+                                        if response.drag_stopped() {
+                                            self.save_preferences_async();
+                                        }
+                                        response
+                                    });
+                                    ui.add_space(4.0);
+                                    let mut cache_radius =
+                                        self.preferences.photo_cache_radius as u64;
+                                    setting_row(ui, "Nearby photos kept (each side)", |ui| {
+                                        let response =
+                                            ui.add(egui::Slider::new(&mut cache_radius, 0..=16));
+                                        if response.changed() {
+                                            self.preferences.photo_cache_radius =
+                                                cache_radius as usize;
+                                        }
+                                        if response.drag_stopped() {
+                                            self.save_preferences_async();
+                                            self.evict_photo_cache();
+                                        }
+                                        response
+                                    });
+                                    ui.add_space(8.0);
                                     let mut wheel_zoom_speed = self.preferences.wheel_zoom_speed;
                                     setting_row(ui, "Scroll zoom speed", |ui| {
                                         let response = ui.add(
@@ -2047,6 +2102,17 @@ fn parse_multiplier(text: &str) -> Option<f64> {
         .strip_suffix('×')
         .or_else(|| text.strip_suffix('x'))
         .or_else(|| text.strip_suffix('X'))
+        .unwrap_or(text)
+        .trim();
+    text.parse().ok()
+}
+
+/// Parse a megabytes field when it still carries the " MB" suffix.
+fn parse_megabytes(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let text = text
+        .strip_suffix("MB")
+        .or_else(|| text.strip_suffix("mb"))
         .unwrap_or(text)
         .trim();
     text.parse().ok()

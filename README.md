@@ -186,6 +186,9 @@ slideshow_interval_secs = 4   # 2–30
 scrim_opacity = 0.75          # 0.0 clear … 1.0 black
 confirm_delete = true
 map_include_subfolders = false  # map scan recurses into subfolders
+photo_cache_budget_mb = 512     # cached photo textures, MiB
+decode_budget_mb = 512          # in-flight decode reservations, MiB
+photo_cache_radius = 4          # neighbouring photos kept each side
 ```
 
 Unknown keys are ignored; a malformed file falls back to defaults.

@@ -10,6 +10,9 @@ Notable changes to picasa-rs. Format follows
 - `Ctrl+S` saves the current rotation permanently to the file:
   losslessly via the EXIF orientation tag for JPEGs, and by
   re-encoding for other still formats.
+- Memory budgets are tunable in Settings → Preferences (and
+  `config.toml`): photo cache size (default 512 MiB), decode
+  memory budget (default 512 MiB), and cache radius (default 4).
 
 ## [0.1.1] - 2026-12-20
 
