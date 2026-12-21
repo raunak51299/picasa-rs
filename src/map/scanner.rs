@@ -3,10 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, mpsc};
 use std::time::SystemTime;
 
 use exif::{In, Reader, Tag, Value};
@@ -68,10 +68,38 @@ fn photo_from(path: &Path, geo: &GeoData) -> GeoPhoto {
     }
 }
 
+/// Bytes of each file's head read for EXIF during a scan. A JPEG EXIF
+/// APP1 segment is at most 64&nbsp;KB and TIFF offsets are relative to
+/// the segment start, so when the segment sits in the head (the norm
+/// for camera/phone files) workers never touch the rest of the file.
+const EXIF_HEAD_BYTES: u64 = 64 * 1024;
+
+/// Parse EXIF from only the first [`EXIF_HEAD_BYTES`] of `path`.
+fn parse_exif_head(path: &Path) -> Option<exif::Exif> {
+    let mut head = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(EXIF_HEAD_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    Reader::new()
+        .read_from_container(&mut Cursor::new(head))
+        .ok()
+}
+
 fn parse_header_inner(path: &Path, mtime: i64) -> Option<GeoData> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-    let exif = Reader::new().read_from_container(&mut reader).ok()?;
+    // Head-first: skip the whole-file reader when the head parses.
+    // Files whose EXIF starts later (XMP-first JPEGs, late PNG chunks)
+    // or has no EXIF at all fall back to the seekable streaming
+    // reader, preserving exact results at a bounded buffer cost.
+    let exif = match parse_exif_head(path) {
+        Some(exif) => exif,
+        None => {
+            let file = File::open(path).ok()?;
+            let mut reader = BufReader::new(file);
+            Reader::new().read_from_container(&mut reader).ok()?
+        }
+    };
     let (lat, lon) = gps_coordinates(&exif)?;
     let orientation = exif
         .get_field(Tag::Orientation, In::PRIMARY)
@@ -196,6 +224,21 @@ fn wake(proxy: &Option<EventLoopProxy<UserEvent>>) {
     }
 }
 
+/// Dedicated scan pool (3 threads) instead of the global rayon pool:
+/// header parsing is I/O+parse bound and must not starve the photo
+/// decode workers, and three workers cap the per-file head buffers
+/// held at once regardless of core count.
+fn scan_pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .thread_name(|index| format!("gps-scan-{index}"))
+            .build()
+            .expect("could not build the GPS scan thread pool")
+    })
+}
+
 fn run(request: ScanRequest, tx: mpsc::Sender<ScanMsg>) {
     let _ = request.generation; // carried for the UI handle; scanner is generation-scoped by thread lifetime
     let files = collect_files(&request.root, request.recursive, &request.cancel);
@@ -214,29 +257,31 @@ fn run(request: ScanRequest, tx: mpsc::Sender<ScanMsg>) {
     let geotagged = Arc::new(AtomicUsize::new(0));
     let scanned = Arc::new(AtomicUsize::new(0));
 
-    files.par_iter().for_each(|path| {
-        if request.cancel.load(Ordering::Relaxed) {
-            return;
-        }
-        let (new_entry, photo) = process_one(path, &cache_map);
-        if let Some(entry) = new_entry {
-            lock(&updates).push(entry);
-        }
-        if let Some(photo) = photo {
-            geotagged.fetch_add(1, Ordering::Relaxed);
-            let mut buffer = lock(&geo_buffer);
-            buffer.push(photo);
-            if buffer.len() >= BATCH_FLUSH {
-                let batch = std::mem::take(&mut *buffer);
-                drop(buffer);
-                let _ = tx.send(ScanMsg::Batch(batch));
-                wake(&request.proxy);
+    scan_pool().install(|| {
+        files.par_iter().for_each(|path| {
+            if request.cancel.load(Ordering::Relaxed) {
+                return;
             }
-        }
-        let done = scanned.fetch_add(1, Ordering::Relaxed) + 1;
-        if done.is_multiple_of(PROGRESS_EVERY) {
-            let _ = tx.send(ScanMsg::Progress { done, total });
-        }
+            let (new_entry, photo) = process_one(path, &cache_map);
+            if let Some(entry) = new_entry {
+                lock(&updates).push(entry);
+            }
+            if let Some(photo) = photo {
+                geotagged.fetch_add(1, Ordering::Relaxed);
+                let mut buffer = lock(&geo_buffer);
+                buffer.push(photo);
+                if buffer.len() >= BATCH_FLUSH {
+                    let batch = std::mem::take(&mut *buffer);
+                    drop(buffer);
+                    let _ = tx.send(ScanMsg::Batch(batch));
+                    wake(&request.proxy);
+                }
+            }
+            let done = scanned.fetch_add(1, Ordering::Relaxed) + 1;
+            if done.is_multiple_of(PROGRESS_EVERY) {
+                let _ = tx.send(ScanMsg::Progress { done, total });
+            }
+        });
     });
 
     if request.cancel.load(Ordering::Relaxed) {
@@ -439,6 +484,42 @@ mod tests {
         assert!((geo.lon - (-151.2)).abs() < 1e-9, "lon {}", geo.lon);
         assert_eq!(geo.timestamp, 1_709_208_000);
         assert_eq!(geo.orientation, 6);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exif_head_read_parses_a_file_larger_than_the_head() {
+        use super::parse_exif_head;
+        let dir = temp_dir("head");
+        let path = dir.join("big-tail.jpg");
+        // EXIF at the head, then 200 KB of trailing image data: the
+        // head-only parse must still find GPS without the tail.
+        let mut bytes = gps_jpeg_bytes();
+        bytes.extend(std::iter::repeat_n(0xAB, 200_000));
+        std::fs::write(&path, bytes).unwrap();
+        let exif = parse_exif_head(&path).expect("head parse must find the EXIF");
+        let geo = crate::info::gps_coordinates(&exif).expect("GPS in head EXIF");
+        assert!((geo.0 - (-33.85)).abs() < 1e-9, "lat {}", geo.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parse_header_falls_back_when_exif_starts_past_the_head() {
+        let dir = temp_dir("head-fallback");
+        let path = dir.join("late-exif.jpg");
+        // Push the EXIF APP1 past the 64 KB head with two big COM
+        // segments (each JPEG segment is length-capped at 65535):
+        // the head parse misses it and the fallback must still win.
+        let mut bytes = vec![0xFF, 0xD8];
+        for payload in [40_000usize, 40_000] {
+            bytes.extend_from_slice(&[0xFF, 0xFE]);
+            bytes.extend_from_slice(&((payload + 2) as u16).to_be_bytes());
+            bytes.extend(std::iter::repeat_n(0x43, payload));
+        }
+        bytes.extend_from_slice(&gps_jpeg_bytes()[2..]);
+        std::fs::write(&path, bytes).unwrap();
+        let geo = parse_header(&path).expect("fallback must find late EXIF GPS");
+        assert!((geo.lat - (-33.85)).abs() < 1e-9, "lat {}", geo.lat);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
