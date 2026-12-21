@@ -128,9 +128,9 @@ impl App {
                                 hud_icon_glyph(ui, HudIcon::Image, egui::Color32::from_gray(190));
                                 hud_name(ui, &file_name);
                                 hud_muted_text(ui, "•");
-                                hud_muted_slot(ui, HUD_DIMENSIONS_WIDTH, &dimensions);
+                                hud_muted_slot(ui, HUD_DIMENSIONS_WIDTH, &dimensions, true);
                                 hud_muted_text(ui, "•");
-                                hud_muted_slot(ui, HUD_INDEX_WIDTH, &index_label);
+                                hud_muted_slot(ui, HUD_INDEX_WIDTH, &index_label, false);
                                 hud_divider(ui);
 
                                 // Playback and interval controls live in the
@@ -2088,11 +2088,25 @@ fn hud_divider(ui: &mut egui::Ui) {
 }
 
 /// Muted text in a fixed-width slot so changing values do not resize the bar.
-fn hud_muted_slot(ui: &mut egui::Ui, width: f32, text: &str) {
+/// Centered slots (the dimensions between the two `•` separators) split
+/// their slack evenly on both sides, so the gaps around both dots match
+/// instead of piling up on one side of the shorter text.
+fn hud_muted_slot(ui: &mut egui::Ui, width: f32, text: &str, centered: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HUD_ROW_HEIGHT), egui::Sense::hover());
+    let (anchor, pos) = if centered {
+        (
+            egui::Align2::CENTER_CENTER,
+            egui::pos2(rect.center().x, rect.center().y),
+        )
+    } else {
+        (
+            egui::Align2::LEFT_CENTER,
+            egui::pos2(rect.left(), rect.center().y),
+        )
+    };
     ui.painter().with_clip_rect(rect).text(
-        egui::pos2(rect.left(), rect.center().y),
-        egui::Align2::LEFT_CENTER,
+        pos,
+        anchor,
         text,
         egui::FontId::proportional(13.0),
         egui::Color32::from_gray(150),
@@ -2545,8 +2559,8 @@ mod tests {
         let row = |name: &str, dimensions: &str, index: &str| {
             widget_width(|ui| {
                 hud_name(ui, name);
-                hud_muted_slot(ui, HUD_DIMENSIONS_WIDTH, dimensions);
-                hud_muted_slot(ui, HUD_INDEX_WIDTH, index);
+                hud_muted_slot(ui, HUD_DIMENSIONS_WIDTH, dimensions, true);
+                hud_muted_slot(ui, HUD_INDEX_WIDTH, index, false);
             })
         };
         let short = row("a.jpg", "800 × 600", "1 / 3");
