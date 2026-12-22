@@ -5,6 +5,23 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-22
+
+### Changed
+
+- Slideshow panel restyled to match the control bar: same frame,
+  Play/Pause pill, and a − / value / + interval cluster with an
+  icon close button.
+
+### Fixed
+
+- Control-bar metadata is packed tight against the divider with
+  uniform spacing (the filename absorbs the variance, so nothing
+  jumps while flipping photos), and long filenames ellipsize
+  while keeping their extension.
+- Edge navigation arrows no longer paint over the Settings, Info,
+  or Share panels (hidden while any of them is open).
+
 ## [0.1.3] - 2026-12-21
 
 ### Changed
