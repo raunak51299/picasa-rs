@@ -12,10 +12,6 @@ use super::{
     SettingsTab, TITLE_BAR_HEIGHT, UiAction, truncate,
 };
 
-/// Fixed width of the slideshow panel's interval readout, so changing
-/// values do not resize the panel.
-const INTERVAL_READOUT_WIDTH: f32 = 30.0;
-
 impl App {
     pub(super) fn build_ui(&mut self, ctx: &egui::Context) -> Vec<UiAction> {
         if self.view_mode == super::ViewMode::Map {
@@ -751,62 +747,82 @@ impl App {
         }
 
         if self.show_slideshow_panel {
+            // Same frame recipe as the control bar (fill, stroke,
+            // radius, shadow) so the panel reads as part of it.
             egui::Area::new(egui::Id::unique("slideshow-panel"))
                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -152.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::NONE
-                        .fill(egui::Color32::from_black_alpha(205))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(24)))
-                        .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::same(16))
+                        .fill(egui::Color32::from_rgba_unmultiplied(24, 25, 28, 226))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            egui::Color32::from_white_alpha(31),
+                        ))
+                        .shadow(egui::Shadow {
+                            offset: [0, 4],
+                            blur: 18,
+                            spread: 0,
+                            color: egui::Color32::from_black_alpha(110),
+                        })
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(14, 10))
                         .show(ui, |ui| {
-                            ui.set_max_width(300.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Slideshow").size(14.0).strong());
+                                ui.label(
+                                    egui::RichText::new("Slideshow")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(egui::Color32::WHITE),
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if small_button(ui, "Close").clicked() {
+                                        if hud_icon_button(ui, HudIcon::Close, "Close (Esc)")
+                                            .clicked()
+                                        {
                                             actions.push(UiAction::ToggleSlideshowPanel);
                                         }
                                     },
                                 );
                             });
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             ui.horizontal(|ui| {
                                 let playing = self.slideshow.is_some();
-                                if small_button(ui, if playing { "Pause" } else { "Play" })
+                                let (icon, label) = if playing {
+                                    (HudIcon::Pause, "Pause")
+                                } else {
+                                    (HudIcon::Play, "Play")
+                                };
+                                if hud_pill_button(ui, icon, label, HudButtonStyle::Neutral)
+                                    .on_hover_text("Space or S")
                                     .clicked()
                                 {
                                     actions.push(UiAction::ToggleSlideshow);
                                 }
-                                if small_button(ui, "−s").clicked() {
+                                if hud_icon_button(ui, HudIcon::Minus, "Shorter interval ([)")
+                                    .clicked()
+                                {
                                     actions.push(UiAction::SlideshowSlower);
                                 }
-                                readout(
+                                hud_value_pill(
                                     ui,
-                                    INTERVAL_READOUT_WIDTH,
-                                    Some(
-                                        egui::RichText::new(format!(
-                                            "{}s",
-                                            self.slideshow_interval.as_secs()
-                                        ))
-                                        .size(12.0)
-                                        .color(egui::Color32::from_gray(185)),
-                                    ),
+                                    &format!("{}s", self.slideshow_interval.as_secs()),
                                 );
-                                if small_button(ui, "+s").clicked() {
+                                if hud_icon_button(ui, HudIcon::Plus, "Longer interval (])")
+                                    .clicked()
+                                {
                                     actions.push(UiAction::SlideshowFaster);
                                 }
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                             ui.label(
                                 egui::RichText::new(
                                     "Space or S: play / pause · [ / ]: interval · Esc stops without closing",
                                 )
-                                .size(10.0)
-                                .color(egui::Color32::from_gray(145)),
+                                .size(11.0)
+                                .color(egui::Color32::from_gray(150)),
                             );
                         });
                 });
@@ -1787,20 +1803,6 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.end_row();
 }
 
-/// Draw a readout in a fixed-width, right-aligned slot so changing values do
-/// not resize the control bar.
-fn readout(ui: &mut egui::Ui, width: f32, text: Option<egui::RichText>) {
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, ui.spacing().interact_size.y),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            if let Some(text) = text {
-                ui.label(text);
-            }
-        },
-    );
-}
-
 /// Edge navigation arrows are pointless for a single photo and fade on
 /// their own shorter idle timer (`arrow_alpha`, see `App::arrow_target`).
 fn nav_arrows_visible(photo_count: usize, arrow_alpha: f32) -> bool {
@@ -1841,6 +1843,8 @@ fn info_panel_scroll_height(screen_height: f32) -> f32 {
 enum HudIcon {
     Image,
     Play,
+    Pause,
+    Close,
     Minus,
     Plus,
     RotateCcw,
@@ -1902,6 +1906,22 @@ fn paint_hud_icon(
                 color,
                 egui::Stroke::NONE,
             ));
+        }
+        HudIcon::Pause => {
+            painter.rect_filled(
+                egui::Rect::from_center_size(p(-3.2, 0.0), egui::vec2(3.0, 11.0)),
+                0.0,
+                color,
+            );
+            painter.rect_filled(
+                egui::Rect::from_center_size(p(3.2, 0.0), egui::vec2(3.0, 11.0)),
+                0.0,
+                color,
+            );
+        }
+        HudIcon::Close => {
+            line(p(-5.0, -5.0), p(5.0, 5.0));
+            line(p(-5.0, 5.0), p(5.0, -5.0));
         }
         HudIcon::Minus => line(p(-5.0, 0.0), p(5.0, 0.0)),
         HudIcon::Plus => {
