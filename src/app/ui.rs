@@ -2146,28 +2146,82 @@ fn hud_metadata_name_width(ui: &egui::Ui, dimensions: &str, index: &str) -> f32 
     (HUD_METADATA_WIDTH - HUD_ICON_GLYPH_WIDTH - right_group - spacing * 4.0).max(48.0)
 }
 
+/// Shorten `name` to fit `max_width`, keeping the file extension at
+/// the end: `long_name.png` becomes `long_na….png`. Returns `name`
+/// unchanged when it fits; when even the extension does not fit,
+/// collapses to a bare ellipsis. `measure` returns rendered widths.
+fn ellipsize_name(
+    name: &str,
+    extension: &str,
+    max_width: f32,
+    measure: &dyn Fn(&str) -> f32,
+) -> String {
+    if measure(name) <= max_width {
+        return name.to_string();
+    }
+    let suffix = if extension.is_empty() {
+        "…".to_string()
+    } else {
+        format!("…{extension}")
+    };
+    if measure(&suffix) > max_width {
+        return "…".to_string();
+    }
+    let budget = max_width - measure(&suffix);
+    let prefix_at = |count: usize| name.chars().take(count).collect::<String>();
+    // Longest char prefix whose measured width fits the budget.
+    let (mut lo, mut hi) = (0usize, name.chars().count());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&prefix_at(mid)) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    format!("{}{suffix}", prefix_at(lo))
+}
+
 /// File name in a slot of the given width (the metadata group's fixed
 /// total minus the packed right group; see `hud_metadata_name_width`),
-/// so the bar keeps one width from photo to photo; longer names end in
-/// an ellipsis. A truncated `Label` shows its full text on hover by
-/// default, which reveals the whole name, so it is drawn in a child ui
-/// instead.
+/// so the bar keeps one width from photo to photo. Overlong names are
+/// ellipsized while keeping the extension (`long_na….png`); the full
+/// name is available on hover.
 fn hud_name(ui: &mut egui::Ui, name: &str, width: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HUD_ROW_HEIGHT), egui::Sense::hover());
+    // The label is strong (bold); measure with the regular font and
+    // pad for bold growth so the ellipsized text still fits the slot.
+    let measure = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(
+                text.into(),
+                egui::FontId::proportional(13.0),
+                egui::Color32::WHITE,
+            )
+            .rect
+            .width()
+            * 1.08
+    };
+    let extension = match name.rfind('.') {
+        Some(index) if index > 0 => &name[index..],
+        _ => "",
+    };
+    let display = ellipsize_name(name, extension, width, &measure);
+    let truncated = display != name;
     let mut label_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    label_ui.add(
-        egui::Label::new(
-            egui::RichText::new(name)
-                .size(13.0)
-                .strong()
-                .color(egui::Color32::WHITE),
-        )
-        .truncate(),
-    );
+    let response = label_ui.add(egui::Label::new(
+        egui::RichText::new(display)
+            .size(13.0)
+            .strong()
+            .color(egui::Color32::WHITE),
+    ));
+    if truncated {
+        response.on_hover_text(name.to_string());
+    }
 }
 
 /// Fixed-width rounded badge, so a changing value does not resize the bar.
@@ -2599,6 +2653,33 @@ mod tests {
             (short - HUD_METADATA_WIDTH).abs() < 0.5,
             "group width {short} != HUD_METADATA_WIDTH {HUD_METADATA_WIDTH}"
         );
+    }
+
+    #[test]
+    fn ellipsize_name_keeps_the_extension() {
+        // Fake measure: 10px per char, ellipsis included.
+        let measure = |text: &str| text.chars().count() as f32 * 10.0;
+        // Fits unchanged.
+        assert_eq!(
+            ellipsize_name("short.png", ".png", 200.0, &measure),
+            "short.png"
+        );
+        // Long name: stem truncated, extension preserved, fits budget.
+        let cut = ellipsize_name(
+            "A_large_blank_world_map_with_oceans.png",
+            ".png",
+            120.0,
+            &measure,
+        );
+        assert!(cut.ends_with("….png"), "{cut}");
+        assert!(measure(&cut) <= 120.0, "{cut} too wide");
+        assert_eq!(cut.chars().count(), 12);
+        // No extension: plain trailing ellipsis.
+        let no_ext = ellipsize_name("a_very_long_file_name", "", 100.0, &measure);
+        assert!(no_ext.ends_with('…') && !no_ext.contains('.'), "{no_ext}");
+        assert!(measure(&no_ext) <= 100.0);
+        // Budget smaller than the extension: bare ellipsis fallback.
+        assert_eq!(ellipsize_name("photo.png", ".png", 25.0, &measure), "…");
     }
 
     #[test]
