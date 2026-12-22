@@ -122,11 +122,15 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.horizontal_wrapped(|ui| {
                                 hud_icon_glyph(ui, HudIcon::Image, egui::Color32::from_gray(190));
-                                hud_name(ui, &file_name);
+                                hud_name(
+                                    ui,
+                                    &file_name,
+                                    hud_metadata_name_width(ui, &dimensions, &index_label),
+                                );
                                 hud_muted_text(ui, "•");
-                                hud_muted_slot(ui, HUD_DIMENSIONS_WIDTH, &dimensions, true);
+                                hud_muted_text(ui, &dimensions);
                                 hud_muted_text(ui, "•");
-                                hud_muted_slot(ui, HUD_INDEX_WIDTH, &index_label, false);
+                                hud_muted_text(ui, &index_label);
                                 hud_divider(ui);
 
                                 // Playback and interval controls live in the
@@ -1863,9 +1867,15 @@ enum HudButtonStyle {
 }
 
 const HUD_ROW_HEIGHT: f32 = 26.0;
-const HUD_NAME_WIDTH: f32 = 170.0;
-const HUD_DIMENSIONS_WIDTH: f32 = 96.0;
-const HUD_INDEX_WIDTH: f32 = 90.0;
+/// Fixed total width of the metadata group (image icon + filename +
+/// `• dimensions • index`, including inter-item spacing). The group
+/// on the right of the filename is packed tightly with the row's
+/// uniform spacing and right-aligned against the divider; the
+/// filename absorbs whatever width remains (truncating as needed),
+/// so the divider and everything after it stay pinned while
+/// flipping through photos.
+const HUD_METADATA_WIDTH: f32 = 414.0;
+const HUD_ICON_GLYPH_WIDTH: f32 = 18.0;
 const HUD_ICON_COLOR: egui::Color32 = egui::Color32::from_gray(205);
 
 /// Strokes `icon` centred on `center` within roughly a 16px box.
@@ -2005,7 +2015,10 @@ fn paint_hud_icon(
 
 /// A non-interactive icon, e.g. the file glyph before the name.
 fn hud_icon_glyph(ui: &mut egui::Ui, icon: HudIcon, color: egui::Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, HUD_ROW_HEIGHT), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(HUD_ICON_GLYPH_WIDTH, HUD_ROW_HEIGHT),
+        egui::Sense::hover(),
+    );
     paint_hud_icon(ui.painter(), icon, rect.center(), color);
 }
 
@@ -2107,32 +2120,6 @@ fn hud_divider(ui: &mut egui::Ui) {
         .rect_filled(rect, 0.0, egui::Color32::from_white_alpha(31));
 }
 
-/// Muted text in a fixed-width slot so changing values do not resize the bar.
-/// Centered slots (the dimensions between the two `•` separators) split
-/// their slack evenly on both sides, so the gaps around both dots match
-/// instead of piling up on one side of the shorter text.
-fn hud_muted_slot(ui: &mut egui::Ui, width: f32, text: &str, centered: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HUD_ROW_HEIGHT), egui::Sense::hover());
-    let (anchor, pos) = if centered {
-        (
-            egui::Align2::CENTER_CENTER,
-            egui::pos2(rect.center().x, rect.center().y),
-        )
-    } else {
-        (
-            egui::Align2::LEFT_CENTER,
-            egui::pos2(rect.left(), rect.center().y),
-        )
-    };
-    ui.painter().with_clip_rect(rect).text(
-        pos,
-        anchor,
-        text,
-        egui::FontId::proportional(13.0),
-        egui::Color32::from_gray(150),
-    );
-}
-
 fn hud_muted_text(ui: &mut egui::Ui, text: &str) {
     ui.label(
         egui::RichText::new(text)
@@ -2141,15 +2128,32 @@ fn hud_muted_text(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-/// File name in a fixed-width slot so the bar keeps one width from photo to
-/// photo; longer names end in an ellipsis. A truncated `Label` shows its full
-/// text on hover by default, which reveals the whole name, so it is drawn in
-/// a child ui instead.
-fn hud_name(ui: &mut egui::Ui, name: &str) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(HUD_NAME_WIDTH, HUD_ROW_HEIGHT),
-        egui::Sense::hover(),
-    );
+/// Width left for the filename inside the fixed-width metadata group
+/// once the tightly packed `• dimensions • index` group (right-aligned
+/// against the divider) and the image icon are measured. The row has
+/// five inter-item gaps (icon–name–•–dimensions–•–index).
+fn hud_metadata_name_width(ui: &egui::Ui, dimensions: &str, index: &str) -> f32 {
+    let font = egui::FontId::proportional(13.0);
+    let text_width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.into(), font.clone(), egui::Color32::WHITE)
+            .rect
+            .width()
+    };
+    let right_group =
+        text_width("•") + text_width(dimensions) + text_width("•") + text_width(index);
+    let spacing = ui.spacing().item_spacing.x;
+    (HUD_METADATA_WIDTH - HUD_ICON_GLYPH_WIDTH - right_group - spacing * 5.0).max(48.0)
+}
+
+/// File name in a slot of the given width (the metadata group's fixed
+/// total minus the packed right group; see `hud_metadata_name_width`),
+/// so the bar keeps one width from photo to photo; longer names end in
+/// an ellipsis. A truncated `Label` shows its full text on hover by
+/// default, which reveals the whole name, so it is drawn in a child ui
+/// instead.
+fn hud_name(ui: &mut egui::Ui, name: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HUD_ROW_HEIGHT), egui::Sense::hover());
     let mut label_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -2575,18 +2579,27 @@ mod tests {
     }
 
     #[test]
-    fn metadata_slots_keep_the_bar_width_static() {
+    fn metadata_group_keeps_a_fixed_total_width() {
+        // The whole group (icon + filename + packed `• dims • index`)
+        // must measure the same for short and long values: the filename
+        // slot absorbs the variance so the divider stays pinned.
         let row = |name: &str, dimensions: &str, index: &str| {
             widget_width(|ui| {
-                hud_name(ui, name);
-                hud_muted_slot(ui, HUD_DIMENSIONS_WIDTH, dimensions, true);
-                hud_muted_slot(ui, HUD_INDEX_WIDTH, index, false);
+                hud_icon_glyph(ui, HudIcon::Image, egui::Color32::WHITE);
+                hud_name(ui, name, hud_metadata_name_width(ui, dimensions, index));
+                hud_muted_text(ui, "•");
+                hud_muted_text(ui, dimensions);
+                hud_muted_text(ui, "•");
+                hud_muted_text(ui, index);
             })
         };
         let short = row("a.jpg", "800 × 600", "1 / 3");
         let long = row(&"x".repeat(300), "99999 × 99999", "99999 / 99999");
         assert_eq!(short, long);
-        assert!(short > HUD_NAME_WIDTH, "{short}");
+        assert!(
+            (short - HUD_METADATA_WIDTH).abs() < 0.5,
+            "group width {short} != HUD_METADATA_WIDTH {HUD_METADATA_WIDTH}"
+        );
     }
 
     #[test]
