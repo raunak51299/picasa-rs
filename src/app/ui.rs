@@ -482,7 +482,11 @@ impl App {
         // anywhere in it keeps near-misses in the dimmed margin from
         // starting a pan or dropping fullscreen into windowed mode,
         // while only clicks within the tight circle (+4px pad) page.
-        if nav_arrows_visible(self.nav.len(), self.arrow_alpha) {
+        if nav_arrows_visible(
+            self.nav.len(),
+            self.arrow_alpha,
+            self.show_settings || self.show_info || self.show_share,
+        ) {
             let alpha = self.arrow_alpha;
             // The offset positions the *expanded* rect so the visible
             // circle keeps its original inset from the screen edge.
@@ -1806,10 +1810,13 @@ fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.end_row();
 }
 
-/// Edge navigation arrows are pointless for a single photo and fade on
-/// their own shorter idle timer (`arrow_alpha`, see `App::arrow_target`).
-fn nav_arrows_visible(photo_count: usize, arrow_alpha: f32) -> bool {
-    photo_count > 1 && arrow_alpha > 0.01
+/// Edge navigation arrows are pointless for a single photo, fade on
+/// their own shorter idle timer (`arrow_alpha`, see `App::arrow_target`),
+/// and hide while a side panel (Settings/Info/Share) is open — the
+/// arrows sit at the screen edges those panels occupy and would
+/// paint over them.
+fn nav_arrows_visible(photo_count: usize, arrow_alpha: f32, panel_open: bool) -> bool {
+    photo_count > 1 && arrow_alpha > 0.01 && !panel_open
 }
 
 /// Size at which the loading skeleton (the incoming photo's thumbnail)
@@ -2684,20 +2691,25 @@ mod tests {
 
     #[test]
     fn nav_arrows_hide_without_a_second_photo() {
-        assert!(!nav_arrows_visible(0, 1.0));
-        assert!(!nav_arrows_visible(1, 1.0));
+        assert!(!nav_arrows_visible(0, 1.0, false));
+        assert!(!nav_arrows_visible(1, 1.0, false));
     }
 
     #[test]
     fn nav_arrows_hide_when_the_hud_has_faded() {
-        assert!(!nav_arrows_visible(5, 0.0));
-        assert!(!nav_arrows_visible(5, 0.01));
+        assert!(!nav_arrows_visible(5, 0.0, false));
+        assert!(!nav_arrows_visible(5, 0.01, false));
+    }
+
+    #[test]
+    fn nav_arrows_hide_while_a_panel_is_open() {
+        assert!(!nav_arrows_visible(5, 1.0, true));
     }
 
     #[test]
     fn nav_arrows_show_for_multiple_photos_with_a_visible_hud() {
-        assert!(nav_arrows_visible(2, 1.0));
-        assert!(nav_arrows_visible(400, 0.5));
+        assert!(nav_arrows_visible(2, 1.0, false));
+        assert!(nav_arrows_visible(400, 0.5, false));
     }
 
     #[test]
