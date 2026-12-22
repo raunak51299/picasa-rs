@@ -127,7 +127,6 @@ impl App {
                                     &file_name,
                                     hud_metadata_name_width(ui, &dimensions, &index_label),
                                 );
-                                hud_muted_text(ui, "•");
                                 hud_muted_text(ui, &dimensions);
                                 hud_muted_text(ui, "•");
                                 hud_muted_text(ui, &index_label);
@@ -1868,7 +1867,7 @@ enum HudButtonStyle {
 
 const HUD_ROW_HEIGHT: f32 = 26.0;
 /// Fixed total width of the metadata group (image icon + filename +
-/// `• dimensions • index`, including inter-item spacing). The group
+/// `dimensions • index`, including inter-item spacing). The group
 /// on the right of the filename is packed tightly with the row's
 /// uniform spacing and right-aligned against the divider; the
 /// filename absorbs whatever width remains (truncating as needed),
@@ -2129,9 +2128,11 @@ fn hud_muted_text(ui: &mut egui::Ui, text: &str) {
 }
 
 /// Width left for the filename inside the fixed-width metadata group
-/// once the tightly packed `• dimensions • index` group (right-aligned
+/// once the tightly packed `dimensions • index` group (right-aligned
 /// against the divider) and the image icon are measured. The row has
-/// five inter-item gaps (icon–name–•–dimensions–•–index).
+/// four inter-item gaps (icon–name–dimensions–•–index). There is no
+/// separator before the dimensions: the filename's slack already
+/// separates the two sides, and a lone dot there would float.
 fn hud_metadata_name_width(ui: &egui::Ui, dimensions: &str, index: &str) -> f32 {
     let font = egui::FontId::proportional(13.0);
     let text_width = |text: &str| {
@@ -2140,10 +2141,9 @@ fn hud_metadata_name_width(ui: &egui::Ui, dimensions: &str, index: &str) -> f32 
             .rect
             .width()
     };
-    let right_group =
-        text_width("•") + text_width(dimensions) + text_width("•") + text_width(index);
+    let right_group = text_width(dimensions) + text_width("•") + text_width(index);
     let spacing = ui.spacing().item_spacing.x;
-    (HUD_METADATA_WIDTH - HUD_ICON_GLYPH_WIDTH - right_group - spacing * 5.0).max(48.0)
+    (HUD_METADATA_WIDTH - HUD_ICON_GLYPH_WIDTH - right_group - spacing * 4.0).max(48.0)
 }
 
 /// File name in a slot of the given width (the metadata group's fixed
@@ -2587,7 +2587,6 @@ mod tests {
             widget_width(|ui| {
                 hud_icon_glyph(ui, HudIcon::Image, egui::Color32::WHITE);
                 hud_name(ui, name, hud_metadata_name_width(ui, dimensions, index));
-                hud_muted_text(ui, "•");
                 hud_muted_text(ui, dimensions);
                 hud_muted_text(ui, "•");
                 hud_muted_text(ui, index);
