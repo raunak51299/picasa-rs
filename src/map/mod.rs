@@ -2,6 +2,7 @@
 //! Nothing in this module runs at photo-viewer startup.
 
 pub mod cache;
+pub mod cached_tiles;
 pub mod heatmap;
 pub mod markers;
 pub mod scanner;
@@ -243,7 +244,12 @@ pub struct MapState {
     pub show_current_pin: bool,
     /// Set when a scan completes; consumed by `App::poll_map_scan`.
     pub scan_completed: bool,
-    pub tiles: Option<walkers::HttpTiles>,
+    /// Active basemap source: online `HttpTiles`, or `CachedTiles`
+    /// when cached-only mode is on (see `ensure_tiles`).
+    pub tiles: Option<Box<dyn walkers::Tiles + Send + Sync>>,
+    /// Mode the current tile source was built for (`None` = no source
+    /// yet); a mismatch makes `ensure_tiles` rebuild it.
+    pub tiles_cached_only: Option<bool>,
     /// One-shot tile-cache cleanup thread (owned so it is accounted for,
     /// not fire-and-forget).
     pub tile_cleanup: Option<std::thread::JoinHandle<()>>,
@@ -320,6 +326,7 @@ impl MapState {
             show_current_pin: true,
             scan_completed: false,
             tiles: None,
+            tiles_cached_only: None,
             tile_cleanup: None,
             memory,
             my_position: None,
@@ -481,9 +488,24 @@ impl MapState {
         self.memory.center_at(walkers::lon_lat(lon, lat));
     }
 
-    /// Build the tile source on first render (disk cache + our UA).
-    pub fn ensure_tiles(&mut self, ctx: &egui::Context, tiles_dir: &Path) {
-        if self.tiles.is_some() {
+    /// Build the tile source on first render (or when the mode
+    /// changes). Online mode downloads through the disk cache + our
+    /// UA; cached-only mode (`cached_only`) reads that same cache and
+    /// never touches the network.
+    pub fn ensure_tiles(&mut self, ctx: &egui::Context, tiles_dir: &Path, cached_only: bool) {
+        if self.tiles.is_some() && self.tiles_cached_only == Some(cached_only) {
+            return;
+        }
+        self.tiles_cached_only = Some(cached_only);
+        if cached_only {
+            log::info!(
+                "map tiles: cached-only source from {} (no downloads)",
+                tiles_dir.display()
+            );
+            self.tiles = Some(Box::new(crate::map::cached_tiles::CachedTiles::new(
+                tiles_dir.to_path_buf(),
+                ctx.clone(),
+            )));
             return;
         }
         if let Err(error) = std::fs::create_dir_all(tiles_dir) {
@@ -493,8 +515,13 @@ impl MapState {
             );
         }
         // One-shot bounded-cache pass (background thread; this runs
-        // only on first Map render, never during Photo startup).
-        self.tile_cleanup = crate::map::cache::spawn_tile_cache_cleanup(tiles_dir.to_path_buf());
+        // only once per session, never during Photo startup, and
+        // never in cached-only mode — evicting the very tiles the
+        // user asked to reuse offline would defeat the mode).
+        if self.tile_cleanup.is_none() {
+            self.tile_cleanup =
+                crate::map::cache::spawn_tile_cache_cleanup(tiles_dir.to_path_buf());
+        }
         let options = walkers::HttpOptions {
             cache: Some(tiles_dir.to_path_buf()),
             user_agent: Some(walkers::HeaderValue::from_static(concat!(
@@ -504,11 +531,19 @@ impl MapState {
             ))),
             ..Default::default()
         };
-        self.tiles = Some(walkers::HttpTiles::with_options(
+        self.tiles = Some(Box::new(walkers::HttpTiles::with_options(
             walkers::sources::OpenStreetMap,
             options,
             ctx.clone(),
-        ));
+        )));
+    }
+
+    /// Drop the active tile source (and its decoded-tile RAM cache);
+    /// the next render rebuilds per the cached-only preference. Used
+    /// when the mode toggles and after the on-disk cache is cleared.
+    pub fn invalidate_tiles(&mut self) {
+        self.tiles = None;
+        self.tiles_cached_only = None;
     }
 
     /// Store a decoded hover thumbnail as an egui texture (cap with
@@ -647,6 +682,24 @@ mod tests {
         let state = MapState::new(false);
         assert_eq!(state.memory.zoom(), 10.5);
         assert_eq!(state.layer_mode, MapLayerMode::Auto);
+    }
+
+    #[test]
+    fn cached_only_ensure_tiles_builds_once_and_invalidate_resets() {
+        let mut state = MapState::new(false);
+        let ctx = egui::Context::default();
+        let dir =
+            std::env::temp_dir().join(format!("picasa-rs-ensure-tiles-{}", std::process::id()));
+        state.ensure_tiles(&ctx, &dir, true);
+        assert!(state.tiles.is_some());
+        assert_eq!(state.tiles_cached_only, Some(true));
+        // Same mode again: source kept (no rebuild, no cleanup pass).
+        state.ensure_tiles(&ctx, &dir, true);
+        assert!(state.tiles.is_some());
+        assert!(state.tile_cleanup.is_none());
+        state.invalidate_tiles();
+        assert!(state.tiles.is_none());
+        assert_eq!(state.tiles_cached_only, None);
     }
 
     #[test]

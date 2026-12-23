@@ -283,7 +283,10 @@ src/
 - Animations are capped at 600 frames / 256 MiB decoded.
 - Map tiles download from OpenStreetMap on first visit to an area and
   then cache on disk; offline, the basemap stays blank while everything
-  else in Map mode still works.
+  else in Map mode still works. The cached-only option (Settings →
+  Preferences → "Map tiles: cached only") turns downloads off entirely
+  and reuses the cache, so previously visited areas keep their basemap
+  fully offline.
 - Single-folder viewer by design: no albums or library database. Photo
   browsing stays in one folder; the map scan alone can optionally include
   subfolders.

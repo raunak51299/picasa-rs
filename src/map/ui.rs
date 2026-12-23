@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use walkers::{Map, Tiles as _, lon_lat};
+use walkers::{Map, lon_lat};
 
 use crate::app::{App, UiAction};
 use crate::map::spatial::{latlon_to_mercator, mercator_to_latlon};
@@ -705,6 +705,7 @@ impl App {
             // Snapshot before the mutable state borrow (the accessor
             // borrows all of `self`, which would conflict with it).
             let current = self.nav_current_path();
+            let cached_only = self.map_cached_only();
             let Some(state) = &mut self.map_state else {
                 ui.label("Map unavailable");
                 return;
@@ -756,7 +757,7 @@ impl App {
                 state.fallback_center = true;
             }
             if let Some(dir) = crate::map::tiles_dir() {
-                state.ensure_tiles(&ctx, &dir);
+                state.ensure_tiles(&ctx, &dir, cached_only);
             }
         }
 
@@ -1159,12 +1160,8 @@ impl App {
         // applied after the widget (it holds `&mut state.memory`).
         let mut drill_target: Option<[f64; 2]> = None;
         let suppress_pan = state.box_drag.is_some() || ui.input(|input| input.modifiers.shift);
-        let map_widget = Map::new(
-            Some(tiles as &mut dyn walkers::Tiles),
-            &mut state.memory,
-            my_position,
-        )
-        .zoom_with_ctrl(false);
+        let map_widget =
+            Map::new(Some(tiles.as_mut()), &mut state.memory, my_position).zoom_with_ctrl(false);
         let map_widget = if suppress_pan {
             map_widget.drag_pan_buttons(egui::DragPanButtons::empty())
         } else {

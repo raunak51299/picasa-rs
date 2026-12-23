@@ -5,6 +5,12 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Added
+
+- Cached-only map tiles option (Settings → Preferences): stops all
+  tile downloads and reuses tiles already in the on-disk cache, so
+  Map mode works fully offline in previously visited areas.
+
 ## [0.1.4] - 2026-12-22
 
 ### Changed

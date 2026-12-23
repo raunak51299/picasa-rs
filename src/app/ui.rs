@@ -929,6 +929,21 @@ impl App {
                                         }
                                     }
                                     ui.add_space(8.0);
+                                    let mut cached_only = self.preferences.map_cached_only;
+                                    if ui
+                                        .checkbox(
+                                            &mut cached_only,
+                                            "Map tiles: cached only (no downloads)",
+                                        )
+                                        .changed()
+                                    {
+                                        self.set_map_cached_only_pref(cached_only);
+                                    }
+                                    checkbox_helper(
+                                        ui,
+                                        "Reuses tiles already downloaded; unvisited areas stay blank",
+                                    );
+                                    ui.add_space(8.0);
                                     let mut start_windowed = self.preferences.start_windowed;
                                     if ui
                                         .checkbox(&mut start_windowed, "Start in windowed mode")

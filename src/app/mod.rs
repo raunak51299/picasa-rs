@@ -1317,6 +1317,21 @@ impl App {
         self.save_preferences_async();
     }
 
+    pub(crate) fn map_cached_only(&self) -> bool {
+        self.preferences.map_cached_only
+    }
+
+    /// Toggle cached-only map tiles: persist, and rebuild the basemap
+    /// source on the next Map render (the memory-cache of decoded
+    /// tiles belongs to the old source).
+    pub(crate) fn set_map_cached_only_pref(&mut self, cached_only: bool) {
+        self.preferences.map_cached_only = cached_only;
+        self.save_preferences_async();
+        if let Some(state) = &mut self.map_state {
+            state.invalidate_tiles();
+        }
+    }
+
     /// Hand a map photo off to the viewer and switch back to Photo mode.
     /// In-listing photos just become current; others go through the normal
     /// folder-open machinery (which re-roots the map on completion).

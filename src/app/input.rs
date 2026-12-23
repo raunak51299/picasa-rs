@@ -908,6 +908,11 @@ impl App {
             )),
         };
         self.refresh_storage_info();
+        // The decoded-tile RAM cache would otherwise keep showing the
+        // just-deleted tiles until restart.
+        if let Some(state) = &mut self.map_state {
+            state.invalidate_tiles();
+        }
         match result {
             Ok(()) => self.show_toast(format!(
                 "Map tiles cleared ({:.1} MB freed)",

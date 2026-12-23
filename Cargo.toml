@@ -24,11 +24,25 @@ pollster = "1"
 rayon = "1"
 rstar = "0.12"
 serde = { version = "1", features = ["derive"] }
+# Cached-only map tiles read the online cache directly
+# (`src/map/cached_tiles.rs`): cacache storage + the postcard
+# `(HttpResponse, CachePolicy)` entry format http-cache writes. Exact
+# pins mirror the instances already in the tree via walkers; bump in
+# lockstep with the walkers pin below.
+cacache = { version = "=13.1.0", default-features = false, features = ["tokio-runtime", "mmap"] }
+http-cache = { version = "=1.0.0-alpha.10", default-features = false, features = ["manager-cacache", "url-standard"] }
+http-cache-semantics = "=3.0.0"
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] }
 # Exact pin: walkers 0.68 requires egui 0.38, incompatible with egui 0.37
 # above. Bump walkers and egui in lockstep.
 walkers = "=0.67.0"
 wgpu = "30"
 winit = "0.30"
+
+[dev-dependencies]
+# Test-only stand-ins for http-cache-semantics' request/response
+# traits (see `src/map/cached_tiles.rs` tests).
+http = "1"
 
 [profile.release]
 lto = "thin"

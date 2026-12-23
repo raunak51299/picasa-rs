@@ -65,6 +65,9 @@ pub struct Preferences {
     pub scrim_opacity: f32,
     pub confirm_delete: bool,
     pub map_include_subfolders: bool,
+    /// Cached-only map tiles: never download, reuse the on-disk tile
+    /// cache (unvisited areas stay blank in Map mode).
+    pub map_cached_only: bool,
     pub show_filmstrip: bool,
     pub hud_fade_secs: u32,
     pub start_windowed: bool,
@@ -87,6 +90,7 @@ impl Default for Preferences {
             scrim_opacity: DEFAULT_SCRIM_OPACITY,
             confirm_delete: DEFAULT_CONFIRM_DELETE,
             map_include_subfolders: false,
+            map_cached_only: false,
             show_filmstrip: true,
             hud_fade_secs: 3,
             start_windowed: false,
@@ -247,6 +251,14 @@ impl Preferences {
                         index + 1
                     ),
                 },
+                "map_cached_only" => match value {
+                    "true" => preferences.map_cached_only = true,
+                    "false" => preferences.map_cached_only = false,
+                    _ => log::warn!(
+                        "preferences line {}: map_cached_only must be true or false, skipping",
+                        index + 1
+                    ),
+                },
                 "show_filmstrip" => match value {
                     "true" => preferences.show_filmstrip = true,
                     "false" => preferences.show_filmstrip = false,
@@ -335,6 +347,7 @@ impl Preferences {
              scrim_opacity = {}\n\
              confirm_delete = {}\n\
              map_include_subfolders = {}\n\
+             map_cached_only = {}\n\
              show_filmstrip = {}\n\
              hud_fade_secs = {}\n\
              start_windowed = {}\n\
@@ -348,6 +361,7 @@ impl Preferences {
             self.scrim_opacity,
             self.confirm_delete,
             self.map_include_subfolders,
+            self.map_cached_only,
             self.show_filmstrip,
             self.hud_fade_secs,
             self.start_windowed,
@@ -502,20 +516,24 @@ confirm_delete = false
     fn map_preferences_round_trip_and_tolerate_bad_values() {
         let preferences = Preferences {
             map_include_subfolders: true,
+            map_cached_only: true,
             ..Preferences::default()
         };
         assert_eq!(
             Preferences::parse(&preferences.to_toml()).unwrap(),
             preferences
         );
+        // Online tiles are the default.
+        assert!(!Preferences::default().map_cached_only);
 
         // Malformed map values keep defaults without discarding other
         // keys; a legacy map_basemap line is ignored (unknown key).
         let preferences = Preferences::parse(
-            "map_basemap = \"dark\"\nmap_include_subfolders = 3\nscrim_opacity = 0.5\n",
+            "map_basemap = \"dark\"\nmap_include_subfolders = 3\nmap_cached_only = yes\nscrim_opacity = 0.5\n",
         )
         .unwrap();
         assert!(!preferences.map_include_subfolders);
+        assert!(!preferences.map_cached_only);
         assert_eq!(preferences.scrim_opacity, 0.5);
     }
 
