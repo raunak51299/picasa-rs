@@ -6,6 +6,7 @@
 //! *selection* (`time_range`, what filters the map, dragged via the
 //! axis handles).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::map::spatial::SpatialIndex;
@@ -108,6 +109,31 @@ pub fn hover_bucket(ts: i64, view: (i64, i64), anchor: i64) -> Option<i64> {
         return None;
     }
     Some(bucket_id(ts, anchor, span))
+}
+
+/// Index of the candidate photo whose timestamp is closest to `ts`
+/// (the histogram pointer position scrubbing the map preview).
+/// Equidistant ties go to the earlier photo, then to path order, so
+/// sweeping the pointer moves through photos deterministically.
+/// Candidates are caller-filtered (viewport + selection range) and
+/// may contain stale ids, which are skipped.
+pub fn nearest_photo_at(index: &SpatialIndex, candidates: &[u32], ts: i64) -> Option<u32> {
+    let mut best: Option<(u64, i64, &PathBuf, u32)> = None;
+    for &i in candidates {
+        let Some(photo) = index.photos().get(i as usize) else {
+            continue;
+        };
+        let candidate = (
+            photo.timestamp.saturating_sub(ts).unsigned_abs(),
+            photo.timestamp,
+            &photo.path,
+            i,
+        );
+        if best.is_none_or(|current| candidate < current) {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, _, i)| i)
 }
 
 /// Full `(min, max)` timestamp range over the index; `(0, 0)` if empty.
@@ -378,8 +404,8 @@ mod tests {
 
     use super::{
         HANDLE_GRAB_TOLERANCE, TimelineDrag, clamp_time_range, full_range, histogram_window,
-        hover_bucket, pan_axis, selection_outside, smooth_scale, timeline_drag_at,
-        timeline_wheel_steps, wheel_factor, zoom_axis,
+        hover_bucket, nearest_photo_at, pan_axis, selection_outside, smooth_scale,
+        timeline_drag_at, timeline_wheel_steps, wheel_factor, zoom_axis,
     };
     use crate::map::HoverState;
     use crate::map::MapState;
@@ -434,6 +460,21 @@ mod tests {
         state.hover.as_mut().unwrap().stack = vec![PathBuf::from("gone.jpg")];
         state.hover.as_mut().unwrap().index = 0;
         assert_eq!(state.hover_timestamp(), None);
+    }
+
+    #[test]
+    fn nearest_photo_at_picks_closest_timestamp_within_candidates() {
+        let index = index_with(&[100, 200, 300]);
+        assert_eq!(nearest_photo_at(&index, &[0, 1, 2], 240), Some(1));
+        assert_eq!(nearest_photo_at(&index, &[0, 1, 2], 90), Some(0));
+        // Equidistant: the earlier photo wins (stable scrub direction).
+        assert_eq!(nearest_photo_at(&index, &[0, 1, 2], 250), Some(1));
+        // Only candidates are considered (the caller pre-filters by
+        // viewport + selection range).
+        assert_eq!(nearest_photo_at(&index, &[2], 100), Some(2));
+        assert_eq!(nearest_photo_at(&index, &[], 100), None);
+        // Stale candidate ids are skipped, not panicked on.
+        assert_eq!(nearest_photo_at(&index, &[99], 100), None);
     }
 
     #[test]

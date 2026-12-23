@@ -263,6 +263,11 @@ pub struct MapState {
     pub scan: Option<ScanHandle>,
     /// Pointer press origin while a potential click is in flight.
     pub click_press: Option<egui::Pos2>,
+    /// Mercator bounds of the last rendered map viewport (min, max in
+    /// normalized [0, 1] space), written by the map widget and read by
+    /// the timeline panel (rendered before it) to restrict
+    /// histogram-hover highlighting to visible photos.
+    pub viewport_mercator: Option<([f64; 2], [f64; 2])>,
     generation: u64,
     /// Bumped on every index mutation (heatmap cache key).
     pub photos_generation: u64,
@@ -333,6 +338,7 @@ impl MapState {
             fallback_center: false,
             scan: None,
             click_press: None,
+            viewport_mercator: None,
             generation: 0,
             photos_generation: 0,
             heatmap_key: None,

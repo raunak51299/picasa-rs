@@ -7,6 +7,10 @@ Notable changes to picasa-rs. Format follows
 
 ### Added
 
+- Hovering the map timeline histogram now highlights the nearest
+  visible photo on the map (ring + preview card), scrubbing through
+  photos by date — the reverse of the existing map-to-histogram
+  bar highlight.
 - Cached-only map tiles option (Settings → Preferences): stops all
   tile downloads and reuses tiles already in the on-disk cache, so
   Map mode works fully offline in previously visited areas.

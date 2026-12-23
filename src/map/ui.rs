@@ -600,6 +600,45 @@ impl App {
                             ui.ctx().set_cursor_icon(icon);
                         }
 
+                        // Hovering the histogram background scrubs the
+                        // map preview (the reverse of the amber bar
+                        // above): the visible, in-selection photo
+                        // nearest the pointer's timestamp becomes the
+                        // hover stack, so the map widget rings its
+                        // bucket and the preview card follows. The map
+                        // widget keeps this stack alive while the
+                        // pointer is over this panel (see `over_ui`);
+                        // handle/pan drags own the pointer meanwhile.
+                        if !response.dragged()
+                            && state.timeline_drag.is_none()
+                            && let Some(pos) = ui.input(|input| input.pointer.latest_pos())
+                            && rect.contains(pos)
+                            && matches!(
+                                crate::map::timeline::timeline_drag_at(
+                                    pos, rect, start_x, end_x, start_out, end_out, 0,
+                                ),
+                                crate::map::timeline::TimelineDrag::Pan { .. }
+                            )
+                        {
+                            let (min, max) =
+                                state.viewport_mercator.unwrap_or(([0.0, 0.0], [1.0, 1.0]));
+                            let candidates = state.index.query_viewport(min, max, state.time_range);
+                            if let Some(idx) = crate::map::timeline::nearest_photo_at(
+                                &state.index,
+                                &candidates,
+                                ts_at(pos),
+                            ) {
+                                let photo = &state.index.photos()[idx as usize];
+                                state.hover = Some(crate::map::HoverState {
+                                    stack: vec![photo.path.clone()],
+                                    index: 0,
+                                    bucket_anchor: photo.mercator,
+                                    photo_indices: vec![idx],
+                                });
+                                state.hover_miss_frames = 0;
+                            }
+                        }
+
                         // Axis-window end dates.
                         ui.horizontal(|ui| {
                             ui.label(
@@ -1182,6 +1221,10 @@ impl App {
             let se_m = latlon_to_mercator(se.y(), se.x());
             let min = [nw_m[0].min(se_m[0]), nw_m[1].min(se_m[1])];
             let max = [nw_m[0].max(se_m[0]), nw_m[1].max(se_m[1])];
+            // Remembered for next frame's timeline panel, which
+            // renders before this widget (histogram-hover scrubbing
+            // only highlights visible photos).
+            state.viewport_mercator = Some((min, max));
             // Screen-space marker buckets (cached behind the quantized
             // viewport key; anchors re-projected fresh each frame). On a
             // cache hit, skip the viewport query and the per-photo
@@ -1501,10 +1544,17 @@ impl App {
                 let count = bucket.photo_indices.len();
                 let radius = crate::map::markers::badge_radius(count);
                 let badge_size = crate::map::markers::badge_size(count);
-                let is_hovered = state
-                    .hover
-                    .as_ref()
-                    .is_some_and(|hover| hover.bucket_anchor == bucket.anchor_mercator);
+                // Hovered by anchor equality (map-dot hover), or by
+                // containing the hovered photo (timeline hover: its
+                // photo usually sits inside a merged bucket whose
+                // centroid anchor differs from the photo's mercator).
+                let is_hovered = state.hover.as_ref().is_some_and(|hover| {
+                    hover.bucket_anchor == bucket.anchor_mercator
+                        || hover
+                            .photo_indices
+                            .get(hover.index)
+                            .is_some_and(|idx| bucket.photo_indices.contains(idx))
+                });
                 let is_pinned = state.pinned_stack.as_ref().is_some_and(|pinned| {
                     pinned.anchor_mercator == bucket.anchor_mercator
                         && pinned.photo_indices == bucket.photo_indices
