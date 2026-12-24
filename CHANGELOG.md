@@ -5,6 +5,8 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-24
+
 ### Added
 
 - Hovering the map timeline histogram now highlights the nearest
