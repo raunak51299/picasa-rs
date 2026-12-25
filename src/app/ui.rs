@@ -1986,9 +1986,15 @@ fn paint_hud_icon(
             ));
         }
         HudIcon::Pin => {
+            // Filled tail below the ring (no gap), but the triangle
+            // starts at the ring's lower edge so nothing pokes into
+            // the circle interior.
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(-2.4, 1.2), p(2.4, 1.2), p(0.0, 7.0)],
+                color,
+                egui::Stroke::NONE,
+            ));
             painter.circle_stroke(p(0.0, -2.5), 4.8, stroke);
-            line(p(-3.6, 1.0), p(0.0, 7.0));
-            line(p(3.6, 1.0), p(0.0, 7.0));
             painter.circle_filled(p(0.0, -2.5), 1.5, color);
         }
         HudIcon::Share => {
