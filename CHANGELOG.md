@@ -5,11 +5,24 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-25
+
+### Changed
+
+- Slideshow, Settings, and Info panels unified on the control bar's
+  shared HUD chrome (frame, headers, segmented tabs); the bar's
+  Slideshow pill is now a play icon button.
+
 ### Fixed
 
+- Map pin icon tail is filled (no gap), without the fill poking
+  into the pin circle.
 - Info panel metadata values no longer carry the double quotes the
   EXIF library wraps around strings (e.g. Make shows `Canon`, not
   `"Canon"`).
+- Settings tabs were unclickable after switching away from
+  Appearance (segmented controls shared widget ids); slider thumbs
+  no longer turn transparent on hover.
 
 ## [0.1.5] - 2026-12-24
 
