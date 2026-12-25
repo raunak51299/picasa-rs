@@ -2846,15 +2846,17 @@ mod tests {
             (rows, content_width)
         }
 
-        for width in [320.0, 360.0] {
+        // The real panel content is SETTINGS_WIDTH - 32 (frame margins)
+        // = 336pt; 320 also exercises the narrower end.
+        for width in [320.0, SETTINGS_WIDTH - 32.0] {
             let (rows, content_width) = render(width);
             assert_eq!(rows.len(), 2);
             // Same label column and value-box column: the control rect starts
             // and ends at the same x on both rows, even with an oversized label.
             assert!((rows[0].left() - rows[1].left()).abs() < 0.01, "{rows:?}");
             assert!((rows[0].right() - rows[1].right()).abs() < 0.01, "{rows:?}");
-            assert!(rows[0].left() >= 138.0, "{rows:?}");
-            assert!(rows[0].width() >= 160.0, "{rows:?}");
+            assert!(rows[0].left() >= 176.0, "{rows:?}");
+            assert!(rows[0].width() >= 120.0, "{rows:?}");
             assert!(
                 content_width <= width + 0.01,
                 "content width {content_width} at {width}"
