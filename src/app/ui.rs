@@ -134,14 +134,8 @@ impl App {
 
                                 // Playback and interval controls live in the
                                 // panel this button opens, not on the bar.
-                                if hud_pill_button(
-                                    ui,
-                                    HudIcon::Play,
-                                    "Slideshow",
-                                    HudButtonStyle::Neutral,
-                                )
-                                .on_hover_text("Slideshow (S or Space)")
-                                .clicked()
+                                if hud_icon_button(ui, HudIcon::Play, "Slideshow (S or Space)")
+                                    .clicked()
                                 {
                                     actions.push(UiAction::ToggleSlideshowPanel);
                                 }
@@ -180,6 +174,7 @@ impl App {
                                     && (self.camera.zoom_percent() - 100.0).abs() < 0.5;
                                 match hud_segmented(
                                     ui,
+                                    38.0,
                                     [("Fit", "Fit to window (0)"), ("1:1", "Actual size (1)")],
                                     if self.camera.fit_mode {
                                         Some(0)
@@ -250,6 +245,7 @@ impl App {
                                     ui,
                                     HudIcon::Trash,
                                     "Delete",
+                                    0.0,
                                     HudButtonStyle::Destructive,
                                 )
                                 .on_hover_text("Delete (Del)")
@@ -754,82 +750,63 @@ impl App {
         }
 
         if self.show_slideshow_panel {
-            // Same frame recipe as the control bar (fill, stroke,
-            // radius, shadow) so the panel reads as part of it.
             egui::Area::new(egui::Id::unique("slideshow-panel"))
                 .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -152.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgba_unmultiplied(24, 25, 28, 226))
-                        .stroke(egui::Stroke::new(
-                            1.0,
-                            egui::Color32::from_white_alpha(31),
-                        ))
-                        .shadow(egui::Shadow {
-                            offset: [0, 4],
-                            blur: 18,
-                            spread: 0,
-                            color: egui::Color32::from_black_alpha(110),
-                        })
-                        .corner_radius(egui::CornerRadius::same(12))
-                        .inner_margin(egui::Margin::symmetric(14, 10))
+                    hud_frame(1.0)
+                        .inner_margin(egui::Margin::symmetric(16, 12))
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
+                            const WIDTH: f32 = 260.0;
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 9.0);
+                            ui.set_min_width(WIDTH);
+                            ui.set_max_width(WIDTH);
+                            if hud_panel_header(ui, HudIcon::Play, "Slideshow", "Close (Esc)") {
+                                actions.push(UiAction::ToggleSlideshowPanel);
+                            }
+                            hud_rule(ui);
                             ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Slideshow")
-                                        .size(13.0)
-                                        .strong()
-                                        .color(egui::Color32::WHITE),
-                                );
+                                ui.set_min_height(HUD_ROW_HEIGHT);
+                                ui.label(egui::RichText::new("Interval").size(12.0));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if hud_icon_button(ui, HudIcon::Close, "Close (Esc)")
+                                        if hud_icon_button(ui, HudIcon::Plus, "Longer interval (])")
                                             .clicked()
                                         {
-                                            actions.push(UiAction::ToggleSlideshowPanel);
+                                            actions.push(UiAction::SlideshowFaster);
+                                        }
+                                        hud_value_pill(
+                                            ui,
+                                            &format!("{} s", self.slideshow_interval.as_secs()),
+                                        );
+                                        if hud_icon_button(
+                                            ui,
+                                            HudIcon::Minus,
+                                            "Shorter interval ([)",
+                                        )
+                                        .clicked()
+                                        {
+                                            actions.push(UiAction::SlideshowSlower);
                                         }
                                     },
                                 );
                             });
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                let playing = self.slideshow.is_some();
-                                let (icon, label) = if playing {
-                                    (HudIcon::Pause, "Pause")
-                                } else {
-                                    (HudIcon::Play, "Play")
-                                };
-                                if hud_pill_button(ui, icon, label, HudButtonStyle::Neutral)
-                                    .on_hover_text("Space or S")
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::ToggleSlideshow);
-                                }
-                                if hud_icon_button(ui, HudIcon::Minus, "Shorter interval ([)")
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::SlideshowSlower);
-                                }
-                                hud_value_pill(
-                                    ui,
-                                    &format!("{}s", self.slideshow_interval.as_secs()),
-                                );
-                                if hud_icon_button(ui, HudIcon::Plus, "Longer interval (])")
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::SlideshowFaster);
-                                }
-                            });
-                            ui.add_space(8.0);
+                            let (icon, label) = if self.slideshow.is_some() {
+                                (HudIcon::Pause, "Pause")
+                            } else {
+                                (HudIcon::Play, "Play")
+                            };
+                            if hud_pill_button(ui, icon, label, WIDTH, HudButtonStyle::Neutral)
+                                .on_hover_text("Space or S")
+                                .clicked()
+                            {
+                                actions.push(UiAction::ToggleSlideshow);
+                            }
                             ui.label(
-                                egui::RichText::new(
-                                    "Space or S: play / pause · [ / ]: interval · Esc stops without closing",
-                                )
-                                .size(11.0)
-                                .color(egui::Color32::from_gray(150)),
+                                egui::RichText::new("[ / ] changes interval · Esc stops the show")
+                                    .size(11.0)
+                                    .color(egui::Color32::from_gray(150)),
                             );
                         });
                 });
@@ -840,69 +817,36 @@ impl App {
                 .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 56.0))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_black_alpha(242))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(24)))
-                        .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::same(18))
+                    hud_frame(1.0)
+                        .inner_margin(egui::Margin::symmetric(16, 12))
                         .show(ui, |ui| {
+                            apply_hud_style(ui);
                             ui.spacing_mut().item_spacing.y = 9.0;
-                            ui.set_min_width(320.0);
-                            ui.set_max_width(360.0);
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Settings").size(14.0).strong());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let (rect, response) = ui.allocate_exact_size(
-                                            egui::vec2(22.0, 22.0),
-                                            egui::Sense::click(),
-                                        );
-                                        let response = response
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text("Close settings (Esc)");
-                                        response.widget_info(|| {
-                                            egui::WidgetInfo::labeled(
-                                                egui::Role::Button,
-                                                ui.is_enabled(),
-                                                "Close settings (Esc)",
-                                            )
-                                        });
-                                        let color = if response.hovered() {
-                                            egui::Color32::from_gray(235)
-                                        } else {
-                                            egui::Color32::from_gray(150)
-                                        };
-                                        ui.painter().text(
-                                            rect.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            "×",
-                                            egui::FontId::proportional(16.0),
-                                            color,
-                                        );
-                                        if response.clicked() {
-                                            actions.push(UiAction::ToggleSettings);
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                for (tab, label) in [
-                                    (SettingsTab::Preferences, "Preferences"),
-                                    (SettingsTab::Appearance, "Appearance"),
-                                    (SettingsTab::Shortcuts, "Shortcuts"),
-                                    (SettingsTab::About, "About"),
-                                ] {
-                                    if ui
-                                        .selectable_label(self.settings_tab == tab, label)
-                                        .clicked()
-                                    {
-                                        self.settings_tab = tab;
-                                    }
-                                }
-                            });
-                            ui.separator();
+                            ui.set_min_width(SETTINGS_WIDTH);
+                            ui.set_max_width(SETTINGS_WIDTH);
+                            if hud_panel_header(
+                                ui,
+                                HudIcon::Gear,
+                                "Settings",
+                                "Close settings (Esc)",
+                            ) {
+                                actions.push(UiAction::ToggleSettings);
+                            }
+                            let tabs = [
+                                (SettingsTab::Preferences, "Preferences"),
+                                (SettingsTab::Appearance, "Appearance"),
+                                (SettingsTab::Shortcuts, "Shortcuts"),
+                                (SettingsTab::About, "About"),
+                            ];
+                            if let Some(index) = hud_segmented(
+                                ui,
+                                (SETTINGS_WIDTH - 4.0) / 4.0,
+                                tabs.map(|(_, label)| (label, "")),
+                                tabs.iter().position(|(tab, _)| *tab == self.settings_tab),
+                            ) {
+                                self.settings_tab = tabs[index].0;
+                            }
+                            hud_rule(ui);
                             match self.settings_tab {
                                 SettingsTab::Preferences => {
                                     let mut confirm_delete = self.preferences.confirm_delete;
@@ -1077,25 +1021,24 @@ impl App {
                                         response
                                     });
                                     ui.add_space(8.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.label("Windowed backdrop:");
-                                        for (backdrop, label) in [
-                                            (WindowedBackdrop::Dimmed, "Dimmed desktop"),
-                                            (WindowedBackdrop::Black, "Solid black"),
-                                            (WindowedBackdrop::White, "Solid white"),
-                                        ] {
-                                            if ui
-                                                .selectable_label(
-                                                    self.preferences.windowed_backdrop == backdrop,
-                                                    label,
-                                                )
-                                                .clicked()
-                                            {
-                                                actions
-                                                    .push(UiAction::SetWindowedBackdrop(backdrop));
-                                            }
-                                        }
-                                    });
+                                    ui.label(egui::RichText::new("Windowed backdrop").size(12.0));
+                                    let backdrops = [
+                                        (WindowedBackdrop::Dimmed, "Dimmed desktop"),
+                                        (WindowedBackdrop::Black, "Solid black"),
+                                        (WindowedBackdrop::White, "Solid white"),
+                                    ];
+                                    if let Some(index) = hud_segmented(
+                                        ui,
+                                        (SETTINGS_WIDTH - 4.0) / 3.0,
+                                        backdrops.map(|(_, label)| (label, "")),
+                                        backdrops.iter().position(|(backdrop, _)| {
+                                            *backdrop == self.preferences.windowed_backdrop
+                                        }),
+                                    ) {
+                                        actions.push(UiAction::SetWindowedBackdrop(
+                                            backdrops[index].0,
+                                        ));
+                                    }
                                     section_label(ui, "Overlay");
                                     let mut show_filmstrip = self.preferences.show_filmstrip;
                                     if ui.checkbox(&mut show_filmstrip, "Show filmstrip").changed()
@@ -1236,7 +1179,7 @@ impl App {
                                                 &[
                                                     (
                                                         "Space or S",
-                                                        "Start/pause the slideshow; [ and ] shorten/lengthen the interval (2–30 s). The Slideshow button opens a panel with the same controls. Esc stops the show without closing.",
+                                                        "Start/pause the slideshow; [ and ] shorten/lengthen the interval (2–30 s). The bar's play button opens a panel with the same controls. Esc stops the show without closing.",
                                                     ),
                                                     (
                                                         "Click dimmed background",
@@ -1288,13 +1231,7 @@ impl App {
                                             self.update_status,
                                             super::UpdateStatus::Checking
                                         );
-                                        // Same styling as `small_button`, with enablement.
-                                        let button = egui::Button::new(
-                                            egui::RichText::new("Check for updates").size(12.0),
-                                        )
-                                        .fill(egui::Color32::from_white_alpha(14))
-                                        .corner_radius(egui::CornerRadius::same(9))
-                                        .min_size(egui::vec2(0.0, 24.0));
+                                        let button = neutral_button("Check for updates");
                                         if ui.add_enabled(!checking, button).clicked() {
                                             actions.push(UiAction::CheckForUpdates);
                                         }
@@ -1373,7 +1310,7 @@ impl App {
                                             .color(egui::Color32::from_gray(160)),
                                     );
                                     ui.add_space(8.0);
-                                    ui.separator();
+                                    hud_rule(ui);
                                     ui.add_space(6.0);
                                     let gpu_name = self
                                         .renderer
@@ -1404,13 +1341,7 @@ impl App {
                                     if small_button(ui, "Open config folder").clicked() {
                                         actions.push(UiAction::OpenConfigFolder);
                                     }
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        egui::RichText::new("Storage")
-                                            .size(11.0)
-                                            .strong()
-                                            .color(egui::Color32::from_gray(190)),
-                                    );
+                                    section_label(ui, "Storage");
                                     let (gps_text, tiles_text) = match &self.storage_info {
                                         Some(info) => {
                                             let gps = match info.gps_cache_bytes {
@@ -1455,7 +1386,7 @@ impl App {
                                 }
                             }
                             ui.add_space(10.0);
-                            ui.separator();
+                            hud_rule(ui);
                             ui.add_space(6.0);
                             // Bound the row height with `horizontal` (like
                             // the panel headers above): a bare
@@ -1485,27 +1416,15 @@ impl App {
                 .default_height(info_panel_height(screen_size.y))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        // Near-opaque: at 205 the photo and its drop
-                        // shadow bleed through as a shifting inner band.
-                        .fill(egui::Color32::from_black_alpha(242))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(24)))
-                        .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::same(16))
+                    hud_frame(1.0)
+                        .inner_margin(egui::Margin::symmetric(16, 12))
                         .show(ui, |ui| {
+                            apply_hud_style(ui);
                             ui.set_max_width(340.0);
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Photo info").size(14.0).strong());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if small_button(ui, "Close").clicked() {
-                                            actions.push(UiAction::ToggleInfo);
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(6.0);
+                            if hud_panel_header(ui, HudIcon::Info, "Photo info", "Close (I)") {
+                                actions.push(UiAction::ToggleInfo);
+                            }
+                            hud_rule(ui);
 
                             if let Some(info) = &self.photo_info {
                                 let max_height = info_panel_scroll_height(screen_size.y);
@@ -1568,9 +1487,9 @@ impl App {
                                                     if info.gps_map_url.is_some() {
                                                         ui.label(
                                                             egui::RichText::new("Map")
-                                                                .size(10.0)
+                                                                .size(11.0)
                                                                 .color(egui::Color32::from_gray(
-                                                                    135,
+                                                                    150,
                                                                 )),
                                                         );
                                                         if small_button(ui, "Open in Google Maps")
@@ -1596,15 +1515,10 @@ impl App {
                                                     .map(|section| section.entries.len())
                                                     .sum::<usize>();
                                                 ui.add_space(10.0);
-                                                ui.separator();
-                                                ui.add_space(6.0);
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "All metadata ({count})"
-                                                    ))
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(egui::Color32::from_gray(190)),
+                                                hud_rule(ui);
+                                                section_label(
+                                                    ui,
+                                                    &format!("All metadata ({count})"),
                                                 );
                                                 for (index, section) in
                                                     info.metadata.iter().enumerate()
@@ -1811,13 +1725,13 @@ fn controls_group(ui: &mut egui::Ui, heading: &str, rows: &[(&str, &str)]) {
 fn info_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.label(
         egui::RichText::new(label)
-            .size(10.0)
-            .color(egui::Color32::from_gray(135)),
+            .size(11.0)
+            .color(egui::Color32::from_gray(150)),
     );
     ui.add(
         egui::Label::new(
             egui::RichText::new(value)
-                .size(12.0)
+                .size(13.0)
                 .color(egui::Color32::from_gray(225)),
         )
         .wrap(),
@@ -1859,9 +1773,84 @@ fn info_panel_height(screen_height: f32) -> f32 {
 }
 
 /// Height available to the info scroll area inside the panel: the frame's
-/// vertical margins plus the header row and its spacing.
+/// vertical margins plus the header row, its divider, and spacing.
 fn info_panel_scroll_height(screen_height: f32) -> f32 {
-    (info_panel_height(screen_height) - 32.0 - 30.0).max(80.0)
+    (info_panel_height(screen_height) - 24.0 - 42.0).max(80.0)
+}
+
+const SETTINGS_WIDTH: f32 = 368.0;
+
+/// The dark translucent surface shared by the control bar and its panels.
+fn hud_frame(alpha: f32) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(egui::Color32::from_rgba_unmultiplied(
+            24,
+            25,
+            28,
+            (226.0 * alpha) as u8,
+        ))
+        .stroke(egui::Stroke::new(
+            1.0,
+            egui::Color32::from_white_alpha((31.0 * alpha) as u8),
+        ))
+        .shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 18,
+            spread: 0,
+            color: egui::Color32::from_black_alpha((110.0 * alpha) as u8),
+        })
+        .corner_radius(egui::CornerRadius::same(12))
+}
+
+/// Restyles egui's stock widgets (checkbox, slider, value box, link) inside a
+/// panel to match the control bar.
+fn apply_hud_style(ui: &mut egui::Ui) {
+    let visuals = ui.visuals_mut();
+    visuals.slider_trailing_fill = true;
+    visuals.handle_shape = egui::style::HandleShape::Circle;
+    visuals.selection.bg_fill = egui::Color32::from_gray(190);
+    visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(20));
+    for (widget, fill, border) in [
+        (&mut visuals.widgets.inactive, 18, 38),
+        (&mut visuals.widgets.hovered, 34, 60),
+        (&mut visuals.widgets.active, 44, 90),
+    ] {
+        widget.bg_fill = egui::Color32::from_white_alpha(fill);
+        widget.weak_bg_fill = egui::Color32::from_white_alpha(fill);
+        widget.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(border));
+        widget.corner_radius = egui::CornerRadius::same(6);
+    }
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5, egui::Color32::from_gray(225));
+    ui.spacing_mut().slider_rail_height = 3.0;
+}
+
+/// Panel title row: the bar's icon and type, with a close button at the far
+/// end. Returns true when close was clicked.
+fn hud_panel_header(ui: &mut egui::Ui, icon: HudIcon, title: &str, close_tooltip: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.set_min_height(HUD_ROW_HEIGHT);
+        hud_icon_glyph(ui, icon, HUD_ICON_COLOR);
+        ui.label(
+            egui::RichText::new(title)
+                .size(13.0)
+                .strong()
+                .color(egui::Color32::WHITE),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            hud_icon_button(ui, HudIcon::Close, close_tooltip).clicked()
+        })
+        .inner
+    })
+    .inner
+}
+
+/// Horizontal counterpart of `hud_divider`.
+fn hud_rule(ui: &mut egui::Ui) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, 0.0, egui::Color32::from_white_alpha(31));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2064,6 +2053,8 @@ fn hud_icon_button(ui: &mut egui::Ui, icon: HudIcon, tooltip: &str) -> egui::Res
             egui::Color32::from_white_alpha(22),
         );
     }
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tooltip));
     let color = if hovered {
         egui::Color32::WHITE
     } else {
@@ -2081,6 +2072,7 @@ fn hud_pill_button(
     ui: &mut egui::Ui,
     icon: HudIcon,
     label: &str,
+    min_width: f32,
     style: HudButtonStyle,
 ) -> egui::Response {
     let font = egui::FontId::proportional(13.0);
@@ -2089,10 +2081,12 @@ fn hud_pill_button(
         .layout_no_wrap(label.into(), font.clone(), egui::Color32::WHITE)
         .rect
         .width();
+    let content_width = 14.0 + 6.0 + text_width;
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(12.0 + 14.0 + 6.0 + text_width + 12.0, HUD_ROW_HEIGHT),
+        egui::vec2((content_width + 24.0).max(min_width), HUD_ROW_HEIGHT),
         egui::Sense::click(),
     );
+    let content_left = rect.center().x - content_width / 2.0;
     let hovered = response.hovered();
     let (fill, border, text_color) = match (style, hovered) {
         (HudButtonStyle::Neutral, false) => (
@@ -2127,11 +2121,11 @@ fn hud_pill_button(
     paint_hud_icon(
         painter,
         icon,
-        egui::pos2(rect.left() + 12.0 + 7.0, rect.center().y),
+        egui::pos2(content_left + 7.0, rect.center().y),
         text_color,
     );
     painter.text(
-        egui::pos2(rect.left() + 12.0 + 14.0 + 6.0, rect.center().y),
+        egui::pos2(content_left + 14.0 + 6.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         label,
         font,
@@ -2270,16 +2264,17 @@ fn hud_value_pill(ui: &mut egui::Ui, text: &str) {
     );
 }
 
-/// Two-option toggle; the active option gets a raised pill. Returns the
-/// index clicked this frame. `active` is `None` when neither applies.
-fn hud_segmented(
+/// Segmented toggle of `(label, tooltip)` options; the active one gets a
+/// raised pill. Returns the index clicked this frame. `active` is `None` when
+/// no option applies; an empty tooltip shows none.
+fn hud_segmented<const N: usize>(
     ui: &mut egui::Ui,
-    options: [(&str, &str); 2],
+    segment_width: f32,
+    options: [(&str, &str); N],
     active: Option<usize>,
 ) -> Option<usize> {
-    const SEGMENT_WIDTH: f32 = 38.0;
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(SEGMENT_WIDTH * 2.0 + 4.0, HUD_ROW_HEIGHT),
+        egui::vec2(segment_width * N as f32 + 4.0, HUD_ROW_HEIGHT),
         egui::Sense::hover(),
     );
     ui.painter().rect(
@@ -2292,17 +2287,21 @@ fn hud_segmented(
     let mut clicked = None;
     for (index, (label, tooltip)) in options.into_iter().enumerate() {
         let segment = egui::Rect::from_min_size(
-            rect.min + egui::vec2(2.0 + SEGMENT_WIDTH * index as f32, 2.0),
-            egui::vec2(SEGMENT_WIDTH, HUD_ROW_HEIGHT - 4.0),
+            rect.min + egui::vec2(2.0 + segment_width * index as f32, 2.0),
+            egui::vec2(segment_width, HUD_ROW_HEIGHT - 4.0),
         );
-        let response = ui
+        let mut response = ui
             .interact(
                 segment,
                 ui.scope_id().with(("hud-segment", index)),
                 egui::Sense::click(),
             )
-            .on_hover_text(tooltip)
             .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if !tooltip.is_empty() {
+            response = response.on_hover_text(tooltip);
+        }
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
         let is_active = active == Some(index);
         if is_active || response.hovered() {
             ui.painter().rect_filled(
@@ -2486,12 +2485,16 @@ fn caption_button(ui: &mut egui::Ui, kind: CaptionButton) -> bool {
 }
 
 fn small_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).size(12.0))
-            .fill(egui::Color32::from_white_alpha(14))
-            .corner_radius(egui::CornerRadius::same(9))
-            .min_size(egui::vec2(0.0, 24.0)),
-    )
+    ui.add(neutral_button(label))
+}
+
+/// Text button with the fill, border and shape of the bar's neutral pill.
+fn neutral_button(label: &str) -> egui::Button<'_> {
+    egui::Button::new(egui::RichText::new(label).size(12.0))
+        .fill(egui::Color32::from_white_alpha(18))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(38)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .min_size(egui::vec2(0.0, HUD_ROW_HEIGHT))
 }
 
 /// Horizontal settings row: a fixed-width label column on the left and the
@@ -2502,7 +2505,7 @@ fn setting_row(
     label: &str,
     control: impl FnOnce(&mut egui::Ui) -> egui::Response,
 ) {
-    const LABEL_WIDTH: f32 = 138.0;
+    const LABEL_WIDTH: f32 = 176.0;
     const VALUE_WIDTH: f32 = 60.0;
     ui.horizontal(|ui| {
         let label_response = ui
@@ -2516,6 +2519,9 @@ fn setting_row(
             )
             .inner;
         let control_width = ui.available_width();
+        // egui paints a slider's rail and thumb from this one fill, which
+        // needs to be opaque for the thumb.
+        ui.visuals_mut().widgets.inactive.bg_fill = egui::Color32::from_gray(96);
         ui.spacing_mut().interact_size.x = VALUE_WIDTH;
         ui.spacing_mut().slider_width =
             (control_width - VALUE_WIDTH - ui.spacing().item_spacing.x).max(40.0);
@@ -2758,14 +2764,14 @@ mod tests {
         // 800pt viewport: top offset 64, bottom reserve 144 (ends just
         // above the bottom control bar).
         assert_eq!(info_panel_height(800.0), 592.0);
-        // Panel height minus frame margins (32) and header row (30).
-        assert_eq!(info_panel_scroll_height(800.0), 530.0);
+        // Panel height minus frame margins (24) and header block (42).
+        assert_eq!(info_panel_scroll_height(800.0), 526.0);
     }
 
     #[test]
     fn info_panel_keeps_a_usable_minimum_on_tiny_viewports() {
         assert_eq!(info_panel_height(150.0), 160.0);
-        assert_eq!(info_panel_scroll_height(150.0), 98.0);
+        assert_eq!(info_panel_scroll_height(150.0), 94.0);
         // The scroll area always fits inside the panel height.
         for screen_height in [200.0, 300.0, 480.0, 1080.0] {
             assert!(info_panel_scroll_height(screen_height) < info_panel_height(screen_height));
