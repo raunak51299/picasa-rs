@@ -174,6 +174,7 @@ impl App {
                                     && (self.camera.zoom_percent() - 100.0).abs() < 0.5;
                                 match hud_segmented(
                                     ui,
+                                    "bar-fit",
                                     38.0,
                                     [("Fit", "Fit to window (0)"), ("1:1", "Actual size (1)")],
                                     if self.camera.fit_mode {
@@ -840,6 +841,7 @@ impl App {
                             ];
                             if let Some(index) = hud_segmented(
                                 ui,
+                                "settings-tabs",
                                 (SETTINGS_WIDTH - 4.0) / 4.0,
                                 tabs.map(|(_, label)| (label, "")),
                                 tabs.iter().position(|(tab, _)| *tab == self.settings_tab),
@@ -1029,6 +1031,7 @@ impl App {
                                     ];
                                     if let Some(index) = hud_segmented(
                                         ui,
+                                        "windowed-backdrop",
                                         (SETTINGS_WIDTH - 4.0) / 3.0,
                                         backdrops.map(|(_, label)| (label, "")),
                                         backdrops.iter().position(|(backdrop, _)| {
@@ -1820,6 +1823,19 @@ fn apply_hud_style(ui: &mut egui::Ui) {
         widget.bg_stroke = egui::Stroke::new(1.0, egui::Color32::from_white_alpha(border));
         widget.corner_radius = egui::CornerRadius::same(6);
     }
+    // Sliders paint their handle disc with the interacted state's
+    // bg_fill (see egui's paint_handle), so a translucent hovered
+    // fill makes the disc see-through under the pointer. Keep the
+    // handle solid gray in every state (the rail stays translucent);
+    // inactive already gets this in `setting_row`, but every state
+    // matters, not just the resting one.
+    for widget in [
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+    ] {
+        widget.bg_fill = egui::Color32::from_gray(96);
+    }
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.5, egui::Color32::from_gray(225));
     ui.spacing_mut().slider_rail_height = 3.0;
 }
@@ -2267,8 +2283,14 @@ fn hud_value_pill(ui: &mut egui::Ui, text: &str) {
 /// Segmented toggle of `(label, tooltip)` options; the active one gets a
 /// raised pill. Returns the index clicked this frame. `active` is `None` when
 /// no option applies; an empty tooltip shows none.
+///
+/// `salt` scopes the segment Ids: sibling `Ui`s share one `scope_id`, so
+/// without a distinct salt per call site, two controls in the same parent
+/// layout would produce identical Ids and egui would treat their
+/// same-index segments as a single widget (clicks lost/misrouted).
 fn hud_segmented<const N: usize>(
     ui: &mut egui::Ui,
+    salt: &str,
     segment_width: f32,
     options: [(&str, &str); N],
     active: Option<usize>,
@@ -2293,7 +2315,7 @@ fn hud_segmented<const N: usize>(
         let mut response = ui
             .interact(
                 segment,
-                ui.scope_id().with(("hud-segment", index)),
+                ui.scope_id().with(("hud-segment", salt, index)),
                 egui::Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2863,6 +2885,93 @@ mod tests {
             (text_left - helper_left).abs() < 0.01,
             "checkbox text at {text_left}, helper at {helper_left}"
         );
+    }
+
+    #[test]
+    fn two_segmented_controls_in_one_layout_do_not_share_clicks() {
+        // Regression: the bar's Fit/1:1 and the Settings tabs both call
+        // hud_segmented in the same frame/parent scope. With a shared
+        // per-index Id, egui treats same-index segments as one widget
+        // and clicks on the second control never register on it.
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let frame = |events: Vec<egui::Event>, ctx: &egui::Context| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut clicks = (None, None);
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.vertical(|ui| {
+                    clicks.0 =
+                        hud_segmented(ui, "bar-fit", 38.0, [("Fit", ""), ("1:1", "")], Some(0));
+                    clicks.1 = hud_segmented(
+                        ui,
+                        "settings-tabs",
+                        90.0,
+                        [("Preferences", ""), ("Appearance", "")],
+                        Some(1),
+                    );
+                });
+            });
+            output.textures_delta.clear();
+            clicks
+        };
+        // Lay out once to learn where the second control's first
+        // segment lands, then press and release there.
+        let mut second_first: Option<egui::Pos2> = None;
+        {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let mut clicked = None;
+                ui.vertical(|ui| {
+                    clicked =
+                        hud_segmented(ui, "bar-fit", 38.0, [("Fit", ""), ("1:1", "")], Some(0));
+                    // Record the second control's first segment centre
+                    // by interacting with the same rect hud_segmented
+                    // uses: x = 2, width 90, y after the first row.
+                    if let Some(first) = second_first {
+                        let _ = first;
+                    }
+                    let _ = hud_segmented(
+                        ui,
+                        "settings-tabs",
+                        90.0,
+                        [("Preferences", ""), ("Appearance", "")],
+                        Some(1),
+                    );
+                });
+                let _ = clicked;
+            });
+            output.textures_delta.clear();
+            // Geometry: first control is HUD_ROW_HEIGHT tall at y=0;
+            // second control's segment 0 centre is (2 + 45, 26 + 13).
+            second_first = Some(egui::pos2(47.0, HUD_ROW_HEIGHT + HUD_ROW_HEIGHT / 2.0));
+        }
+        let pos = second_first.unwrap();
+        let press = vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        let release = vec![egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }];
+        let _ = frame(press, &ctx);
+        let clicks = frame(release, &ctx);
+        assert_eq!(clicks.1, Some(0), "click must land on the second control");
+        assert_eq!(clicks.0, None, "first control must not see the click");
     }
 
     #[test]
