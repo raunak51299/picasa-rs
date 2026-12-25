@@ -241,10 +241,66 @@ fn value_text(exif: &Exif, field: &Field) -> String {
     match binary_summary(&field.value) {
         Some(summary) => summary,
         None => truncate_chars(
-            &field.display_value().with_unit(exif).to_string(),
+            &strip_display_quotes(&field.display_value().with_unit(exif).to_string()),
             MAX_VALUE_CHARS,
         ),
     }
+}
+
+/// Undo the exif crate's quoted-string display form: ASCII values
+/// render as `"..."` with `\"`, `\\`, and `\xHH` escapes (joined by
+/// `, ` when several), so `"Canon"` shows a literal pair of quotes in
+/// the panel. Rewrite each quoted span back to its literal text —
+/// unescaping `\"`/`\\` and decoding `\xHH` byte runs as UTF-8 lossy —
+/// leaving everything else (numbers, units, `[reserved ...]`) intact.
+fn strip_display_quotes(text: &str) -> String {
+    if !text.contains('"') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
+        }
+        // Inside a quoted span: copy until the unescaped closing quote.
+        let mut span: Vec<u8> = Vec::new();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    closed = true;
+                    break;
+                }
+                '\\' => match chars.next() {
+                    Some(escaped @ ('"' | '\\')) => span.push(escaped as u8),
+                    Some('x') => {
+                        let hi = chars.next().and_then(|h| h.to_digit(16));
+                        let lo = chars.next().and_then(|l| l.to_digit(16));
+                        match (hi, lo) {
+                            (Some(hi), Some(lo)) => span.push((hi * 16 + lo) as u8),
+                            _ => span.extend_from_slice(b"\\x"),
+                        }
+                    }
+                    Some(other) => {
+                        span.push(b'\\');
+                        span.extend_from_slice(other.encode_utf8(&mut [0u8; 4]).as_bytes());
+                    }
+                    None => span.push(b'\\'),
+                },
+                _ => span.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+            }
+        }
+        if closed {
+            out.push_str(&String::from_utf8_lossy(&span));
+        } else {
+            // Unterminated span: keep the original quoting verbatim.
+            out.push('"');
+            out.push_str(&String::from_utf8_lossy(&span));
+        }
+    }
+    out
 }
 
 fn user_comment_text(field: &Field) -> Option<String> {
@@ -719,6 +775,81 @@ mod tests {
             value: Value::Byte(b"ASCII\0\0\0".to_vec()),
         };
         assert!(user_comment_text(&not_a_comment).is_none());
+    }
+
+    #[test]
+    fn quoted_display_values_are_unquoted_and_unescaped() {
+        // Single string: wrapping quotes removed.
+        assert_eq!(strip_display_quotes("\"Canon\""), "Canon");
+        // Multiple strings stay comma-joined, each unquoted.
+        assert_eq!(strip_display_quotes("\"a\", \"b\""), "a, b");
+        // Escaped quote/backslash inside recover the literal chars.
+        assert_eq!(
+            strip_display_quotes("\"say \\\"hi\\\" \\\\ ok\""),
+            "say \"hi\" \\ ok"
+        );
+        // Hex escapes decode back to bytes/chars.
+        assert_eq!(strip_display_quotes("\"caf\\xC3\\xA9\""), "café");
+        // A unit suffix passes through untouched.
+        assert_eq!(
+            strip_display_quotes("\"72\" pixels per inch"),
+            "72 pixels per inch"
+        );
+        // Unquoted text is unchanged.
+        assert_eq!(strip_display_quotes("72"), "72");
+        assert_eq!(
+            strip_display_quotes("[reserved compression 1]"),
+            "[reserved compression 1]"
+        );
+        // Degenerate quotes: empty and lone quote survive intact.
+        assert_eq!(strip_display_quotes("\"\""), "");
+        assert_eq!(strip_display_quotes("\""), "\"");
+    }
+
+    #[test]
+    fn read_metadata_values_have_no_display_quotes() {
+        // End-to-end: a JPEG whose EXIF carries Make="Canon" must land
+        // in the metadata sections as Canon, never "Canon". (Built
+        // like the scanner tests' fixture: APP1 TIFF with one ASCII
+        // Make entry in IFD0.)
+        fn u16le(v: u16) -> [u8; 2] {
+            v.to_le_bytes()
+        }
+        fn u32le(v: u32) -> [u8; 4] {
+            v.to_le_bytes()
+        }
+        let mut tiff: Vec<u8> = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&u16le(42));
+        tiff.extend_from_slice(&u32le(8));
+        // IFD0: one entry, Make ASCII[6] at overflow offset 26.
+        tiff.extend_from_slice(&u16le(1));
+        tiff.extend_from_slice(&u16le(0x010F)); // Make
+        tiff.extend_from_slice(&u16le(2)); // ASCII
+        tiff.extend_from_slice(&u32le(6));
+        tiff.extend_from_slice(&u32le(26));
+        tiff.extend_from_slice(&u32le(0)); // next IFD
+        tiff.extend_from_slice(b"Canon\0");
+        let mut jpeg: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&((6 + tiff.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+
+        let dir =
+            std::env::temp_dir().join(format!("picasa-rs-info-quotes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("make.jpg");
+        std::fs::write(&path, &jpeg).unwrap();
+        let info = read(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let make = info
+            .metadata
+            .iter()
+            .flat_map(|section| &section.entries)
+            .find(|entry| entry.tag == "Make")
+            .map(|entry| entry.value.as_str());
+        assert_eq!(make, Some("Canon"));
     }
 
     #[test]

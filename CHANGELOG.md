@@ -5,6 +5,12 @@ Notable changes to picasa-rs. Format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Info panel metadata values no longer carry the double quotes the
+  EXIF library wraps around strings (e.g. Make shows `Canon`, not
+  `"Canon"`).
+
 ## [0.1.5] - 2026-12-24
 
 ### Added
