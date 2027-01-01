@@ -1513,9 +1513,9 @@ dependencies = [
 
 [[package]]
 name = "http-cache"
-version = "1.0.0-alpha.10"
+version = "1.0.0-alpha.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f73227598c305455fc0ca3a601e6d842ba4476f3db2c76d24d821005b93f7db"
+checksum = "ec2087cb24439674a83d45cd7d83288682e546ee329d77d7b0be6131e0e62538"
 dependencies = [
  "bytes",
  "cacache",
